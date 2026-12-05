@@ -2114,6 +2114,11 @@ impl Host {
         hud::tip(self)
     }
 
+    /// Each running mod's id and description (its mod.toml's), for the layout editor.
+    pub(in crate::client) fn descriptions(&self) -> Vec<(String, String)> {
+        self.vms.iter().map(|vm| (vm.manifest.id.clone(), vm.manifest.description.clone())).collect()
+    }
+
     /// Whether a mod hid a native HUD piece (ui.native.hide).
     pub(in crate::client) fn hides(&self, piece: &str) -> bool {
         self.info.borrow().hidden.get(piece).is_some_and(|m| !m.is_empty())

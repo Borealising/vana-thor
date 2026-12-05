@@ -4,7 +4,8 @@
 //! title band, it becomes a tab of that panel. Alt+drag moves the whole group, a right click parts a panel from the one
 //! it is held to (on a tab: takes it out of the tabs). Outside the editor a group only ever moves as one. An edge window
 //! slides along its edge or goes to another, as its own drag does. Each element the UI modes may hide has its mode
-//! buttons by its label (modes.rs: shown per mode, pinned); a mod's HUD group is outlined, placed by its mod.
+//! buttons by its label (modes.rs: shown per mode, pinned); a mod's HUD group is outlined, placed by its mod. The
+//! toolbar's Show list narrows it to what one mode shows; each element says what it is (inside an outline, or hovered).
 
 use super::modes::{MODES, Mode};
 use super::{Anchor, BOTTOM, EDGE, Modern, Panels, Show, Title, kit};
@@ -54,6 +55,10 @@ pub struct State {
     seen: std::collections::HashMap<String, Vec2>,
     /// The panels drawn as outlines this frame.
     ghosts: std::collections::HashSet<String>,
+    /// Show: only what this mode shows (None: everything).
+    pub(super) only: Option<Mode>,
+    /// The Show list is open.
+    only_open: bool,
 }
 
 struct Drag {
@@ -79,6 +84,63 @@ pub(super) fn name(id: &str) -> String {
         Some(rest) => rest.replace(':', " / "),
         None => id.to_string(),
     }
+}
+
+/// What a built-in element is, for its outline and its hover.
+fn about(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "chat" => "The chat log, and the line you type in.",
+        "status" => "Your status effects and the time left on each.",
+        "where" => "The zone, the time and day, your map grid, a compass and the weather.",
+        "party" => "Your party: each member's HP, MP and TP.",
+        "alliance1" | "alliance2" => "One of your alliance's other parties.",
+        "target" => "What you have targeted: its name and HP.",
+        "cast" => "The spell or ability you are using, as it charges.",
+        "pending" => "The action you just sent, until the server takes or refuses it.",
+        "countdown" => "An event's or a battlefield's time left.",
+        "objective" => "An event's objectives and their progress.",
+        "combat" => "The battle commands, while you are engaged.",
+        "favourites" => "Your starred spells, abilities and items; a click uses one.",
+        "iteminfo" => "The item picked in a list: its description and details.",
+        "loot" => "The treasure pool: what dropped, to lot on or pass.",
+        "command" => "The main menu.",
+        "window" => "Where the main menu's pages open.",
+        "cats" => "The categories of your magic and abilities.",
+        "list" => "The spells or abilities of a category.",
+        "check" => "What /check finds out about a player or a monster.",
+        "palette" => "Find and run any command (Ctrl+Space in the chat line).",
+        "blklist" => "The players you have blocked.",
+        "macro palette" => "Your macros: shows while Ctrl or Alt is held.",
+        "minimap" => "A map of the area around you.",
+        "widescan" => "Wide Scan's list of what is around you.",
+        "regime" => "Your training regime and how far along it is.",
+        "timers" | "timers_recasts" => "The recast times of your spells and abilities.",
+        "timers_buffs" => "The effects on you, with their time left.",
+        "timers_debuffs" => "The effects you put on others, with their time left.",
+        "skillchains" => "The skillchain open now, and what can close it.",
+        _ => return None,
+    })
+}
+
+/// What element `id` is: a built-in's line, else its mod's description (`abouts`: mod id, description).
+fn describe<'a>(id: &str, abouts: &'a [(String, String)]) -> Option<&'a str> {
+    if let Some(t) = about(id) {
+        return Some(t);
+    }
+    let rest = id.strip_prefix("mod:").or_else(|| id.strip_prefix("hud:"))?;
+    let m = rest.split(':').next()?;
+    abouts.iter().find(|a| a.0 == m).map(|a| a.1.as_str()).filter(|t| !t.is_empty())
+}
+
+/// `text` wrapped to `width`, in a dark box with its top left at `at`, over everything.
+fn about_box(ctx: &egui::Context, m: &Modern, at: Pos2, width: f32, text: &str) {
+    let painter = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::unique("modern edit about")));
+    let (font, c) = (FontId::proportional(m.theme.small), m.theme.color("text"));
+    let g = painter.layout(text.to_string(), font, c, width - 14.0);
+    let r = Rect::from_min_size(at, g.size() + vec2(14.0, 8.0));
+    painter.rect_filled(r, 4.0, Color32::from_black_alpha(225));
+    painter.rect_stroke(r, 4.0, Stroke::new(1.0, m.theme.color("accent").gamma_multiply(0.5)), StrokeKind::Inside);
+    painter.galley(r.min + vec2(7.0, 4.0), g, c);
 }
 
 /// An element's label: a built-in panel's name (a mod's window may stand in for it), else a mod's window by the name
@@ -257,7 +319,7 @@ fn closed(p: &mut Panels) {
     }
     let m = p.m;
     for (id, label, size) in PANELS {
-        if p.this.contains_key(id) || p.hidden.contains(&id) {
+        if p.this.contains_key(id) || p.hidden.contains(&id) || p.vis(id) <= 0.01 {
             continue;
         }
         let size = m.edit.borrow().seen.get(id).copied().unwrap_or(vec2(size[0], size[1]));
@@ -270,9 +332,15 @@ fn closed(p: &mut Panels) {
             ..Default::default()
         };
         p.show(id, show, |ui, room| {
-            // The title row and the margins take about 74 points of it.
-            let h = (size.y - 74.0).max(8.0);
-            ui.allocate_exact_size(vec2(room.x - 44.0, h), Sense::hover());
+            // The title row and the margins take about 74 points of it; what it is in the rest.
+            let w = room.x - 44.0;
+            let (font, c) = (FontId::proportional(m.theme.small), m.theme.color("muted"));
+            let g = about(id).map(|t| ui.painter().layout(t.to_string(), font, c, w));
+            let h = (size.y - 74.0).max(g.as_ref().map_or(8.0, |g| g.size().y));
+            let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+            if let Some(g) = g {
+                ui.painter().galley(r.min, g, c);
+            }
         });
         m.edit.borrow_mut().ghosts.insert(id.to_string());
     }
@@ -297,25 +365,49 @@ fn backdrop(p: &Panels, grid: bool) {
     }
 }
 
-/// The editor's bar at the screen's top: what to do, the grid, closed panels, the modes' fades, Reset Layout, Reset
-/// Modes and Done; under them the elements the modes may hide that are not on the screen, with their mode buttons.
-/// The second value is true when a mode changed.
+/// The windows that only open in one mode (modes.rs current: the menus put the game in Management, the battle commands
+/// show while engaged): the Show list keeps them to it.
+pub(super) const OPENS_IN: [(&str, Mode); 9] = [
+    ("command", Mode::Management),
+    ("command sub", Mode::Management),
+    ("window", Mode::Management),
+    ("cats", Mode::Management),
+    ("list", Mode::Management),
+    ("check", Mode::Management),
+    ("iteminfo", Mode::Management),
+    ("blklist", Mode::Management),
+    ("combat", Mode::Combat),
+];
+
+/// The Show list's choices: every element, or what one mode shows.
+const ONLY: [(Option<Mode>, &str); 4] = [
+    (None, "All modes"),
+    (Some(Mode::Exploration), "Exploration"),
+    (Some(Mode::Combat), "Combat"),
+    (Some(Mode::Management), "Management"),
+];
+
+/// The editor's bar at the screen's top: what to do, the Show list, the grid, closed panels, the modes' fades, Reset
+/// Layout, Reset Modes and Done; under them the elements the modes may hide that are not on the screen, with their
+/// mode buttons. The second value is true when a mode changed; the third is the Show field.
 fn toolbar(
     p: &mut Panels,
     open: &mut bool,
     cfg: &mut ModernModes,
     mode: Mode,
     away: &[(String, String)],
-) -> (bool, bool) {
+    abouts: &[(String, String)],
+) -> (bool, bool, Rect) {
     let m = p.m;
     let s = p.ctx.content_rect();
     let width = 900.0;
     let at = pos2(s.center().x - width / 2.0, s.min.y + 54.0);
-    let (grid, hide) = {
+    let (grid, hide, only) = {
         let e = m.edit.borrow();
-        (e.grid, e.hide_closed)
+        (e.grid, e.hide_closed, e.only)
     };
     let mut act = None;
+    let mut field = Rect::NOTHING;
     let mut modes_changed = false;
     let note = format!("mode now: {}", MODES[mode as usize].1);
     let title = Title { icon: None, text: "Edit Layout", note: Some(&note), name: false };
@@ -325,7 +417,7 @@ fn toolbar(
                 "Drag a window to move it. Drop its edge by another window's edge to join them; joined windows move \
                  as one. Drop it on another window's title to add it as a tab. Alt+drag moves a group; right click \
                  parts a window, or takes a tab out. The buttons by a window's name pick the modes it shows in; a \
-                 pinned one shows in all of them.",
+                 pinned one shows in all of them. Show narrows the screen to what one mode shows.",
             )
             .size(m.theme.small)
             .color(m.theme.color("muted")),
@@ -334,6 +426,19 @@ fn toolbar(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let font = FontId::proportional(m.theme.small);
+            ui.label(egui::RichText::new("Show").size(m.theme.small).color(m.theme.color("gold")));
+            let now = ONLY.iter().find(|o| o.0 == only).map_or("", |o| o.1);
+            field = kit::field(ui, m, now, None, 150.0, font.clone(), None);
+            kit::combo_arrow(
+                ui.painter(),
+                m,
+                Rect::from_min_max(pos2(field.max.x - 28.0, field.min.y), field.max),
+                m.theme.small,
+            );
+            if ui.interact(field, Id::unique("modern edit only"), Sense::click()).clicked() {
+                act = Some(6);
+            }
+            m.tip(ui, field, "Show", "Only the windows shown in one mode, or all of them.");
             let buttons = [
                 (0, if grid { "Grid: On" } else { "Grid: Off" }, grid),
                 (1, if hide { "Closed Windows: Hidden" } else { "Closed Windows: Shown" }, !hide),
@@ -366,7 +471,9 @@ fn toolbar(
                 let (r, _) = ui.allocate_exact_size(vec2(col, MODE_H + 2.0), Sense::hover());
                 let name_w = (col - bw - 8.0).max(40.0);
                 let g = super::one_line(ui.painter(), label, font.clone(), m.theme.color("text"), name_w);
-                ui.painter().galley(pos2(r.min.x, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
+                let name = Rect::from_min_size(pos2(r.min.x, r.center().y - g.size().y / 2.0), g.size());
+                ui.painter().galley(name.min, g, Color32::WHITE);
+                m.tip(ui, name, label, describe(id, abouts).unwrap_or(""));
                 modes_changed |= mode_buttons(ui, m, id, pos2(r.max.x - bw, r.min.y + 1.0), cfg);
                 if k % 2 == 1 {
                     ui.end_row();
@@ -390,14 +497,43 @@ fn toolbar(
             *cfg = ModernModes::default();
             modes_changed = true;
         }
+        Some(6) => {
+            let mut e = m.edit.borrow_mut();
+            e.only_open = !e.only_open;
+        }
         _ => {}
     }
-    (act.is_some(), modes_changed)
+    (act.is_some(), modes_changed, field)
+}
+
+/// The Show list, open under its field over everything: a pick sets what the editor shows.
+fn only_list(p: &Panels, field: Rect) {
+    let m = p.m;
+    if !m.edit.borrow().only_open || field == Rect::NOTHING {
+        return;
+    }
+    let items: Vec<String> = ONLY.iter().map(|o| o.1.to_string()).collect();
+    let at = ONLY.iter().position(|o| o.0 == m.edit.borrow().only).unwrap_or(0);
+    let id = Id::unique("modern edit only list");
+    let out = kit::combo_list(p.ctx, m, id, field, &items, at, false, FontId::proportional(m.theme.small));
+    p.ctx.move_to_top(egui::LayerId::new(Order::Foreground, id));
+    let mut e = m.edit.borrow_mut();
+    if let Some(k) = out.picked {
+        (e.only, e.only_open) = (ONLY[k].0, false);
+    } else if out.away {
+        e.only_open = false;
+    }
 }
 
 /// Each panel's outline, label, mode buttons and anchor link, and the drags that move and join them; then the mods'
 /// HUD groups, outlined. True when a mode changed.
-fn overlay(p: &mut Panels, cfg: &mut ModernModes, mods: &[(String, String)], moded: &[String]) -> bool {
+fn overlay(
+    p: &mut Panels,
+    cfg: &mut ModernModes,
+    mods: &[(String, String)],
+    moded: &[String],
+    abouts: &[(String, String)],
+) -> bool {
     let m = p.m;
     let ctx = p.ctx;
     let (accent, accent2, text) = (m.theme.color("accent"), m.theme.color("accent2"), m.theme.color("text"));
@@ -453,6 +589,17 @@ fn overlay(p: &mut Panels, cfg: &mut ModernModes, mods: &[(String, String)], mod
                 let chip = label_chip(ui, m, rr, &label_of(mods, id), edge);
                 if moded.iter().any(|k| k == id) {
                     modes_changed |= modes_by(ui, m, id, rr, chip, cfg);
+                }
+                // An outline says what it is inside it; a drawn one when hovered, by its label.
+                let ghost = m.edit.borrow().ghosts.contains(id.as_str());
+                if resp.hovered()
+                    && dragging.is_none()
+                    && !ghost
+                    && let Some(t) = describe(id, abouts)
+                {
+                    let below = chip.min.y > rr.min.y;
+                    let at = if below { chip.left_bottom() + vec2(0.0, 4.0) } else { rr.min + vec2(6.0, 6.0) };
+                    about_box(ctx, m, at, rr.width().clamp(220.0, 340.0), t);
                 }
                 if hot {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -636,6 +783,11 @@ fn overlay(p: &mut Panels, cfg: &mut ModernModes, mods: &[(String, String)], mod
                 ui.painter().rect_stroke(rr.expand(2.0), 4.0, Stroke::new(1.0, edge), StrokeKind::Inside);
                 let label = format!("{} (placed by its mod)", label_of(mods, &id));
                 let chip = label_chip(ui, m, rr.expand(2.0), &label, edge);
+                if resp.hovered()
+                    && let Some(t) = describe(&id, abouts)
+                {
+                    about_box(ctx, m, chip.left_bottom() + vec2(0.0, 4.0), 300.0, t);
+                }
                 if moded.contains(&id) {
                     modes_changed |= modes_by(ui, m, &id, rr, chip, cfg);
                 }
@@ -646,14 +798,15 @@ fn overlay(p: &mut Panels, cfg: &mut ModernModes, mods: &[(String, String)], mod
 }
 
 /// The editor over the frame's panels (after every panel is drawn); `open` goes false on Done. `cfg`, `mode` and `mods`
-/// are the UI modes' (modes.rs: the config, the mode now, the mods' windows they list). True when one of its buttons was
-/// pressed, and when a mode changed.
+/// are the UI modes' (modes.rs: the config, the mode now, the mods' windows they list); `abouts` each mod's id and
+/// description. True when one of its buttons was pressed, and when a mode changed.
 pub fn draw(
     p: &mut Panels,
     open: &mut bool,
     cfg: &mut ModernModes,
     mode: Mode,
     mods: &[(String, String)],
+    abouts: &[(String, String)],
 ) -> (bool, bool) {
     {
         let mut e = p.m.edit.borrow_mut();
@@ -663,7 +816,8 @@ pub fn draw(
         }
     }
     if !p.editing {
-        p.m.edit.borrow_mut().drag = None;
+        let mut e = p.m.edit.borrow_mut();
+        (e.drag, e.only_open) = (None, false);
         return (false, false);
     }
     // The chat window stays at its full room (what rides on it would slide as it folds).
@@ -678,10 +832,11 @@ pub fn draw(
         .into_iter()
         .filter(|(id, _)| {
             let drawn = p.this.contains_key(id) && !p.fixed.contains(id) && !member(p, id);
-            !drawn && !p.m.hud_groups.borrow().contains_key(id)
+            !drawn && !p.m.hud_groups.borrow().contains_key(id) && p.vis(id) > 0.01
         })
         .collect();
-    let (pressed, mut changed) = toolbar(p, open, cfg, mode, &away);
-    changed |= overlay(p, cfg, mods, &moded);
+    let (pressed, mut changed, field) = toolbar(p, open, cfg, mode, &away, abouts);
+    changed |= overlay(p, cfg, mods, &moded, abouts);
+    only_list(p, field);
     (pressed, changed)
 }

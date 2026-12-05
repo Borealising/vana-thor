@@ -770,6 +770,10 @@ does.
   edge or goes to another, as its own drag does; let go with an edge by a panel's edge, it is held to that panel and
   stands free where the anchor puts it. Out of the editor a drag on it moves its group. Nothing is held to an edge
   window. The buffs and debuffs windows stop following the recasts' place once the recasts are moved.
+- The toolbar's Show list (All modes by default, or Exploration, Combat, Management) narrows the editor to what that
+  mode shows: the elements the modes may hide by their mode buttons, and the windows that only open in one mode by it
+  (the menus and the windows they open in Management, the battle commands in Combat). Each closed panel's outline says
+  what it is; a drawn element says so when hovered (a mod's window: its mod's description).
 - The macro palette (Ctrl / Alt) shows in the editor (the Ctrl one while neither is held) and can be placed there;
   until then it stands over the chat window as before.
 - Tab groups (experimental; config `modern_places` `tab`): a group stands at its host's place and shows one member at

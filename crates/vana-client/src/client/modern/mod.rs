@@ -424,8 +424,20 @@ impl Modern {
         let mode = modes::current(w, &self.engaged_at, focus);
         let mod_windows = w.lua.mode_windows();
         let vis = modes::visibility(ctx, &cfg.modern_modes, mode, &mod_windows);
-        // The layout editor shows what the mode hides; each element's mode buttons say where it shows.
-        let vis = if w.ui_edit && w.modern { vis.into_keys().map(|k| (k, 1.0)).collect() } else { vis };
+        // The layout editor shows what the mode hides, or what its Show list's mode shows; each element's mode buttons
+        // say where it shows.
+        let vis = if w.ui_edit && w.modern {
+            let only = self.edit.borrow().only;
+            let on = |k: &str| only.is_none_or(|o| modes::shows(&cfg.modern_modes, o, k));
+            let mut v: HashMap<String, f32> =
+                vis.into_keys().map(|k| (k.clone(), if on(&k) { 1.0 } else { 0.0 })).collect();
+            for (k, md) in edit::OPENS_IN {
+                v.insert(k.to_string(), if only.is_none_or(|o| o == md) { 1.0 } else { 0.0 });
+            }
+            v
+        } else {
+            vis
+        };
         // The Lua mods' HUD elements, under every panel, as the modern layer draws its elements (each HUD window faded by
         // the mode as a panel is).
         hudmods::draw(self, ctx, gu, w, &vis);
@@ -533,7 +545,9 @@ impl Modern {
         if modes::editor(&mut p, &mut w.uimodes_open, &mut cfg.modern_modes, mode, &mod_windows) {
             *p.changed = true;
         }
-        let (pressed, modes_changed) = edit::draw(&mut p, &mut w.ui_edit, &mut cfg.modern_modes, mode, &mod_windows);
+        let abouts = if p.editing { w.lua.descriptions() } else { Vec::new() };
+        let (pressed, modes_changed) =
+            edit::draw(&mut p, &mut w.ui_edit, &mut cfg.modern_modes, mode, &mod_windows, &abouts);
         if pressed {
             w.sounds.push(crate::audio::Ui::Select as u32);
         }
@@ -1363,8 +1377,8 @@ impl<'a> Panels<'a> {
         // not drawn either.
         let placed = self.placed.get(id).copied();
         let vis = self.vis(id) * placed.map_or(1.0, |p| p.alpha) * self.opacity.get(id).copied().unwrap_or(1.0);
-        // The layout editor shows every panel the modes hide or fade.
-        let vis = if self.editing { 1.0 } else { vis };
+        // The layout editor shows every panel the modes hide or fade (but what its Show list leaves out).
+        let vis = if self.editing { self.vis(id) } else { vis };
         if o.at.is_some() {
             self.fixed.insert(id.to_string());
         }
@@ -2111,7 +2125,7 @@ mod panel_tests {
                 }
                 if editing {
                     m.edit.borrow_mut().hide_closed = true;
-                    edit::draw(&mut p, &mut true, &mut Default::default(), super::modes::Mode::Exploration, &[]);
+                    edit::draw(&mut p, &mut true, &mut Default::default(), super::modes::Mode::Exploration, &[], &[]);
                 }
                 out = p.this.clone();
                 *m.rects.borrow_mut() = std::mem::take(&mut p.this);
@@ -2217,7 +2231,7 @@ mod panel_tests {
                 });
                 if editing {
                     m.edit.borrow_mut().hide_closed = true;
-                    edit::draw(&mut p, &mut true, &mut Default::default(), super::modes::Mode::Exploration, &[]);
+                    edit::draw(&mut p, &mut true, &mut Default::default(), super::modes::Mode::Exploration, &[], &[]);
                 }
                 out = p.this.clone();
                 *m.rects.borrow_mut() = std::mem::take(&mut p.this);
@@ -2336,7 +2350,7 @@ mod panel_tests {
                 }
                 if editing {
                     m.edit.borrow_mut().hide_closed = true;
-                    edit::draw(&mut p, &mut true, &mut Default::default(), super::modes::Mode::Exploration, &[]);
+                    edit::draw(&mut p, &mut true, &mut Default::default(), super::modes::Mode::Exploration, &[], &[]);
                 }
                 out = p.this.clone();
                 *m.rects.borrow_mut() = std::mem::take(&mut p.this);
