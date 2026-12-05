@@ -2704,6 +2704,41 @@ mod panel_tests {
         assert!(opened > 0.99, "{opened}");
     }
 
+    /// A frame faded out leaves nothing showing, in every border style (the top bar's fade: the neon brackets stayed).
+    #[test]
+    fn faded_frames_vanish() {
+        fn colours(s: &Shape, out: &mut Vec<Color32>) {
+            match s {
+                Shape::Vec(v) => v.iter().for_each(|s| colours(s, out)),
+                Shape::Mesh(m) => out.extend(m.vertices.iter().map(|v| v.color)),
+                Shape::Rect(r) => out.extend([r.fill, r.stroke.color]),
+                Shape::LineSegment { stroke, .. } => out.push(stroke.color),
+                Shape::Path(p) => {
+                    out.push(p.fill);
+                    if let egui::epaint::ColorMode::Solid(c) = p.stroke.color {
+                        out.push(c);
+                    }
+                }
+                Shape::Circle(c) => out.extend([c.fill, c.stroke.color]),
+                Shape::Noop => {}
+                other => panic!("not faded: {other:?}"),
+            }
+        }
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let mut m = Modern::new(&ctx);
+        let r = Rect::from_min_size(pos2(100.0, 100.0), vec2(300.0, 46.0));
+        for theme in ["Neon", "Bronze"] {
+            egui_pass(&ctx, egui::RawInput::default(), |ui| m.follow_config_theme(ui.ctx(), theme, None));
+            for style in borders::Style::ALL {
+                m.border_style.set(style);
+                let mut c = Vec::new();
+                colours(&paint::faded(borders::window(&m, "window_normal", r), 0.0), &mut c);
+                assert!(c.iter().all(|c| c.a() == 0), "{theme} {style:?}: {c:?}");
+            }
+        }
+    }
+
     /// A group moves as one: dragging any panel in it moves the panel at its root.
     #[test]
     fn groups_move_by_their_root() {

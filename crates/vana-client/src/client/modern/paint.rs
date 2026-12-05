@@ -23,8 +23,42 @@ pub fn faded(s: Shape, a: f32) -> Shape {
             stroke.color = stroke.color.gamma_multiply(a);
             Shape::LineSegment { points, stroke }
         }
+        // The neon frame's brackets and glows.
+        Shape::Path(mut p) => {
+            p.fill = p.fill.gamma_multiply(a);
+            p.stroke = faded_path_stroke(p.stroke, a);
+            Shape::Path(p)
+        }
+        Shape::Circle(mut c) => {
+            c.fill = c.fill.gamma_multiply(a);
+            c.stroke.color = c.stroke.color.gamma_multiply(a);
+            Shape::Circle(c)
+        }
+        Shape::Ellipse(mut e) => {
+            e.fill = e.fill.gamma_multiply(a);
+            e.stroke.color = e.stroke.color.gamma_multiply(a);
+            Shape::Ellipse(e)
+        }
+        Shape::QuadraticBezier(mut b) => {
+            b.fill = b.fill.gamma_multiply(a);
+            b.stroke = faded_path_stroke(b.stroke, a);
+            Shape::QuadraticBezier(b)
+        }
+        Shape::CubicBezier(mut b) => {
+            b.fill = b.fill.gamma_multiply(a);
+            b.stroke = faded_path_stroke(b.stroke, a);
+            Shape::CubicBezier(b)
+        }
         s => s,
     }
+}
+
+/// A path's stroke faded by `a` (a solid colour; a gradient's callback is left as it is).
+fn faded_path_stroke(mut s: egui::epaint::PathStroke, a: f32) -> egui::epaint::PathStroke {
+    if let egui::epaint::ColorMode::Solid(c) = &mut s.color {
+        *c = c.gamma_multiply(a);
+    }
+    s
 }
 
 /// Text with a black border a pixel wide (the bars' labels), placed by `align` at `at`; its rect.
