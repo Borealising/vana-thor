@@ -202,6 +202,7 @@ pub struct Modern {
     /// (its heading then leaves the drag to the panel).
     drawers: std::cell::RefCell<std::collections::HashSet<String>>,
     as_panel: std::cell::Cell<bool>,
+    as_tab: std::cell::Cell<bool>,
     /// The mods' windows' titles by panel id, for their tabs.
     titles: std::cell::RefCell<HashMap<String, String>>,
     /// The top bar this frame: the span its boxes take and how far faded in (the top edge's windows sit under it).
@@ -295,6 +296,7 @@ impl Modern {
             edge_ghost: Default::default(),
             drawers: Default::default(),
             as_panel: Default::default(),
+            as_tab: Default::default(),
             titles: Default::default(),
             top_bar: Default::default(),
             cursors: Default::default(),

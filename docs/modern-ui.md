@@ -770,7 +770,8 @@ does.
   stop following the recasts' place once the recasts are moved.
 - One set of rules for every window, built-in or a mod's (user, 2026-12-05): an edge window held by a screen edge
   slides along it and folds into it; standing free, held to another window or in a tab group it is a panel like any
-  other (extras.rs as_panel: the panel frame, its heading, folded to the heading alone), joined and tabbed as they
+  other (extras.rs as_panel: the panel frame, its heading, folded to the heading alone; in a tab group the tab is its
+  heading and it never folds), joined and tabbed as they
   are, and let go by a screen edge it is held there again. Windows join to edge windows, and an edge window dropped on
   a title band becomes a tab (a host held by an edge first stands free: a tab group is never held by an edge). The
   Timers' recasts, buffs and debuffs can be one window with three tabs. A mod's tab is named by its window's title. A

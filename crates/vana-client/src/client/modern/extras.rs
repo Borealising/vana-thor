@@ -731,20 +731,33 @@ fn as_panel(
         *p.changed = true;
     }
     let side = side_of(&super::Place { float: true, ..place.clone() }, screen, width);
-    let width = if resize && place.w > 0.0 { place.w } else { width };
-    let (resize, fixed) = (resize && !folded, resize && !folded && place.h > 0.0);
+    // A tab of a group: its tab names it, so no heading, and it never folds. The group's size is its host's.
+    let host = p.host(key);
+    let folded = folded && host.is_none();
+    let sized = host.map_or(place.clone(), |h| p.place(&h));
+    let width = if resize && sized.w > 0.0 { sized.w } else { width };
+    let (resize, fixed) = (resize && !folded, resize && !folded && sized.h > 0.0);
     let mut toggle = false;
     m.as_panel.set(true);
+    m.as_tab.set(p.host(key).is_some());
     let show = super::Show { size: vec2(width, 0.0), resizable: resize, ..Default::default() };
     p.show(key, show, |ui, room| {
-        if fixed {
-            let h = (room.y - super::ROOM_MARGIN.sum().y).max(MIN_H / 2.0);
+        if !fixed {
+            toggle = add(ui, side, false, !folded);
+            return;
+        }
+        // The height set, less what stands above (the group's tabs).
+        let used = ui.cursor().min.y - ui.max_rect().min.y;
+        let h = (room.y - super::ROOM_MARGIN.sum().y - used).max(MIN_H / 2.0);
+        let layout = egui::Layout::top_down(egui::Align::Min);
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), h), layout, |ui| {
             ui.set_min_height(h);
             ui.set_max_height(h);
-        }
-        toggle = add(ui, side, fixed, !folded);
+            toggle = add(ui, side, true, true);
+        });
     });
     m.as_panel.set(false);
+    m.as_tab.set(false);
     toggle
 }
 
@@ -1053,6 +1066,10 @@ fn flyout_header(ui: &mut Ui, m: &super::Modern, text: &str, side: Side) -> egui
 }
 
 fn flyout_heading(ui: &mut Ui, m: &super::Modern, text: &str, font: FontId, side: Side) -> egui::Response {
+    // In a tab group the tab is its heading.
+    if m.as_tab.get() {
+        return ui.allocate_exact_size(Vec2::ZERO, Sense::hover()).1;
+    }
     // As a panel its drag is the panel's.
     let panel = m.as_panel.get();
     let sense = if panel { Sense::click() } else { Sense::click_and_drag() };
@@ -1860,4 +1877,82 @@ fn kind_colour(m: &super::Modern, bit: u8) -> Color32 {
         2 => "scan_npc",
         _ => "scan_monster",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use super::{edge_window, flyout_header};
+
+    /// An edge window in a tab group (the Timers' buffs and recasts, sized as one): no heading over its tabs, its
+    /// contents under them, shown even while its section is folded.
+    #[test]
+    fn tabs_name_their_edge_windows() {
+        let ctx = egui::Context::default();
+        crate::client::egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let mut m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        layout.insert("timers_buffs".into(), Place { x: 0.0, y: 0.28, w: 300.0, h: 286.0, ..Default::default() });
+        let recasts =
+            Place { x: 0.0, y: 0.24, w: 298.0, h: 195.0, tab: Some("timers_buffs".into()), ..Default::default() };
+        layout.insert("timers_recasts".into(), recasts);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let mut texts = Vec::new();
+        for k in 1..=6 {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(k as f64 * 0.3), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                m.follow_config_theme(ui.ctx(), "Neon", None);
+                m.new_frame();
+                let (mut changed, mut chat_font) = (false, 14.0);
+                let mut p = Panels {
+                    m: &m,
+                    ctx: ui.ctx(),
+                    gu: None,
+                    layout: &mut layout,
+                    vis: Default::default(),
+                    changed: &mut changed,
+                    chat_font: &mut chat_font,
+                    battle_in_all: &mut true,
+                    condense: &mut true,
+                    chat_hidden: &mut Vec::new(),
+                    folded: &mut Default::default(),
+                    scan_kinds: &mut 7,
+                    this: Default::default(),
+                    rooms: Default::default(),
+                    retail: Default::default(),
+                    focus: None,
+                    hidden: Vec::new(),
+                    placed: Default::default(),
+                    opacity: Default::default(),
+                    editing: false,
+                    fixed: Default::default(),
+                    edges: Default::default(),
+                };
+                let mm: &Modern = p.m;
+                for key in ["timers_recasts", "timers_buffs"] {
+                    // Folded: as a tab it shows all the same.
+                    edge_window(&mut p, key, 250.0, true, true, key, |ui, side, _, body| {
+                        let t = flyout_header(ui, mm, "Buffs (14)", side).clicked();
+                        if body {
+                            ui.label("Nine");
+                        }
+                        t
+                    });
+                }
+                *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+            });
+            out.textures_delta.clear();
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos.y)),
+                    _ => None,
+                })
+                .collect();
+        }
+        let y = |s: &str| texts.iter().find(|t| t.0 == s).map(|t| t.1);
+        assert_eq!(y("Buffs (14)"), None, "{texts:?}");
+        assert!(y("Nine").unwrap() > y("Buffs").unwrap() + 20.0, "{texts:?}");
+    }
 }
