@@ -655,6 +655,8 @@ impl Modern {
             hidden: Vec::new(),
             placed: Default::default(),
             opacity: Default::default(),
+            editing: false,
+            fixed: Default::default(),
         };
         let mut out = Pointer::default();
         list_panel(&mut p, gu, v, &mut out);
@@ -697,6 +699,8 @@ impl Modern {
             hidden: Vec::new(),
             placed: Default::default(),
             opacity: Default::default(),
+            editing: false,
+            fixed: Default::default(),
         };
         let mut out = creator::Pointer::default();
         creator_panel(&mut p, gu, c, &mut out);
@@ -742,6 +746,8 @@ impl Modern {
             hidden: Vec::new(),
             placed: Default::default(),
             opacity: Default::default(),
+            editing: false,
+            fixed: Default::default(),
         };
         let out = super::config::lobby(&mut p, c, v, s, sw);
         *p.m.rects.borrow_mut() = std::mem::take(&mut p.this);

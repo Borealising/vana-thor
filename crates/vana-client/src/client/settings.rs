@@ -52,6 +52,8 @@ pub struct Settings {
     /// in SettingsUi::profiles copied in (neither kept).
     pub reset_places: bool,
     pub copy_ui: Option<usize>,
+    /// Edit Layout pressed: the layout editor opens.
+    pub edit_layout: bool,
     /// A game controller read (config gamepad), and its sticks' dead zone in % of full (gamepad_deadzone).
     pub gamepad: bool,
     pub gamepad_dead: u32,
@@ -100,6 +102,7 @@ impl Settings {
             mods: crate::modpack::merged(&c.mods, &crate::modpack::folders()),
             reset_places: false,
             copy_ui: None,
+            edit_layout: false,
             gamepad: c.gamepad,
             gamepad_dead: (c.gamepad_deadzone * 100.0).round() as u32,
             mouse_camera_speed: c.mouse_camera_speed,
@@ -201,6 +204,7 @@ enum Val {
     ModernScale,
     ModernOpacity,
     ModernTheme,
+    EditLayout,
     ResetPlaces,
     Gamepad,
     PadDeadZone,
@@ -453,13 +457,24 @@ const EXTRA_TABS: [&str; 4] = ["Maps", "Timers", "Battle", "Misc."];
 /// `in_game`: the volumes are the Gameplay page's there, so the Sound page leaves them out. `modern`: the minimap's and
 /// the Timers' place and size are set by dragging them there, so those rows are left out.
 /// Rows only the modern UI's Config page shows (it groups rows by name; no classic page holds them).
-const MODERN_ONLY: &[SRow] = &[row(
-    "Theme",
-    "How the modern windows look. Themes are folders in the themes folder of the game's data (not retail).",
-    Val::ModernTheme,
-    &[],
-    When::Now,
-)];
+const MODERN_ONLY: &[SRow] = &[
+    row(
+        "Theme",
+        "How the modern windows look. Themes are folders in the themes folder of the game's data (not retail).",
+        Val::ModernTheme,
+        &[],
+        When::Now,
+    ),
+    row(
+        "Edit Layout",
+        "Shows every window, open or not, to move them and join them to each other: drop a window's edge on \
+         another's to join them, and the group then moves as one. Escape or Done ends it; /uiedit opens it too (not \
+         retail).",
+        Val::EditLayout,
+        &[(1, "Edit")],
+        When::Now,
+    ),
+];
 
 fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] {
     use Val::*;
@@ -1178,6 +1193,7 @@ impl SettingsUi {
             Val::ModernScale => self.s.modern_scale,
             Val::ModernOpacity => self.s.modern_opacity,
             Val::ResetPlaces => self.s.reset_places as u32,
+            Val::EditLayout => self.s.edit_layout as u32,
             Val::Gamepad => self.s.gamepad as u32,
             Val::PadDeadZone => self.s.gamepad_dead,
             Val::MouseCamSpeed => self.s.mouse_camera_speed,
@@ -1253,6 +1269,7 @@ impl SettingsUi {
             Val::ModernScale => self.s.modern_scale = x,
             Val::ModernOpacity => self.s.modern_opacity = x,
             Val::ResetPlaces => self.s.reset_places = x != 0,
+            Val::EditLayout => self.s.edit_layout = x != 0,
             Val::Gamepad => self.s.gamepad = x != 0,
             Val::PadDeadZone => self.s.gamepad_dead = x,
             Val::MouseCamSpeed => self.s.mouse_camera_speed = x,

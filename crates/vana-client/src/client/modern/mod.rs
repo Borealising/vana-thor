@@ -17,6 +17,7 @@ mod command;
 mod config;
 mod craft;
 mod ctxmenu;
+mod edit;
 mod equip;
 mod extras;
 mod favs;
@@ -107,6 +108,8 @@ pub struct Modern {
     /// animations).
     now: std::cell::Cell<f64>,
     appear: std::cell::RefCell<HashMap<String, (f64, u64)>>,
+    /// The layout editor's drag and switches (edit.rs).
+    edit: std::cell::RefCell<edit::State>,
     theme_checked: std::time::Instant,
     art: Art,
     /// The chat window's tab and whether its settings are open.
@@ -220,6 +223,7 @@ impl Modern {
             theme_want: String::new(),
             now: Default::default(),
             appear: Default::default(),
+            edit: Default::default(),
             theme_checked: std::time::Instant::now(),
             art: Art::load(ctx),
             chat_tab: Default::default(),
@@ -440,6 +444,8 @@ impl Modern {
             hidden: modern_hidden(w),
             placed: w.lua.placed(),
             opacity: w.lua.window_opacities(&w.window_opacity),
+            editing: w.ui_edit && w.modern,
+            fixed: Default::default(),
         };
         // The chat window first: what sits on it places by this frame's height.
         self.chat_edge.set(None);
@@ -504,6 +510,9 @@ impl Modern {
         event_input(&mut p, w);
         if modes::editor(&mut p, &mut w.uimodes_open, &mut cfg.modern_modes, mode, &mod_windows) {
             *p.changed = true;
+        }
+        if edit::draw(&mut p, &mut w.ui_edit) {
+            w.sounds.push(crate::audio::Ui::Select as u32);
         }
         ctxmenu::draw(self, ctx, w);
         w.ctx_menu_open = self.ctx_menu.borrow().is_some() || self.chat_menu.borrow().is_some();
@@ -674,6 +683,10 @@ struct Panels<'a> {
     placed: HashMap<String, super::lua::Placed>,
     /// Each window's opacity that is not 1 (per-window opacity: the player's, else its mod's), by panel id.
     opacity: HashMap<String, f32>,
+    /// The layout editor is on (edit.rs): every panel shows and only the editor moves them.
+    editing: bool,
+    /// The panels drawn this frame at a fixed point (beside another, a prompt): the editor leaves them be.
+    fixed: std::collections::HashSet<String>,
 }
 
 /// The panel that takes the keys now, as the key dispatch (client/mod.rs) routes them: the prompt, the chat line, an
@@ -1291,6 +1304,11 @@ impl<'a> Panels<'a> {
         // not drawn either.
         let placed = self.placed.get(id).copied();
         let vis = self.vis(id) * placed.map_or(1.0, |p| p.alpha) * self.opacity.get(id).copied().unwrap_or(1.0);
+        // The layout editor shows every panel the modes hide or fade.
+        let vis = if self.editing { 1.0 } else { vis };
+        if o.at.is_some() {
+            self.fixed.insert(id.to_string());
+        }
         if self.hidden.contains(&id) {
             // Where it would stand now at its last size, for a mod's replacement (ui.native.rect, HUD anchors).
             let size = self.m.sizes.borrow().get(id).copied();
@@ -1358,7 +1376,7 @@ impl<'a> Panels<'a> {
         let shown = egui::Area::new(Id::unique(("modern panel", id)))
             .order(Order::Middle)
             .current_pos(pos)
-            .movable(at.is_none())
+            .movable(at.is_none() && !self.editing)
             .constrain(at.is_none() && !exact)
             .show(ctx, |ui| {
                 ui.multiply_opacity(vis);
@@ -1954,6 +1972,109 @@ mod panel_tests {
         assert!(!serde_json::to_string(&p).unwrap().contains("dock"));
     }
 
+    /// The layout editor joins a panel let go by another's edge, and outside it a drag on the joined panel moves both.
+    #[test]
+    fn editor_joins_and_groups_move() {
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let mut rects: HashMap<String, Rect> = HashMap::new();
+        // One frame: the two panels, then the editor while `editing`; the pointer's events this frame.
+        let mut frame = |layout: &mut Layout, editing: bool, t: f64, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+            let mut out = HashMap::new();
+            egui_pass(&ctx, raw, |ui| {
+                let (mut changed, mut chat_font) = (false, 14.0);
+                let mut p = Panels {
+                    m: &m,
+                    ctx: ui.ctx(),
+                    gu: None,
+                    layout,
+                    vis: Default::default(),
+                    changed: &mut changed,
+                    chat_font: &mut chat_font,
+                    battle_in_all: &mut true,
+                    condense: &mut true,
+                    chat_hidden: &mut Vec::new(),
+                    folded: &mut Default::default(),
+                    scan_kinds: &mut 7,
+                    this: Default::default(),
+                    rooms: Default::default(),
+                    retail: Default::default(),
+                    focus: None,
+                    hidden: Vec::new(),
+                    placed: Default::default(),
+                    opacity: Default::default(),
+                    editing,
+                    fixed: Default::default(),
+                };
+                for id in ["cast", "countdown"] {
+                    p.panel(id, None, 220.0, |ui| {
+                        ui.label(id);
+                    });
+                }
+                if editing {
+                    m.edit.borrow_mut().hide_closed = true;
+                    edit::draw(&mut p, &mut true);
+                }
+                out = p.this.clone();
+                *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+            });
+            out
+        };
+        let mv = |p: Pos2| egui::Event::PointerMoved(p);
+        let button = |p: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let mut t = 0.0;
+        for _ in 0..3 {
+            t += 0.1;
+            rects = frame(&mut layout, true, t, vec![]);
+        }
+        let (cast, cd) = (rects["cast"], rects["countdown"]);
+        // Grab the countdown and bring its top to 6 points under the cast bar's bottom, left edges 5 apart.
+        let grab = cd.center();
+        let target = pos2(cast.min.x + 5.0 + (grab.x - cd.min.x), cast.max.y + 6.0 + (grab.y - cd.min.y));
+        let mut evs = vec![vec![mv(grab), button(grab, true)]];
+        for k in 1..=6 {
+            evs.push(vec![mv(grab + (target - grab) * (k as f32 / 6.0))]);
+        }
+        evs.push(vec![button(target, false)]);
+        for e in evs {
+            t += 0.05;
+            rects = frame(&mut layout, true, t, e);
+        }
+        let a = layout.get("countdown").and_then(|p| p.anchor.clone()).expect("joined");
+        assert_eq!((a.to.as_str(), a.from, a.at), ("cast", [0.0, 0.0], [0.0, 1.0]));
+        for _ in 0..2 {
+            t += 0.1;
+            rects = frame(&mut layout, false, t, vec![]);
+        }
+        let (cast, cd) = (rects["cast"], rects["countdown"]);
+        assert!((cd.min.x - cast.min.x).abs() < 0.5 && (cd.min.y - (cast.max.y + 4.0)).abs() < 0.5, "{cast:?} {cd:?}");
+        // Out of the editor, dragging the countdown moves the cast bar with it.
+        let grab = cd.center();
+        let to = grab + vec2(120.0, 40.0);
+        let mut evs = vec![vec![mv(grab), button(grab, true)]];
+        for k in 1..=6 {
+            evs.push(vec![mv(grab + (to - grab) * (k as f32 / 6.0))]);
+        }
+        evs.push(vec![button(to, false)]);
+        evs.push(vec![]);
+        for e in evs {
+            t += 0.05;
+            rects = frame(&mut layout, false, t, e);
+        }
+        assert!((rects["cast"].min.x - cast.min.x - 120.0).abs() < 2.0, "{:?} from {cast:?}", rects["cast"]);
+        assert!((rects["countdown"].min.y - (rects["cast"].max.y + 4.0)).abs() < 0.5);
+        assert!(layout.get("countdown").and_then(|p| p.anchor.as_ref()).is_some());
+    }
+
     /// A group moves as one: dragging any panel in it moves the panel at its root.
     #[test]
     fn groups_move_by_their_root() {
@@ -1987,6 +2108,8 @@ mod panel_tests {
                 hidden: Vec::new(),
                 placed: Default::default(),
                 opacity: Default::default(),
+                editing: false,
+                fixed: Default::default(),
             };
             assert_eq!(p.root("combat"), "chat");
             assert_eq!(p.root("chat"), "chat");
@@ -2043,6 +2166,8 @@ mod panel_tests {
                     hidden: Vec::new(),
                     placed: Default::default(),
                     opacity: Default::default(),
+                    editing: false,
+                    fixed: Default::default(),
                 };
                 let combat = p.panel("combat", None, 200.0, |ui| {
                     ui.label("Attack");
@@ -2125,6 +2250,8 @@ mod panel_tests {
                     hidden: Vec::new(),
                     placed,
                     opacity: Default::default(),
+                    editing: false,
+                    fixed: Default::default(),
                 };
                 seen.push(p.panel("focus", None, 200.0, |ui| {
                     ui.label("Focus");

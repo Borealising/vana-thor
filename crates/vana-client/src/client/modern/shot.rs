@@ -518,6 +518,8 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
         hidden: Vec::new(),
         placed: Default::default(),
         opacity: Default::default(),
+        editing: false,
+        fixed: Default::default(),
     };
     // The chat window first, as the layer draws it: the location panel sits on it.
     let wh = [0x80, 0x80, 0x80, 0x80];
@@ -759,6 +761,10 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
     if opts.rows.is_some() || opts.borders.is_some() {
         menu_sample(&mut p);
     }
+    if opts.edit {
+        p.editing = true;
+        super::edit::draw(&mut p, &mut true);
+    }
     *m.rects.borrow_mut() = std::mem::take(&mut p.this);
     if opts.borders.is_some() {
         edge_sample(m, ctx);
@@ -819,6 +825,8 @@ pub struct Opts {
     pub borders: Option<String>,
     /// A theme by name.
     pub theme: Option<String>,
+    /// The layout editor over the panels.
+    pub edit: bool,
     /// The windows' background opacity.
     pub opacity: f32,
     /// A panel of the kit's controls.

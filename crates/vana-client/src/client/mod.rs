@@ -3044,6 +3044,11 @@ fn world_hud(
                 // (FUN_101dd4c0) read ids 0..3 instead, bound with no flag: Shift + arrows still step them.
                 egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight
                     if modifiers.shift && !arrows_take_shift(world) => {}
+                // Ours: Escape ends the modern layout editor (/uiedit).
+                egui::Key::Escape if world.modern && world.ui_edit => {
+                    world.ui_edit = false;
+                    world.sounds.push(crate::audio::Ui::Cancel as u32);
+                }
                 // Ours: Escape closes the modern UI Modes editor (/uimodes), drawn over everything.
                 egui::Key::Escape if world.modern && world.uimodes_open => {
                     world.uimodes_open = false;
@@ -8335,6 +8340,8 @@ struct World {
     recent_save: bool,
     /// The modern UI Modes editor is open (/uimodes, modern/modes.rs).
     uimodes_open: bool,
+    /// The modern layout editor is on (/uiedit, Settings' Edit Layout; modern/edit.rs).
+    ui_edit: bool,
     /// Favourites (favs.rs keys, the strip's order), whether the strip shows, and whether either changed since the save.
     favourites: Vec<String>,
     fav_strip: bool,
@@ -11044,6 +11051,7 @@ impl App {
                             recent_picks: self.cfg.modern_recent.get(&login.name).cloned().unwrap_or_default(),
                             recent_save: false,
                             uimodes_open: false,
+                            ui_edit: false,
                             favourites: self.cfg.modern_favourites.get(&login.name).cloned().unwrap_or_default(),
                             fav_strip: self.cfg.modern_fav_strip,
                             fav_save: false,
@@ -17932,6 +17940,9 @@ impl App {
                         save = true;
                     }
                     copy_ui = s.s.copy_ui.take().and_then(|k| s.profiles.get(k).cloned());
+                    if std::mem::take(&mut s.s.edit_layout) {
+                        world.ui_edit = world.modern;
+                    }
                 }
                 if let Some(from) = copy_ui {
                     uiconf::copy_from(&mut self.cfg, world, &from);

@@ -668,6 +668,9 @@ enum Cmd {
         /// A theme by name (Bronze, Neon, or one in the themes folder).
         #[arg(long)]
         theme: Option<String>,
+        /// The layout editor over the panels.
+        #[arg(long)]
+        edit: bool,
         /// The windows' background opacity (config modern_opacity).
         #[arg(long, default_value_t = 0.85)]
         opacity: f32,
@@ -1542,6 +1545,7 @@ fn main() -> Result<()> {
             rows,
             borders,
             theme,
+            edit,
             opacity,
             kit,
             alliance,
@@ -1568,6 +1572,7 @@ fn main() -> Result<()> {
                     rows,
                     borders,
                     theme,
+                    edit,
                     opacity,
                     kit,
                     alliance,
