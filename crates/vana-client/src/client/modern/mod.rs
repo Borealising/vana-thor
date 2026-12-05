@@ -380,8 +380,9 @@ impl Modern {
     }
 
     /// The configured theme, egui's style by it and its game art, outside the world too: every lobby window follows
-    /// it (the world's frame follows it again in `ui`).
+    /// it (the world's frame follows it again in `ui`). The clock the windows open by moves on here, every frame.
     pub fn follow_config_theme(&mut self, ctx: &Context, want: &str, gu: Option<&GameUi>) {
+        self.now.set(ctx.input(|i| i.time));
         self.follow_theme(ctx, want);
         self.style_egui(ctx);
         if let Some(gu) = gu {
@@ -2644,6 +2645,51 @@ mod panel_tests {
         let grab = pos2(bf.center().x, bf.max.y - 20.0);
         drag(&mut layout, false, grab, grab - vec2(bf.min.x + 30.0, 0.0));
         assert!(layout.get("timers_buffs").is_some_and(|p| !p.float && p.x == 0.0), "{:?}", layout.get("timers_buffs"));
+    }
+
+    /// Outside the world (the select screen) a window of a theme with open animations opens all the way: its clock moves
+    /// on with the frames.
+    #[test]
+    fn lobby_windows_open_in_an_animated_theme() {
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let mut m = Modern::new(&ctx);
+        let mut opened = 0.0;
+        for k in 1..=20 {
+            let raw = egui::RawInput { time: Some(k as f64 * 0.05), ..Default::default() };
+            egui_pass(&ctx, raw, |ui| {
+                m.follow_config_theme(ui.ctx(), "Neon", None);
+                assert!(m.theme.look.anim > 0.0);
+                let mut layout = Layout::new();
+                let (mut changed, mut chat_font) = (false, 14.0);
+                let p = Panels {
+                    m: &m,
+                    ctx: ui.ctx(),
+                    gu: None,
+                    layout: &mut layout,
+                    vis: Default::default(),
+                    changed: &mut changed,
+                    chat_font: &mut chat_font,
+                    battle_in_all: &mut true,
+                    condense: &mut true,
+                    chat_hidden: &mut Vec::new(),
+                    folded: &mut Default::default(),
+                    scan_kinds: &mut 7,
+                    this: Default::default(),
+                    rooms: Default::default(),
+                    retail: Default::default(),
+                    focus: Some("select"),
+                    hidden: Vec::new(),
+                    placed: Default::default(),
+                    opacity: Default::default(),
+                    editing: false,
+                    fixed: Default::default(),
+                    edges: Default::default(),
+                };
+                opened = p.opened("select");
+            });
+        }
+        assert!(opened > 0.99, "{opened}");
     }
 
     /// A group moves as one: dragging any panel in it moves the panel at its root.
