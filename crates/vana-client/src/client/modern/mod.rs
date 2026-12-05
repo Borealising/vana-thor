@@ -1199,10 +1199,6 @@ impl<'a> Panels<'a> {
             _ => None,
         });
         let mut p = saved.or_else(|| self.retail.get(id).cloned()).unwrap_or_else(|| default_place(id));
-        // A save from before anchors: its dock as one.
-        if let Some(d) = p.dock.take() {
-            p.anchor = p.anchor.or(Some(d.anchor()));
-        }
         // An anchor on an edge window (saved before they refused them) gives way to the place itself.
         if p.anchor.as_ref().is_some_and(|a| EDGE.contains(&a.to.as_str())) {
             p.anchor = None;
@@ -2052,8 +2048,9 @@ mod panel_tests {
             assert_eq!(anchored(&d.anchor(), t, size), old);
         }
         let p: Place = serde_json::from_str(r#"{"dock":{"to":"party","gap":4.0,"dx":0.0}}"#).unwrap();
-        assert_eq!(p.dock.as_ref().map(|d| d.anchor()), Some(Anchor::on("party", 4.0, 0.0)));
-        assert!(!serde_json::to_string(&p).unwrap().contains("dock"));
+        assert_eq!(p.anchor, Some(Anchor::on("party", 4.0, 0.0)));
+        let saved = serde_json::to_string(&p).unwrap();
+        assert!(!saved.contains("dock") && saved.contains("anchor"), "{saved}");
     }
 
     /// The layout editor joins a panel let go by another's edge, and outside it a drag on the joined panel moves both.

@@ -610,18 +610,15 @@ impl Default for ModernModes {
 
 /// A modern UI panel's place: its left and top (or, for the panels that grow upward, its bottom `b`) as fractions of the
 /// screen, so it keeps its place whatever the Interface Size or the resolution; for the chat window its room in points
-/// (0: the default); or docked on another panel.
+/// (0: the default); or held to another panel.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, from = "SavedPlace")]
 pub struct ModernPlace {
     pub x: f32,
     pub y: f32,
     pub w: f32,
     pub h: f32,
     pub b: f32,
-    /// The old docking (read from saves before anchors; turned into `anchor` as it is read).
-    #[serde(skip_serializing)]
-    pub dock: Option<ModernDock>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anchor: Option<ModernAnchor>,
     /// Merged into another panel's tabs (not retail): that panel's id. The group shows one at a time, at its place.
@@ -631,6 +628,29 @@ pub struct ModernPlace {
     pub float: bool,
     /// An edge window held by the top (1) or the bottom (2) edge, x its left; 0 the left or right edge by x's sign.
     pub edge: u8,
+}
+
+/// A place as saved, a save from before anchors with its `dock`: read as that anchor.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SavedPlace {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    b: f32,
+    dock: Option<ModernDock>,
+    anchor: Option<ModernAnchor>,
+    tab: Option<String>,
+    float: bool,
+    edge: u8,
+}
+
+impl From<SavedPlace> for ModernPlace {
+    fn from(s: SavedPlace) -> Self {
+        let anchor = s.anchor.or_else(|| s.dock.map(|d| d.anchor()));
+        ModernPlace { x: s.x, y: s.y, w: s.w, h: s.h, b: s.b, anchor, tab: s.tab, float: s.float, edge: s.edge }
+    }
 }
 
 /// A panel sitting on another: `gap` points between its bottom and the other's top, `dx` from the other's left, or
@@ -1343,6 +1363,10 @@ mod tests {
     fn lost(a: &serde_json::Value, b: &serde_json::Value, at: &str) -> Option<String> {
         match (a, b) {
             (serde_json::Value::Object(a), serde_json::Value::Object(b)) => a.iter().find_map(|(k, v)| {
+                // A panel's old dock is saved as its anchor.
+                if k == "dock" && (v.is_null() || b.contains_key("anchor")) {
+                    return None;
+                }
                 b.get(k).map_or_else(|| Some(format!("{at}.{k} dropped")), |w| lost(v, w, &format!("{at}.{k}")))
             }),
             (serde_json::Value::Array(a), serde_json::Value::Array(b)) if a.len() == b.len() => {
