@@ -32,9 +32,9 @@ pub const PANELS: [(&str, &str, [f32; 2]); 22] = [
     ("blklist", "Block List", [320.0, 300.0]),
 ];
 
-/// How near (points) an edge must come to another panel's to join it, the gap left between joined panels, and the
-/// grid's step.
-const SNAP: f32 = 14.0;
+/// How near (pixels, whatever the interface size) an edge must come to another panel's to join it; the gap left
+/// between joined panels and the grid's step, in points.
+const SNAP_PX: f32 = 18.0;
 const GAP: f32 = 4.0;
 const GRID: f32 = 8.0;
 
@@ -44,6 +44,10 @@ pub struct State {
     drag: Option<Drag>,
     grid: bool,
     pub(super) hide_closed: bool,
+    /// Each panel's size when last really drawn (never an outline's, which would grow on itself).
+    seen: std::collections::HashMap<String, Vec2>,
+    /// The panels drawn as outlines this frame.
+    ghosts: std::collections::HashSet<String>,
 }
 
 struct Drag {
@@ -73,6 +77,7 @@ fn point(r: Rect, f: [f32; 2]) -> Pos2 {
 /// The best join for a panel at `r`: the other panel, the anchor, and how far `r` moves to sit exactly there. Its
 /// edges meet another's opposite edge, aligned at their starts, middles or ends.
 fn snap(p: &Panels, id: &str, r: Rect) -> Option<(Anchor, Vec2)> {
+    let reach = SNAP_PX / p.ctx.pixels_per_point();
     let mut best: Option<(f32, Anchor, Vec2)> = None;
     for (to, t) in &p.this {
         if to == id || p.fixed.contains(to) || EDGE.contains(&to.as_str()) || to == "uiedit" || p.rests_on(to, id) {
@@ -89,7 +94,7 @@ fn snap(p: &Panels, id: &str, r: Rect) -> Option<(Anchor, Vec2)> {
                 let want = point(*t, at) + dir;
                 let d = want - point(r, from);
                 let dist = d.length();
-                if dist < SNAP && best.as_ref().is_none_or(|b| dist < b.0) {
+                if dist < reach && best.as_ref().is_none_or(|b| dist < b.0) {
                     let a = Anchor { to: to.clone(), from, at, off: [dir.x, dir.y] };
                     best = Some((dist, a, d));
                 }
@@ -125,13 +130,21 @@ fn closed(p: &mut Panels) {
         if p.this.contains_key(id) || p.hidden.contains(&id) {
             continue;
         }
-        let size = m.sizes.borrow().get(id).copied().unwrap_or(vec2(size[0], size[1]));
+        let size = m.edit.borrow().seen.get(id).copied().unwrap_or(vec2(size[0], size[1]));
         let title = Title { icon: None, text: label, note: Some("not open"), name: false };
-        let show = Show { title: Some(title), size: vec2(size.x, 0.0), frame: "window_inactive", ..Default::default() };
+        let show = Show {
+            title: Some(title),
+            size: vec2(size.x, 0.0),
+            frame: "window_inactive",
+            alpha: 0.8,
+            ..Default::default()
+        };
         p.show(id, show, |ui, room| {
-            let h = (size.y - 70.0).max(8.0);
+            // The title row and the margins take about 74 points of it.
+            let h = (size.y - 74.0).max(8.0);
             ui.allocate_exact_size(vec2(room.x - 44.0, h), Sense::hover());
         });
+        m.edit.borrow_mut().ghosts.insert(id.to_string());
     }
 }
 
@@ -227,7 +240,7 @@ fn overlay(p: &mut Panels) {
     let mut translate: Option<(String, Vec2)> = None;
     let mut preview: Option<(Rect, Rect)> = None;
     for (id, r) in &ids {
-        let resp = egui::Area::new(Id::unique(("modern edit", id.as_str())))
+        let shown = egui::Area::new(Id::unique(("modern edit", id.as_str())))
             .order(Order::Foreground)
             .fixed_pos(r.min)
             .show(ctx, |ui| {
@@ -270,8 +283,12 @@ fn overlay(p: &mut Panels) {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                 }
                 resp
-            })
-            .inner;
+            });
+        let ghost = m.edit.borrow().ghosts.contains(id.as_str());
+        if !ghost || dragging.as_deref() == Some(id.as_str()) {
+            ctx.move_to_top(shown.response.layer_id);
+        }
+        let resp = shown.inner;
         if resp.secondary_clicked() && p.place(id).anchor.is_some() {
             moves.push((id.clone(), place_at(p, id, r.min, r.size())));
         }
@@ -299,10 +316,11 @@ fn overlay(p: &mut Panels) {
         }
         let s = ctx.content_rect();
         // The screen's edges hold a panel near them.
-        min.x = if (min.x - s.min.x).abs() < SNAP { s.min.x } else { min.x };
-        min.y = if (min.y - s.min.y).abs() < SNAP { s.min.y } else { min.y };
-        min.x = if (s.max.x - (min.x + r.width())).abs() < SNAP { s.max.x - r.width() } else { min.x };
-        min.y = if (s.max.y - (min.y + r.height())).abs() < SNAP { s.max.y - r.height() } else { min.y };
+        let reach = SNAP_PX / ctx.pixels_per_point();
+        min.x = if (min.x - s.min.x).abs() < reach { s.min.x } else { min.x };
+        min.y = if (min.y - s.min.y).abs() < reach { s.min.y } else { min.y };
+        min.x = if (s.max.x - (min.x + r.width())).abs() < reach { s.max.x - r.width() } else { min.x };
+        min.y = if (s.max.y - (min.y + r.height())).abs() < reach { s.max.y - r.height() } else { min.y };
         let moved = Rect::from_min_size(min, r.size());
         let join = if group { None } else { snap(p, id, moved) };
         let shown_at = join.as_ref().map_or(moved, |(_, d)| moved.translate(*d));
@@ -354,10 +372,19 @@ fn overlay(p: &mut Panels) {
 /// The editor over the frame's panels (after every panel is drawn); `open` goes false on Done. True when one of its
 /// buttons was pressed.
 pub fn draw(p: &mut Panels, open: &mut bool) -> bool {
+    {
+        let mut e = p.m.edit.borrow_mut();
+        e.ghosts.clear();
+        for (id, r) in &p.this {
+            e.seen.insert(id.clone(), r.size());
+        }
+    }
     if !p.editing {
         p.m.edit.borrow_mut().drag = None;
         return false;
     }
+    // The chat window stays at its full room (what rides on it would slide as it folds).
+    p.m.arranging.set(true);
     closed(p);
     let grid = p.m.edit.borrow().grid;
     backdrop(p, grid);

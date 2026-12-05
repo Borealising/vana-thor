@@ -1982,7 +1982,7 @@ mod panel_tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
         let mut rects: HashMap<String, Rect> = HashMap::new();
         // One frame: the two panels, then the editor while `editing`; the pointer's events this frame.
-        let mut frame = |layout: &mut Layout, editing: bool, t: f64, events: Vec<egui::Event>| {
+        let frame = |layout: &mut Layout, editing: bool, t: f64, events: Vec<egui::Event>| {
             let raw = egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
             let mut out = HashMap::new();
             egui_pass(&ctx, raw, |ui| {
