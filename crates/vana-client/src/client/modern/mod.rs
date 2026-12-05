@@ -93,7 +93,7 @@ pub use storage::key as storage_key;
 use theme::{Art, LABEL, NAME, STRONG};
 pub use theme::{Theme, frame_image, names as theme_names, sprite_pixels};
 
-pub use crate::config::{ModernDock as Dock, ModernLayout as Layout, ModernPlace as Place};
+pub use crate::config::{ModernAnchor as Anchor, ModernLayout as Layout, ModernPlace as Place};
 use std::collections::HashMap;
 
 /// The modern Wide Scan list's filtered rows depend on: the rows' build, the origin, the area, the kinds, the text.
@@ -737,11 +737,13 @@ const IMAGE_KEEP: f64 = 60.0;
 /// The windows on a screen edge (extras.rs edge_window): they slide along it, so nothing docks on them.
 const EDGE: [&str; 7] = ["timers", "minimap", "widescan", "regime", "timers_recasts", "timers_buffs", "timers_debuffs"];
 
-impl Dock {
-    /// The side of the panel it sits on that `dx` counts from.
-    fn x(&self, t: Rect) -> f32 {
-        if self.right { t.max.x } else { t.min.x }
-    }
+/// Where a panel `size` big stands held by `a` to the rect `t`.
+fn anchored(a: &Anchor, t: Rect, size: Vec2) -> Pos2 {
+    t.min
+        + vec2(
+            a.at[0] * t.width() + a.off[0] - a.from[0] * size.x,
+            a.at[1] * t.height() + a.off[1] - a.from[1] * size.y,
+        )
 }
 
 /// Where each panel starts (the user's arrangement, 2026-10-26): the chat and party windows on the screen's
@@ -750,14 +752,11 @@ impl Dock {
 /// the Timers at the left under the top bar, the main menu and the minimap at the right.
 fn default_place(id: &str) -> Place {
     let at = |x, y| Place { x, y, ..Default::default() };
-    let on =
-        |to: &str| Place { dock: Some(Dock { to: to.into(), gap: 4.0, dx: 0.0, right: false }), ..Default::default() };
+    let on = |to: &str| Place { anchor: Some(Anchor::on(to, 4.0, 0.0)), ..Default::default() };
     match id {
         "chat" => Place { x: 0.0121, b: 0.9998, ..Default::default() },
         "party" => Place { x: 0.8836, b: 0.9992, ..Default::default() },
-        "where" => {
-            Place { dock: Some(Dock { to: "chat".into(), gap: -0.5, dx: 1.25, right: false }), ..Default::default() }
-        }
+        "where" => Place { anchor: Some(Anchor::on("chat", -0.5, 1.25)), ..Default::default() },
         "combat" => on("where"),
         "target" => on("party"),
         // Ours: the focus and last targets on the target panel.
@@ -1171,9 +1170,13 @@ impl<'a> Panels<'a> {
             _ => None,
         });
         let mut p = saved.or_else(|| self.retail.get(id).cloned()).unwrap_or_else(|| default_place(id));
-        // A dock on an edge window (saved before they refused them) gives way to the place itself.
-        if p.dock.as_ref().is_some_and(|d| EDGE.contains(&d.to.as_str())) {
-            p.dock = None;
+        // A save from before anchors: its dock as one.
+        if let Some(d) = p.dock.take() {
+            p.anchor = p.anchor.or(Some(d.anchor()));
+        }
+        // An anchor on an edge window (saved before they refused them) gives way to the place itself.
+        if p.anchor.as_ref().is_some_and(|a| EDGE.contains(&a.to.as_str())) {
+            p.anchor = None;
         }
         if BOTTOM.contains(&id) && p.b <= 0.0 {
             p.b = default_place(id).b;
@@ -1187,12 +1190,13 @@ impl<'a> Panels<'a> {
         vec2(if p.w > 0.0 { p.w } else { size.x }, if p.h > 0.0 { p.h } else { size.y })
     }
 
-    /// A panel's top left for its height `h`: on the panel it is docked on, else from its place.
+    /// A panel's top left for its height `h`: held to the panel it is anchored to, else from its place.
     fn resolve(&self, id: &str, place: &Place, h: f32) -> Pos2 {
-        if let Some(d) = &place.dock
-            && let Some(t) = self.target(&d.to, 0)
+        if let Some(a) = &place.anchor
+            && let Some(t) = self.target(&a.to, 0)
         {
-            return pos2(d.x(t) + d.dx, t.min.y - d.gap - h);
+            let w = self.m.rects.borrow().get(id).map_or(0.0, |r| r.width());
+            return anchored(a, t, vec2(w, h));
         }
         let s = self.ctx.content_rect();
         // A bottom-placed panel's bottom on a whole pixel (its height changing must not move it).
@@ -1217,8 +1221,8 @@ impl<'a> Panels<'a> {
         pos2(right - w, y)
     }
 
-    /// The rect a panel docks on: drawn this frame, else last frame, else (not shown) no height where it would sit,
-    /// so what sits on it falls to what it sits on.
+    /// The rect a panel is held to: drawn this frame, else last frame, else (not shown) no size where it would stand,
+    /// so what is held to it falls to what it is held to.
     fn target(&self, id: &str, depth: u8) -> Option<Rect> {
         if depth > 8 {
             return None;
@@ -1230,54 +1234,52 @@ impl<'a> Panels<'a> {
             return Some(r);
         }
         let place = self.place(id);
-        let at = match &place.dock {
-            Some(d) => {
-                let t = self.target(&d.to, depth + 1)?;
-                pos2(d.x(t) + d.dx, t.min.y - d.gap)
-            }
-            None => self.resolve(id, &Place { dock: None, ..place }, 0.0),
+        let at = match &place.anchor {
+            Some(a) => anchored(a, self.target(&a.to, depth + 1)?, Vec2::ZERO),
+            None => self.resolve(id, &Place { anchor: None, ..place }, 0.0),
         };
         Some(Rect::from_min_size(at, Vec2::ZERO))
     }
 
-    /// Whether `a` sits on `b`, directly or through others.
+    /// Whether `a` is held to `b`, directly or through others.
     fn rests_on(&self, a: &str, b: &str) -> bool {
         let mut cur = a.to_string();
         for _ in 0..8 {
-            match self.place(&cur).dock {
-                Some(d) if d.to == b => return true,
-                Some(d) => cur = d.to,
+            match self.place(&cur).anchor {
+                Some(x) if x.to == b => return true,
+                Some(x) => cur = x.to,
                 None => return false,
             }
         }
         false
     }
 
-    /// A panel let go with its bottom within 5 pixels of another's top, over it, docks there and keeps the distance.
-    fn dock_for(&self, id: &str, r: Rect) -> Option<Dock> {
-        let tol = 5.0 / self.ctx.pixels_per_point();
-        let last = self.m.rects.borrow();
-        let mut best: Option<(f32, Dock)> = None;
-        for (to, t) in self.this.iter().chain(last.iter().filter(|(k, _)| !self.this.contains_key(*k))) {
-            let gap = t.min.y - r.max.y;
-            if to == id
-                || EDGE.contains(&to.as_str())
-                || gap.abs() > tol
-                || r.max.x <= t.min.x
-                || r.min.x >= t.max.x
-                || self.rests_on(to, id)
-            {
-                continue;
-            }
-            if best.as_ref().is_none_or(|(g, _)| gap.abs() < *g) {
-                let right = self.place(to).x < 0.0;
-                best = Some((
-                    gap.abs(),
-                    Dock { to: to.clone(), gap, dx: r.min.x - if right { t.max.x } else { t.min.x }, right },
-                ));
+    /// The panel at the root of `id`'s group: the one it is held to, through others, that is held to nothing.
+    fn root(&self, id: &str) -> String {
+        let mut cur = id.to_string();
+        for _ in 0..8 {
+            match self.place(&cur).anchor {
+                Some(a) => cur = a.to,
+                None => break,
             }
         }
-        best.map(|b| b.1)
+        cur
+    }
+
+    /// A panel's place moved by `d` points (kept on its side of the screen).
+    fn translate(&mut self, id: &str, d: Vec2) {
+        let s = self.ctx.content_rect();
+        let (sw, sh) = (s.width().max(1.0), s.height().max(1.0));
+        let mut p = self.place(id);
+        let x = p.x + d.x / sw;
+        p.x = if p.x >= 0.0 { x.clamp(0.0, 0.99) } else { x.clamp(-1.0, -0.0001) };
+        if BOTTOM.contains(&id) {
+            p.b = (p.b + d.y / sh).clamp(0.05, 1.0);
+        } else {
+            p.y = (p.y + d.y / sh).clamp(0.0, 0.99);
+        }
+        self.layout.insert(id.to_string(), p);
+        *self.changed = true;
     }
 
     /// The panel itself: the pack's window frame behind its title row and contents, moved by a drag on its background
@@ -1467,7 +1469,7 @@ impl<'a> Panels<'a> {
         if log::log_enabled!(log::Level::Debug)
             && SEEN.with(|s| s.borrow_mut().insert(id.to_string(), pos).is_none_or(|p| (p - pos).length() > 0.5))
         {
-            log::debug!("panel {id}: pos {pos:?} h {h} rect {r:?} showing {showing:?} dock {:?}", place.dock);
+            log::debug!("panel {id}: pos {pos:?} h {h} rect {r:?} showing {showing:?} anchor {:?}", place.anchor);
         }
         self.this.insert(id.to_string(), showing);
         if let Some(fh) = o.full {
@@ -1481,10 +1483,18 @@ impl<'a> Panels<'a> {
         let (sw, sh) = (screen.width().max(1.0), screen.height().max(1.0));
         // egui drags a movable window from the press: a click that never moves it leaves its place (and dock) alone.
         let moved = shown.response.total_drag_delta().is_some_and(|d| d.length() > 2.0);
-        if shown.response.dragged() && (moved || m.dragging.borrow().as_deref() == Some(id)) {
+        let root = self.root(id);
+        if shown.response.dragged() && (moved || m.dragging.borrow().as_deref() == Some(id)) && root != id {
+            // Held to another: the whole group moves, by how far this one was dragged.
             *m.dragging.borrow_mut() = Some(id.to_string());
             m.arranging.set(true);
-            place.dock = None;
+            let d = r.min - pos;
+            if d.length() > 0.0 {
+                self.translate(&root, d);
+            }
+        } else if shown.response.dragged() && (moved || m.dragging.borrow().as_deref() == Some(id)) {
+            *m.dragging.borrow_mut() = Some(id.to_string());
+            m.arranging.set(true);
             place.x = r.min.x / sw;
             if bottom {
                 // From its top and the height it is placed by: a drawn rect a pixel taller crept it down every frame.
@@ -1496,13 +1506,11 @@ impl<'a> Panels<'a> {
         }
         if shown.response.drag_stopped() && m.dragging.borrow().as_deref() == Some(id) {
             *m.dragging.borrow_mut() = None;
-            place.dock = self.dock_for(id, r);
-            changed = true;
         }
         // A resize moves the bottom with the pointer: a bottom-placed panel keeps its top.
         if let Some(g) = shown.inner {
             (place.w, place.h) = ((room.x + g.x).max(240.0), (room.y + g.y).max(60.0));
-            if bottom && place.dock.is_none() {
+            if bottom && place.anchor.is_none() {
                 place.b = (r.min.y + if h > 0.0 { h } else { r.height() } + g.y) / sh;
             }
             m.arranging.set(true);
@@ -1931,6 +1939,69 @@ mod panel_tests {
     use super::*;
     use crate::client::egui_pass;
 
+    /// An old save's dock reads as the anchor that puts the panel in the same place.
+    #[test]
+    fn docks_read_as_anchors() {
+        let t = Rect::from_min_size(pos2(300.0, 500.0), vec2(400.0, 120.0));
+        let size = vec2(250.0, 80.0);
+        for (gap, dx, right) in [(4.0, 0.0, false), (-0.5, 1.25, false), (6.0, -30.0, true)] {
+            let d = crate::config::ModernDock { to: "chat".into(), gap, dx, right };
+            let old = pos2(if right { t.max.x } else { t.min.x } + dx, t.min.y - gap - size.y);
+            assert_eq!(anchored(&d.anchor(), t, size), old);
+        }
+        let p: Place = serde_json::from_str(r#"{"dock":{"to":"party","gap":4.0,"dx":0.0}}"#).unwrap();
+        assert_eq!(p.dock.as_ref().map(|d| d.anchor()), Some(Anchor::on("party", 4.0, 0.0)));
+        assert!(!serde_json::to_string(&p).unwrap().contains("dock"));
+    }
+
+    /// A group moves as one: dragging any panel in it moves the panel at its root.
+    #[test]
+    fn groups_move_by_their_root() {
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 500.0))),
+            ..Default::default()
+        };
+        egui_pass(&ctx, raw, |ui| {
+            let (mut changed, mut chat_font) = (false, 14.0);
+            let mut p = Panels {
+                m: &m,
+                ctx: ui.ctx(),
+                gu: None,
+                layout: &mut layout,
+                vis: Default::default(),
+                changed: &mut changed,
+                chat_font: &mut chat_font,
+                battle_in_all: &mut true,
+                condense: &mut true,
+                chat_hidden: &mut Vec::new(),
+                folded: &mut Default::default(),
+                scan_kinds: &mut 7,
+                this: Default::default(),
+                rooms: Default::default(),
+                retail: Default::default(),
+                focus: None,
+                hidden: Vec::new(),
+                placed: Default::default(),
+                opacity: Default::default(),
+            };
+            assert_eq!(p.root("combat"), "chat");
+            assert_eq!(p.root("chat"), "chat");
+            assert!(p.rests_on("combat", "chat"));
+            let before = p.place("chat");
+            p.translate("chat", vec2(100.0, -50.0));
+            let after = p.place("chat");
+            assert!((after.x - before.x - 0.1).abs() < 1e-4);
+            assert!((after.b - before.b + 0.1).abs() < 1e-4);
+            // A right-placed panel stays placed from the right.
+            p.translate("command", vec2(-2000.0, 0.0));
+            assert!(p.place("command").x < 0.0);
+        });
+    }
+
     /// A docked panel whose contents grow or shrink keeps its bottom on the panel it sits on the same frame (the item
     /// info moving between a long and a short item stood a frame too high or too low).
     #[test]
@@ -1991,7 +2062,7 @@ mod panel_tests {
                 bottoms.push((r.max.y, under.min.y));
             }
         }
-        let gap = default_place("iteminfo").dock.unwrap().gap;
+        let gap = -default_place("iteminfo").anchor.unwrap().off[1];
         for (bottom, under) in bottoms {
             assert!((bottom - (under - gap)).abs() < 0.5, "bottom {bottom} on {under}");
         }

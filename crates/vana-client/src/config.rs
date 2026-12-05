@@ -619,7 +619,11 @@ pub struct ModernPlace {
     pub w: f32,
     pub h: f32,
     pub b: f32,
+    /// The old docking (read from saves before anchors; turned into `anchor` as it is read).
+    #[serde(skip_serializing)]
     pub dock: Option<ModernDock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<ModernAnchor>,
     /// An edge window let go away from the edges: it stands at x / y with its whole frame.
     pub float: bool,
     /// An edge window held by the top (1) or the bottom (2) edge, x its left; 0 the left or right edge by x's sign.
@@ -635,6 +639,35 @@ pub struct ModernDock {
     pub dx: f32,
     #[serde(default)]
     pub right: bool,
+}
+
+impl ModernDock {
+    /// The same place as an anchor: its bottom left on the other's top left (top right for `right`).
+    pub fn anchor(&self) -> ModernAnchor {
+        ModernAnchor {
+            to: self.to.clone(),
+            from: [0.0, 1.0],
+            at: [if self.right { 1.0 } else { 0.0 }, 0.0],
+            off: [self.dx, -self.gap],
+        }
+    }
+}
+
+/// A panel held to another (not retail): its point `from` (fractions of its width and height) on the other's point
+/// `at`, `off` points apart. The group moves together; only the layout editor joins or parts them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModernAnchor {
+    pub to: String,
+    pub from: [f32; 2],
+    pub at: [f32; 2],
+    pub off: [f32; 2],
+}
+
+impl ModernAnchor {
+    /// Stacked on `to`: its bottom left `gap` points over the other's top left, `dx` to the right.
+    pub fn on(to: &str, gap: f32, dx: f32) -> Self {
+        ModernAnchor { to: to.into(), from: [0.0, 1.0], at: [0.0, 0.0], off: [dx, -gap] }
+    }
 }
 
 /// A character's panel places by panel id.
