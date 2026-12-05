@@ -563,7 +563,7 @@ fn pointers(m: &Modern, ctx: &Context, w: &World) {
     let bob = (ctx.input(|i| i.time) as f32 * 5.0).sin() * 3.0;
     for &(fx, fy, kind, tint) in &w.modern_pointers {
         let (name, colour) =
-            if kind == 1 { ("indicators/target_arrow", Color32::from_gray(170)) } else { pointer_look(tint) };
+            if kind == 1 { ("indicators/target_arrow", Color32::from_gray(170)) } else { pointer_look(m, tint) };
         let Some(sp) = m.art.sprite(name) else { continue };
         let tip = pos2(s.min.x + fx * s.width(), s.min.y + fy * s.height() + bob);
         let size = 40.0;
@@ -574,10 +574,10 @@ fn pointers(m: &Modern, ctx: &Context, w: &World) {
 
 /// The pack's arrow for a retail cursor tint: the plain one gold, blue (in range) the subtarget arrow, yellow (its
 /// edge) gold, red (out of range) gold turned red.
-fn pointer_look(tint: u32) -> (&'static str, Color32) {
+fn pointer_look(m: &Modern, tint: u32) -> (&'static str, Color32) {
     match tint & 0x00ff_ffff {
         0x40_40d0 => ("indicators/subtarget", Color32::WHITE),
-        0xd0_4040 => ("indicators/target_arrow", Color32::from_rgb(255, 110, 90)),
+        0xd0_4040 => ("indicators/target_arrow", m.theme.color("pointer_far")),
         _ => ("indicators/target_arrow", Color32::WHITE),
     }
 }

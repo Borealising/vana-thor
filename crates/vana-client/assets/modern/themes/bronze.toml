@@ -25,6 +25,25 @@ invalid = "#e94c5b"
 cast = "#e4c077"
 experience = "#e4c077"
 experience_capped = "#78aaff"
+# The unread count's text on its badge, an auto-translate phrase in the chat line.
+badge_text = "#18140c"
+phrase = "#80b0ff"
+# Timers by time left (from 30 s, 20 s, 10 s, under 10 s).
+timer_long = "#46be5a"
+timer_mid = "#dcc83c"
+timer_short = "#e68c3c"
+timer_end = "#dc3c3c"
+# Wide Scan: players, NPCs, monsters; the minimap's own arrow and its target ring.
+scan_player = "#6eaaff"
+scan_npc = "#6ed278"
+scan_monster = "#eb5f5f"
+minimap_self = "#f25522"
+minimap_target = "#dc2828"
+# The status icons' cursor box, the network meter (good, fair), the target arrow out of range.
+cursor_box = "#ff6a2a"
+net_good = "#58d068"
+net_fair = "#d8b040"
+pointer_far = "#ff6e5a"
 
 [fonts]
 # A bundled face (FiraSans-Regular, FiraSans-SemiBold, Inter-SemiBold, Inter-BoldItalic, JetBrainsMono-Regular) or a

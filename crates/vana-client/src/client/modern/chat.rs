@@ -204,7 +204,7 @@ fn tabs(ui: &mut Ui, m: &Modern, alpha: f32, unread: &[u32; 11], hidden: &[Strin
                 egui::Align2::CENTER_CENTER,
                 text,
                 f,
-                Color32::from_rgb(0x18, 0x14, 0x0c).gamma_multiply(alpha),
+                m.theme.color("badge_text").gamma_multiply(alpha),
             );
         }
         if resp.clicked() {
@@ -550,7 +550,7 @@ fn input(ui: &mut Ui, m: &Modern, v: &InputView, t: f32, size: f32, r: Rect) {
     }
     let (mut caret_x, mut chars) = (x, 0);
     for (text, phrase) in &v.pieces {
-        let c = if *phrase { Color32::from_rgb(0x80, 0xb0, 0xff) } else { m.theme.color("text") };
+        let c = if *phrase { m.theme.color("phrase") } else { m.theme.color("text") };
         // A phrase is one unit of four chars in the line (fep.rs): the caret stands before or after it.
         let n = if *phrase { 4 } else { text.chars().count() };
         if v.caret >= chars && v.caret <= chars + n {

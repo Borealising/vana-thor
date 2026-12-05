@@ -32,13 +32,13 @@ fn clock(left: f32) -> String {
 }
 
 /// The Ashita Timers colours by time left: green from 30 s, yellow from 20, orange from 10, else red.
-fn bar_colour(left: f32) -> Color32 {
-    match left {
-        l if l >= 30.0 => Color32::from_rgb(70, 190, 90),
-        l if l >= 20.0 => Color32::from_rgb(220, 200, 60),
-        l if l >= 10.0 => Color32::from_rgb(230, 140, 60),
-        _ => Color32::from_rgb(220, 60, 60),
-    }
+fn bar_colour(m: &super::Modern, left: f32) -> Color32 {
+    m.theme.color(match left {
+        l if l >= 30.0 => "timer_long",
+        l if l >= 20.0 => "timer_mid",
+        l if l >= 10.0 => "timer_short",
+        _ => "timer_end",
+    })
 }
 
 /// Paints a row's icon: (section, group, row), its rect, the tint.
@@ -1127,7 +1127,7 @@ fn icon_group(
             icon(ui.painter(), ri, at, tint);
             let colour = match row.left {
                 _ if waiting || row.total <= 0.0 => m.theme.color("muted"),
-                l if l < 30.0 => bar_colour(l),
+                l if l < 30.0 => bar_colour(m, l),
                 _ => m.theme.color("text"),
             };
             super::paint::outlined(
@@ -1182,7 +1182,7 @@ fn group(ui: &mut Ui, m: &super::Modern, g: &Group, icon: &dyn Fn(&egui::Painter
             ui.painter().rect_filled(bar, 2.0, m.theme.color("charcoal"));
             if f > 0.0 {
                 let fill = Rect::from_min_max(bar.min, pos2(bar.min.x + bar.width() * f, bar.max.y));
-                ui.painter().rect_filled(fill, 2.0, bar_colour(r.left).gamma_multiply(k));
+                ui.painter().rect_filled(fill, 2.0, bar_colour(m, r.left).gamma_multiply(k));
             }
         }
     }
@@ -1200,7 +1200,10 @@ fn arrow(painter: &egui::Painter, c: Pos2, facing: f32, size: f32, m: &super::Mo
 }
 
 /// Our arrow on the minimap and the map overlay: reddish orange, to stand out on the parchment (user, 2026-10-26).
-pub(super) const ME: Color32 = Color32::from_rgb(0xf2, 0x55, 0x22);
+/// The minimap's arrow for ourselves.
+pub(super) fn me(m: &super::Modern) -> Color32 {
+    m.theme.color("minimap_self")
+}
 
 pub(super) fn arrow_in(painter: &egui::Painter, c: Pos2, facing: f32, size: f32, colour: Color32) {
     let d = vec2(facing.cos(), facing.sin());
@@ -1285,12 +1288,12 @@ fn minimap_panel(p: &mut Panels, w: &mut World) {
             }
             let col = Color32::from_rgb((colour >> 16) as u8, (colour >> 8) as u8, colour as u8);
             if target {
-                painter.circle(q, 4.5, col, Stroke::new(2.0, Color32::from_rgb(220, 40, 40)));
+                painter.circle(q, 4.5, col, Stroke::new(2.0, m.theme.color("minimap_target")));
             } else {
                 painter.circle(q, 3.0, col, Stroke::new(1.0, Color32::from_black_alpha(200)));
             }
         }
-        arrow_in(&painter, c, facing, 9.0, ME);
+        arrow_in(&painter, c, facing, 9.0, me(m));
         if let (Some((_, k)), Some(h)) = (near.filter(|_| !picking), hover)
             && let Some(name) = tips.get(k).filter(|n| !n.is_empty())
         {
@@ -1559,7 +1562,8 @@ fn widescan_panel(p: &mut Panels, w: &mut World) {
             // No players chip: LSB's Wide Scan lists only NPCs and monsters (CZoneEntities::WideScan).
             for (bit, label) in [(2u8, "NPCs"), (4, "Monsters")] {
                 let on = kinds & bit != 0;
-                if kit::chip(ui, m, label, kit::Btn { lit: on, ..Default::default() }, Some(kind_colour(bit))).clicked()
+                if kit::chip(ui, m, label, kit::Btn { lit: on, ..Default::default() }, Some(kind_colour(m, bit)))
+                    .clicked()
                 {
                     flip ^= bit;
                 }
@@ -1642,7 +1646,7 @@ fn widescan_panel(p: &mut Panels, w: &mut World) {
                             m.theme.color("focus").gamma_multiply(if on { 0.35 } else { 0.15 }),
                         );
                     }
-                    let col = kind_colour(kind_bit(e.kind));
+                    let col = kind_colour(m, kind_bit(e.kind));
                     let d = (e.dx as f32).hypot(e.dz as f32);
                     let info = if e.level > 0 { format!("Lv{} {d:.0}", e.level) } else { format!("{d:.0}") };
                     let info_r = ui.painter().text(
@@ -1761,10 +1765,10 @@ fn kind_bit(kind: u8) -> u8 {
 }
 
 /// The list's colours: players blue, NPCs green, monsters red.
-fn kind_colour(bit: u8) -> Color32 {
-    match bit {
-        1 => Color32::from_rgb(110, 170, 255),
-        2 => Color32::from_rgb(110, 210, 120),
-        _ => Color32::from_rgb(235, 95, 95),
-    }
+fn kind_colour(m: &super::Modern, bit: u8) -> Color32 {
+    m.theme.color(match bit {
+        1 => "scan_player",
+        2 => "scan_npc",
+        _ => "scan_monster",
+    })
 }

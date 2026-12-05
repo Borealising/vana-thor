@@ -315,7 +315,7 @@ fn effects_grid(
                 ui.painter().rect_stroke(
                     at.expand(1.0),
                     4.0,
-                    egui::Stroke::new(2.0, Color32::from_rgb(0xff, 0x6a, 0x2a)),
+                    egui::Stroke::new(2.0, m.theme.color("cursor_box")),
                     egui::StrokeKind::Outside,
                 );
             }
@@ -496,7 +496,7 @@ fn exp_bar(p: &Panels, id: &str, r: Rect, e: &ExpView) {
         painter.add(paint::faded(paint::nine_slice(&empty, bar, k, Color32::WHITE), a));
     }
     if f > 0.0 && m.theme.look.gauges != super::theme::Chrome::Neon {
-        let tint = if e.capped { Color32::from_rgb(120, 170, 255) } else { Color32::WHITE };
+        let tint = if e.capped { m.theme.color("experience_capped") } else { Color32::WHITE };
         let clip = Rect::from_min_max(bar.min, pos2(bar.min.x + bar.width() * f, bar.max.y));
         painter
             .with_clip_rect(clip.intersect(painter.clip_rect()))
@@ -588,7 +588,7 @@ pub fn party_panel(
             // The hand at the row's left, reaching over the frame (retail's anc2s over the log's edge): the pack's arrow
             // turned to point at the row.
             if let Some(tint) = row.hand {
-                let (name, colour) = super::pointer_look(tint);
+                let (name, colour) = super::pointer_look(m, tint);
                 if let Some(s) = m.art.sprite(name) {
                     let a = Rect::from_min_size(pos2(r.min.x - 40.0, r.center().y - 14.0), vec2(28.0, 28.0));
                     ui.ctx().layer_painter(painter.layer_id()).add(paint::turned(&s, a, 1, colour));

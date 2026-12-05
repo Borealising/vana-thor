@@ -243,7 +243,7 @@ fn element(
             if *me && img.marker {
                 let facing = w.net.me.lock().map_or(0.0, |m| super::super::event::rad_of(m.dir));
                 let p = r.center() + vec2((w.pos.x * s - mx) * z, (-w.pos.z * s - my) * z);
-                super::extras::arrow_in(&clipped, p, facing, 11.0, super::extras::ME);
+                super::extras::arrow_in(&clipped, p, facing, 11.0, super::extras::me(m));
             }
             r
         }
