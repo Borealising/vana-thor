@@ -210,11 +210,7 @@ pub struct CompassView {
 
 /// The pack's gauge pair (`kind`_empty, `kind`_full) cut at `f` over `r`.
 fn bar(ui: &Ui, m: &Modern, kind: &str, r: Rect, f: f32) {
-    if let (Some(e), Some(full)) =
-        (m.art.sprite(&format!("gauges/{kind}_empty")), m.art.sprite(&format!("gauges/{kind}_full")))
-    {
-        paint::gauge(ui.painter(), &e, &full, r, f);
-    }
+    super::chrome::gauge(ui.painter(), m, kind, r, f, None);
 }
 
 /// A bar `BAR` high under the row's text; the labels over bars at `LABEL_SIZE`.
@@ -490,9 +486,16 @@ fn exp_bar(p: &Panels, id: &str, r: Rect, e: &ExpView) {
     let bar = Rect::from_min_max(pos2(r.min.x + 30.0, mid - EXP_H / 2.0), pos2(r.max.x - 30.0, mid + EXP_H / 2.0));
     let painter = p.over(id);
     let k = bar.height() / empty.size.y;
-    painter.add(paint::faded(paint::nine_slice(&empty, bar, k, Color32::WHITE), a));
     let f = if e.next > 0 { (e.now as f32 / e.next as f32).clamp(0.0, 1.0) } else { 0.0 };
-    if f > 0.0 {
+    if m.theme.look.gauges == super::theme::Chrome::Neon && !m.art.overridden("gauges/experience_full") {
+        let mut q = painter.clone();
+        q.multiply_opacity(a);
+        let tint = e.capped.then(|| m.theme.color("experience_capped"));
+        super::neon::gauge(&q, m, "experience", bar, f, tint);
+    } else {
+        painter.add(paint::faded(paint::nine_slice(&empty, bar, k, Color32::WHITE), a));
+    }
+    if f > 0.0 && m.theme.look.gauges != super::theme::Chrome::Neon {
         let tint = if e.capped { Color32::from_rgb(120, 170, 255) } else { Color32::WHITE };
         let clip = Rect::from_min_max(bar.min, pos2(bar.min.x + bar.width() * f, bar.max.y));
         painter

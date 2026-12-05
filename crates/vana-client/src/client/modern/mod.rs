@@ -11,6 +11,7 @@ mod borders;
 mod charlnk;
 mod chat;
 mod chatsel;
+mod chrome;
 mod combat;
 mod command;
 mod config;
@@ -35,6 +36,7 @@ mod macros;
 mod maze;
 mod modmgr;
 mod modwin;
+mod neon;
 mod padwin;
 mod pupset;
 mod regioninfo;
@@ -101,6 +103,10 @@ pub struct Modern {
     pub theme: Theme,
     /// The theme last asked for (config modern_theme), and when its files were last checked for edits.
     theme_want: String,
+    /// egui's time this frame (the chrome's light and pulse), and each panel's first and last frame shown (open
+    /// animations).
+    now: std::cell::Cell<f64>,
+    appear: std::cell::RefCell<HashMap<String, (f64, u64)>>,
     theme_checked: std::time::Instant,
     art: Art,
     /// The chat window's tab and whether its settings are open.
@@ -212,6 +218,8 @@ impl Modern {
         Self {
             theme,
             theme_want: String::new(),
+            now: Default::default(),
+            appear: Default::default(),
             theme_checked: std::time::Instant::now(),
             art: Art::load(ctx),
             chat_tab: Default::default(),
@@ -318,6 +326,7 @@ impl Modern {
         cfg: &mut crate::config::Config,
     ) -> bool {
         self.follow_theme(ctx, &cfg.modern_theme);
+        self.now.set(ctx.input(|i| i.time));
         let zoom = self.theme.zoom(window[1] as f32, cfg.modern_scale);
         if (zoom - self.zoom).abs() > 0.001 {
             ctx.set_zoom_factor(zoom);
@@ -1095,6 +1104,23 @@ impl<'a> Panels<'a> {
         self.vis.get(id).copied().unwrap_or(1.0)
     }
 
+    /// How far a panel has opened (0 .. 1, eased) by the theme's animation speed: one not drawn last frame opens again.
+    fn opened(&self, id: &str) -> f32 {
+        let anim = self.m.theme.look.anim;
+        let (now, pass) = (self.m.now.get(), self.ctx.cumulative_pass_nr());
+        let mut a = self.m.appear.borrow_mut();
+        let e = a.entry(id.to_string()).or_insert((now, pass));
+        if e.1 + 1 < pass {
+            e.0 = now;
+        }
+        e.1 = pass;
+        if anim <= 0.0 {
+            return 1.0;
+        }
+        let t = ((now - e.0) as f32 * anim / 0.2).clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
+    }
+
     /// A panel `width` points wide.
     fn panel(&mut self, id: &str, title: Option<Title>, width: f32, add: impl FnOnce(&mut Ui)) -> Option<Rect> {
         self.framed(id, title, width, "window_normal", add)
@@ -1277,6 +1303,8 @@ impl<'a> Panels<'a> {
         if vis <= 0.01 {
             return None;
         }
+        let opened = self.opened(id);
+        let vis = vis * opened;
         let (m, ctx) = (self.m, self.ctx);
         let screen = ctx.content_rect();
         let mut place = self.place(id);
@@ -1383,6 +1411,13 @@ impl<'a> Panels<'a> {
                 }
                 g.dragged().then(|| g.drag_delta())
             });
+        // Opening: rising into place as it fades in.
+        if opened < 1.0 {
+            ctx.transform_layer_shapes(
+                shown.response.layer_id,
+                egui::emath::TSTransform::from_translation(vec2(0.0, (1.0 - opened) * 10.0)),
+            );
+        }
         // The menu's windows draw over the edge windows (they stay where they were put).
         if COLUMN.contains(&id) {
             ctx.move_to_top(shown.response.layer_id);
@@ -1799,6 +1834,9 @@ fn title_row_in(ui: &mut Ui, m: &Modern, t: &Title, colour: egui::Color32) {
     let line_h = painter.layout_no_wrap("Ag".into(), small.clone(), muted).size().y;
     let h = 28.0f32.max(lines.len() as f32 * line_h + 2.0);
     let (r, _) = ui.allocate_exact_size(vec2(width, h), egui::Sense::hover());
+    if m.theme.look.frame == borders::Style::Neon {
+        neon::title_rule(&painter, m, r);
+    }
     if let Some(s) = icon {
         painter.add(paint::image(&s, pos2(r.min.x, r.center().y - 13.0), 26.0, egui::Color32::WHITE));
     }

@@ -2030,7 +2030,8 @@ impl SettingsUi {
     #[cfg(test)]
     pub fn all_labels(in_game: bool, modern: bool) -> Vec<&'static str> {
         let pages = (0..PACKS).map(|t| (Kind::Settings, t)).chain((0..EXTRA_TABS.len()).map(|t| (Kind::Extras, t)));
-        pages.flat_map(|(k, t)| rows(k, t, in_game, modern).iter()).map(|r| r.label).collect()
+        let extra = MODERN_ONLY.iter().filter(|_| modern);
+        pages.flat_map(|(k, t)| rows(k, t, in_game, modern).iter()).chain(extra).map(|r| r.label).collect()
     }
 }
 

@@ -277,9 +277,7 @@ fn settings(
                         } else {
                             "controls/button_normal"
                         };
-                        if let Some(s) = m.art.sprite(face) {
-                            ui.painter().add(paint::nine_slice(&s, r, 0.5, Color32::WHITE));
-                        }
+                        super::chrome::nine(ui.painter(), m, face, r, super::chrome::Scale::Fixed(0.5), Color32::WHITE);
                         let c = if can { m.theme.color("text") } else { m.theme.color("muted") };
                         ui.painter().text(
                             r.center(),
@@ -520,17 +518,20 @@ fn view_of(w: &World, ks: impl IntoIterator<Item = usize>) -> ChatView<'_> {
 /// The chat line in the pack's focused input at `r`: the channel, the text (phrases in their blue) at `size` and the
 /// caret.
 fn input(ui: &mut Ui, m: &Modern, v: &InputView, t: f32, size: f32, r: Rect) {
-    if let Some(s) = m.art.sprite("controls/input_focused") {
-        ui.painter().add(paint::nine_slice(&s, r, (r.height() / s.size.y).min(1.0), Color32::WHITE));
-    }
+    super::chrome::nine(
+        ui.painter(),
+        m,
+        "controls/input_focused",
+        r,
+        super::chrome::Scale::Fit(r.height()),
+        Color32::WHITE,
+    );
     let font = FontId::proportional(size);
     // The channel as a tab on the line's top edge (it takes no click); the line keeps what was typed.
     let tf = FontId::proportional(m.theme.small);
     let tw = ui.fonts_mut(|f| f.layout_no_wrap(v.channel.to_string(), tf.clone(), Color32::WHITE).size().x);
     let tab = Rect::from_min_size(pos2(r.min.x + 10.0, r.min.y - TAB_RISE), vec2(tw + 28.0, TAB_H));
-    if let Some(s) = m.art.sprite("controls/tab_active") {
-        ui.painter().add(paint::nine_slice(&s, tab, tab.height() / s.size.y, Color32::WHITE));
-    }
+    super::chrome::nine(ui.painter(), m, "controls/tab_active", tab, super::chrome::Scale::Stretch, Color32::WHITE);
     ui.painter().text(tab.center() + vec2(0.0, 1.0), egui::Align2::CENTER_CENTER, v.channel, tf, m.theme.color("gold"));
     let p = ui.painter().with_clip_rect(r.shrink(4.0));
     let mut x = r.min.x + 12.0;
@@ -975,9 +976,14 @@ fn full(p: &mut Panels, w: &mut World) {
             let area = match &find {
                 Some(f) => {
                     let fr = Rect::from_min_size(area.min, vec2(area.width().min(420.0), 26.0));
-                    if let Some(s) = m.art.sprite("controls/input_focused") {
-                        ui.painter().add(paint::nine_slice(&s, fr, (fr.height() / s.size.y).min(1.0), Color32::WHITE));
-                    }
+                    super::chrome::nine(
+                        ui.painter(),
+                        m,
+                        "controls/input_focused",
+                        fr,
+                        super::chrome::Scale::Fit(fr.height()),
+                        Color32::WHITE,
+                    );
                     if let Some(s) = m.art.sprite("controls/search") {
                         ui.painter().add(paint::image(
                             &s,

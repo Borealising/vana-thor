@@ -896,6 +896,7 @@ pub fn shot(width: u32, height: u32, scale: u32, backdrop: Option<&Path>, out: &
             max_texture_side: side,
             ..Default::default()
         };
+        m.now.set(frame as f64 * 0.5);
         let mut output = ctx.run_ui(raw, |ui| {
             let ctx = ui.ctx();
             if frame == 0 {

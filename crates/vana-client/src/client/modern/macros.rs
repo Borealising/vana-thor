@@ -617,9 +617,14 @@ fn equip_sets(p: &mut Panels, w: &mut World, gu: &GameUi, v: &esmenu::View) {
                                 _ if resp.hovered() => "controls/item_slot_hover",
                                 _ => "controls/item_slot_normal",
                             };
-                            if let Some(sp) = m.art.sprite(face) {
-                                ui.painter().add(paint::nine_slice(&sp, r, 0.5, Color32::WHITE));
-                            }
+                            super::chrome::nine(
+                                ui.painter(),
+                                m,
+                                face,
+                                r,
+                                super::chrome::Scale::Fixed(0.5),
+                                Color32::WHITE,
+                            );
                             if e.grid == c {
                                 let col = if e.on_list { m.theme.color("bronze") } else { m.theme.color("focus") };
                                 ui.painter().rect_stroke(

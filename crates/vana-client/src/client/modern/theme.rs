@@ -538,6 +538,11 @@ impl Art {
         self.sprites.get(id).copied()
     }
 
+    /// Whether a mod or the theme replaced sprite `id` (drawn as that sprite in every chrome style).
+    pub fn overridden(&self, id: &str) -> bool {
+        self.skin.borrow().0.contains_key(id) || self.themed.borrow().0.contains_key(id)
+    }
+
     /// The theme's PNGs in place of the pack's sprites (each keeps the pack's logical size and insets).
     pub fn set_theme_sprites(&self, ctx: &Context, sprites: &[(String, PathBuf)]) {
         let mut out = (HashMap::new(), Vec::new());

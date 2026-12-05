@@ -53,9 +53,7 @@ impl Modern {
                 _ if hover.is_some_and(|h| rect.contains(h)) => "controls/button_hover",
                 _ => "controls/button_normal",
             };
-            if let Some(s) = self.art.sprite(face) {
-                p.add(paint::nine_slice(&s, rect, 0.5, Color32::WHITE));
-            }
+            super::chrome::nine(&p, self, face, rect, super::chrome::Scale::Fixed(0.5), Color32::WHITE);
             let c = if !on {
                 self.theme.color("muted")
             } else if *lit {
@@ -110,9 +108,14 @@ impl Modern {
                 self.theme.color("muted"),
             );
             let on = v.focus == i && !v.busy;
-            if let Some(s) = self.art.sprite(if on { "controls/input_focused" } else { "controls/input_normal" }) {
-                p.add(paint::nine_slice(&s, r.expand2(vec2(2.0, 3.0)), 0.5, Color32::WHITE));
-            }
+            super::chrome::nine(
+                &p,
+                self,
+                if on { "controls/input_focused" } else { "controls/input_normal" },
+                r.expand2(vec2(2.0, 3.0)),
+                super::chrome::Scale::Fixed(0.5),
+                Color32::WHITE,
+            );
             let at = pos2(r.min.x + 6.0, r.center().y);
             if text.is_empty() && !on && !hint.is_empty() {
                 p.text(at, Align2::LEFT_CENTER, *hint, font.clone(), self.theme.color("muted"));
@@ -159,9 +162,7 @@ impl Modern {
                 _ if hover.is_some_and(|h| r.contains(h)) => "controls/button_hover",
                 _ => "controls/button_normal",
             };
-            if let Some(s) = self.art.sprite(face) {
-                p.add(paint::nine_slice(&s, r, 0.5, Color32::WHITE));
-            }
+            super::chrome::nine(&p, self, face, r, super::chrome::Scale::Fixed(0.5), Color32::WHITE);
             let c = if v.busy || !enabled {
                 self.theme.color("muted")
             } else if on {
@@ -239,9 +240,7 @@ impl Modern {
             _ if hover.is_some_and(|h| r.contains(h)) => "controls/button_hover",
             _ => "controls/button_normal",
         };
-        if let Some(s) = self.art.sprite(face) {
-            p.add(paint::nine_slice(&s, r, 0.5, Color32::WHITE));
-        }
+        super::chrome::nine(&p, self, face, r, super::chrome::Scale::Fixed(0.5), Color32::WHITE);
         let c = if !enabled {
             self.theme.color("muted")
         } else if on {
@@ -309,9 +308,14 @@ impl Modern {
         for (i, (r, text)) in v.fields.iter().enumerate() {
             let r = pt(*r);
             let on = v.focus == i && !v.busy;
-            if let Some(s) = self.art.sprite(if on { "controls/input_focused" } else { "controls/input_normal" }) {
-                p.add(paint::nine_slice(&s, r.expand2(vec2(2.0, 3.0)), 0.5, Color32::WHITE));
-            }
+            super::chrome::nine(
+                &p,
+                self,
+                if on { "controls/input_focused" } else { "controls/input_normal" },
+                r.expand2(vec2(2.0, 3.0)),
+                super::chrome::Scale::Fixed(0.5),
+                Color32::WHITE,
+            );
             let g = p.layout_no_wrap(text.clone(), FontId::proportional(size), self.theme.color("text"));
             let at = pos2(r.min.x + 6.0, r.center().y - g.size().y / 2.0);
             let end = at.x + g.size().x;
@@ -608,9 +612,14 @@ impl Modern {
         let cy = (ok[1] + ok[3] / 2.0) / (k * ui_k.1);
         let b = egui::Rect::from_center_size(pos2(r.center().x, cy.min(r.max.y - bh / 2.0 - 5.0)), vec2(bw, bh));
         let hover = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|h| b.contains(h));
-        if let Some(s) = self.art.sprite(if hover { "controls/button_hover" } else { "controls/button_selected" }) {
-            p.add(paint::nine_slice(&s, b, 0.5, Color32::WHITE));
-        }
+        super::chrome::nine(
+            &p,
+            self,
+            if hover { "controls/button_hover" } else { "controls/button_selected" },
+            b,
+            super::chrome::Scale::Fixed(0.5),
+            Color32::WHITE,
+        );
         p.text(
             b.center(),
             Align2::CENTER_CENTER,
@@ -782,9 +791,7 @@ fn step_rows(gu: &GameUi, step: usize) -> Vec<String> {
 fn field(ui: &mut Ui, m: &Modern, text: &str, empty: &str, caret: Option<usize>) {
     let (r, _) = ui.allocate_exact_size(vec2(W - 14.0, 30.0), Sense::hover());
     let face = if caret.is_some() { "controls/input_focused" } else { "controls/input_normal" };
-    if let Some(s) = m.art.sprite(face) {
-        ui.painter().add(paint::nine_slice(&s, r, (r.height() / s.size.y).min(1.0), Color32::WHITE));
-    }
+    super::chrome::nine(ui.painter(), m, face, r, super::chrome::Scale::Fit(r.height()), Color32::WHITE);
     let font = FontId::proportional(m.theme.ui);
     let at = pos2(r.min.x + 12.0, r.center().y);
     if text.is_empty() {
@@ -972,9 +979,7 @@ fn creator_prompts(p: &mut Panels, gu: &GameUi, c: &Page, out: &mut creator::Poi
                     } else {
                         "controls/button_normal"
                     };
-                    if let Some(s) = m.art.sprite(face) {
-                        ui.painter().add(paint::nine_slice(&s, r, 0.5, Color32::WHITE));
-                    }
+                    super::chrome::nine(ui.painter(), m, face, r, super::chrome::Scale::Fixed(0.5), Color32::WHITE);
                     let label = caption(if child { 1 } else { 2 }, d);
                     ui.painter().text(
                         r.center(),
@@ -1212,9 +1217,14 @@ fn windows(p: &mut Panels, gu: &GameUi, v: &View, out: &mut Pointer) {
             ui.label(egui::RichText::new(&v.help).size(m.theme.small).color(m.theme.color("muted")));
             ui.add_space(6.0);
             let (r, _) = ui.allocate_exact_size(vec2(400.0, 30.0), Sense::hover());
-            if let Some(s) = m.art.sprite("controls/input_focused") {
-                ui.painter().add(paint::nine_slice(&s, r, (r.height() / s.size.y).min(1.0), Color32::WHITE));
-            }
+            super::chrome::nine(
+                ui.painter(),
+                m,
+                "controls/input_focused",
+                r,
+                super::chrome::Scale::Fit(r.height()),
+                Color32::WHITE,
+            );
             let shown = if blink { format!("{name}|") } else { name.clone() };
             ui.painter().text(
                 pos2(r.min.x + 12.0, r.center().y),

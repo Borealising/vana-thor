@@ -244,9 +244,7 @@ pub fn paint_button(p: &egui::Painter, m: &Modern, r: Rect, label: &str, font: &
         _ if hovered => "controls/button_hover",
         _ => "controls/button_normal",
     };
-    if let Some(sp) = m.art.sprite(face) {
-        p.add(paint::nine_slice(&sp, r, 0.5, Color32::WHITE));
-    }
+    super::chrome::nine(p, m, face, r, super::chrome::Scale::Fixed(0.5), Color32::WHITE);
     if s.cursor {
         ring(p, m, r.expand(1.0), 6.0);
     }
@@ -664,9 +662,7 @@ pub fn field(
 ) -> Rect {
     let (r, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
     let sprite = if caret.is_some() { "controls/input_focused" } else { "controls/input_normal" };
-    if let Some(s) = m.art.sprite(sprite).or_else(|| m.art.sprite("controls/input_focused")) {
-        ui.painter().add(paint::nine_slice(&s, r, (r.height() / s.size.y).min(1.0), Color32::WHITE));
-    }
+    super::chrome::nine(ui.painter(), m, sprite, r, super::chrome::Scale::Fit(r.height()), Color32::WHITE);
     let mut x = r.min.x + 10.0;
     if let Some(s) = icon.and_then(|i| m.art.sprite(i)) {
         ui.painter().add(paint::image(&s, pos2(r.min.x + 8.0, r.center().y - 9.0), 18.0, Color32::WHITE));
@@ -691,9 +687,7 @@ pub fn field_lines(
     let line_h = (font.size * 1.45).round();
     let (r, _) = ui.allocate_exact_size(vec2(width, 30.0 + line_h * rows.saturating_sub(1) as f32), Sense::hover());
     let sprite = if caret.is_some() { "controls/input_focused" } else { "controls/input_normal" };
-    if let Some(s) = m.art.sprite(sprite).or_else(|| m.art.sprite("controls/input_focused")) {
-        ui.painter().add(paint::nine_slice(&s, r, (30.0 / s.size.y).min(1.0), Color32::WHITE));
-    }
+    super::chrome::nine(ui.painter(), m, sprite, r, super::chrome::Scale::Fit(30.0), Color32::WHITE);
     let chars: Vec<char> = text.chars().collect();
     let (shown, at) = super::super::lua::window::area_rows(&chars, caret, rows);
     for (k, row) in shown.iter().enumerate() {
@@ -912,9 +906,7 @@ fn chevron_button(ui: &Ui, m: &Modern, r: Rect, id: egui::Id, dir: egui::Vec2, o
         _ if resp.hovered() => "controls/button_hover",
         _ => "controls/button_normal",
     };
-    if let Some(sp) = m.art.sprite(face) {
-        ui.painter().add(paint::nine_slice(&sp, r, 0.35, Color32::WHITE));
-    }
+    super::chrome::nine(ui.painter(), m, face, r, super::chrome::Scale::Fixed(0.35), Color32::WHITE);
     if cursor {
         ring(ui.painter(), m, r.expand(0.5), 4.0);
     }

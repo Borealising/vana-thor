@@ -17,10 +17,12 @@ pub enum Style {
     Gilt,
     /// Raised rows (a light top, a dark bottom), the cursor blue with a soft glow.
     Bevel,
+    /// The cursor a neon gradient band with a glowing bar at its left (neon.rs).
+    Neon,
 }
 
 impl Style {
-    pub const ALL: [Style; 5] = [Style::Framed, Style::Hairline, Style::Soft, Style::Gilt, Style::Bevel];
+    pub const ALL: [Style; 6] = [Style::Framed, Style::Hairline, Style::Soft, Style::Gilt, Style::Bevel, Style::Neon];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -29,6 +31,7 @@ impl Style {
             Style::Soft => "soft",
             Style::Gilt => "gilt",
             Style::Bevel => "bevel",
+            Style::Neon => "neon",
         }
     }
 
@@ -69,6 +72,7 @@ fn rule(p: &Painter, r: Rect, y: f32, c: Color32) {
 fn back(p: &Painter, m: &Modern, r: Rect, s: State, style: Style) {
     let (gold, focus, bronze) = (m.theme.color("gold"), m.theme.color("focus"), m.theme.color("bronze"));
     match style {
+        Style::Neon => super::neon::row(p, m, r, s.on, s.hover, s.off),
         Style::Framed => {
             let sprite = match () {
                 _ if s.off => "controls/list_row_disabled",
@@ -200,7 +204,7 @@ fn more(p: &Painter, m: &Modern, r: Rect, s: State, style: Style, left: bool) {
 fn ink(m: &Modern, s: State, style: Style) -> Color32 {
     match () {
         _ if s.off => m.theme.color("muted"),
-        _ if s.on && matches!(style, Style::Hairline | Style::Gilt) => m.theme.color("gold"),
+        _ if s.on && matches!(style, Style::Hairline | Style::Gilt | Style::Neon) => m.theme.color("gold"),
         _ => m.theme.color("text"),
     }
 }
@@ -210,9 +214,7 @@ fn ink(m: &Modern, s: State, style: Style) -> Color32 {
 pub fn face(p: &Painter, m: &Modern, r: Rect, face: &str, tint: Color32) {
     let style = m.row_style.get();
     if style == Style::Framed || !face.starts_with("controls/list_row_") {
-        if let Some(s) = m.art.sprite(face) {
-            p.add(paint::nine_slice(&s, r, (r.height() / s.size.y).min(1.0), tint));
-        }
+        super::chrome::nine(p, m, face, r, super::chrome::Scale::Fit(r.height()), tint);
         return;
     }
     let s =

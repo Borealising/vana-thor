@@ -16,10 +16,12 @@ pub enum Style {
     Corners,
     /// No drawn line: a soft shadow under the window and a light top edge.
     Shadow,
+    /// Glass with a vertical gradient, glowing accent edges and corner brackets (neon.rs).
+    Neon,
 }
 
 impl Style {
-    pub const ALL: [Style; 5] = [Style::Pack, Style::Hairline, Style::Gilt, Style::Corners, Style::Shadow];
+    pub const ALL: [Style; 6] = [Style::Pack, Style::Hairline, Style::Gilt, Style::Corners, Style::Shadow, Style::Neon];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -28,6 +30,7 @@ impl Style {
             Style::Gilt => "gilt",
             Style::Corners => "corners",
             Style::Shadow => "shadow",
+            Style::Neon => "neon",
         }
     }
 
@@ -103,6 +106,7 @@ fn shapes(m: &Modern, frame: &str, body: Rect, round: CornerRadius, style: Style
     let mut v = Vec::new();
     match style {
         Style::Pack => {}
+        Style::Neon => v.push(super::neon::window(m, frame, body, round)),
         Style::Hairline => {
             v.push(Shape::Rect(RectShape::filled(body, round, fill(m, frame))));
             v.push(Shape::Rect(RectShape::stroke(
@@ -169,12 +173,20 @@ pub fn window(m: &Modern, frame: &str, r: Rect) -> Shape {
     if style == Style::Pack {
         return paint::window(&f, r, 1.0, m.opacity.get());
     }
-    Shape::Vec(shapes(m, frame, r, CornerRadius::same(6), style))
+    let rad = if style == Style::Neon { m.theme.look.radius } else { 6.0 };
+    Shape::Vec(shapes(m, frame, r, CornerRadius::same(rad as u8), style))
 }
 
 /// An edge window's frame in the current style: `ext` runs past the screen's edge on the anchored side, whose corners
 /// `round` leaves square. None in the pack style (the edge windows draw theirs there).
 pub fn edge(m: &Modern, ext: Rect, round: CornerRadius) -> Option<Shape> {
     let style = m.border_style.get();
+    let round = if style == Style::Neon {
+        let r = m.theme.look.radius as u8;
+        let k = |c: u8| if c > 0 { r } else { 0 };
+        CornerRadius { nw: k(round.nw), ne: k(round.ne), sw: k(round.sw), se: k(round.se) }
+    } else {
+        round
+    };
     (style != Style::Pack).then(|| Shape::Vec(shapes(m, "window_normal", ext, round, style)))
 }
