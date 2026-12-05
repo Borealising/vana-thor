@@ -43,6 +43,8 @@ pub(super) fn draw(
     let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("mod hud top")));
     let pt = |v: f32| v / ppp;
     let mut rects = Vec::new();
+    let mut groups = m.hud_groups.borrow_mut();
+    groups.clear();
     for (mod_id, e) in host.hud_elements() {
         if !e.top && matches!(e.kind, Kind::Text { font: Some(HudFace::Game), .. }) {
             continue;
@@ -59,6 +61,7 @@ pub(super) fn draw(
         let mut painter = if e.top { top.clone() } else { painter.clone() };
         painter.multiply_opacity(host.window_opacity(&w.window_opacity, &key) * fade);
         let Some(r) = element(m, ctx, gu, w, &painter, &e, at, ppp) else { continue };
+        groups.entry(key).and_modify(|g| *g = g.union(r)).or_insert(r);
         if e.top {
             continue;
         }

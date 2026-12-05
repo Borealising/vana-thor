@@ -85,7 +85,8 @@ fn timers_panel(p: &mut Panels, w: &mut World) {
     };
     for (k, key) in super::super::lua::TIMERS_PANELS.iter().enumerate() {
         let n: usize = secs[k].iter().map(|g| g.rows.len()).sum();
-        let Some(win) = (n > 0).then(|| w.lua.edge_panel(key)).flatten() else {
+        // The layout editor shows an empty one too, so it can be placed.
+        let Some(win) = (n > 0 || p.editing).then(|| w.lua.edge_panel(key)).flatten() else {
             hold_layer(ctx, key);
             continue;
         };
@@ -95,7 +96,12 @@ fn timers_panel(p: &mut Panels, w: &mut World) {
         let toggle = edge_window(p, key, WIDTH, true, folded, &title, |ui, side, fixed| {
             let toggle = flyout_header(ui, m, &heading, side).clicked();
             ui.add_space(4.0);
-            edge_body(ui, key, fixed, f32::INFINITY, |ui| section_body(ui, m, &secs[k], k, pulse, &paint));
+            edge_body(ui, key, fixed, f32::INFINITY, |ui| {
+                if n == 0 {
+                    ui.label(egui::RichText::new("None now").size(m.theme.small).color(m.theme.color("muted")));
+                }
+                section_body(ui, m, &secs[k], k, pulse, &paint)
+            });
             toggle
         });
         if toggle {
@@ -492,7 +498,7 @@ fn top_edge(m: &super::Modern, screen: Rect, x0: f32, x1: f32) -> f32 {
 /// gives it back its size), `width` until then. `add` draws the contents (told the side, and whether the height is
 /// set: its body then scrolls in it, edge_body) and says whether its fold button was clicked; the tab's click counts
 /// too. Returns that.
-fn edge_window(
+pub(super) fn edge_window(
     p: &mut Panels,
     key: &str,
     width: f32,
@@ -517,6 +523,7 @@ fn edge_window_up(
     grow: f32,
     add: impl FnOnce(&mut Ui, Side, bool) -> bool,
 ) -> bool {
+    p.edges.insert(key.to_string());
     // Hidden by the mode (modes.rs, faded as the other panels) or by a Lua mod (ui.native.hide).
     let vis = p.vis(key);
     if vis <= 0.01 || p.hidden.contains(&key) {
@@ -527,17 +534,25 @@ fn edge_window_up(
     let place = p.place(key);
     let width = if resize && place.w > 0.0 { place.w.clamp(MIN_W, screen.width() * 0.95) } else { width };
     let fixed = (resize && place.h > 0.0).then(|| place.h.clamp(MIN_H, (screen.height() - 8.0).max(MIN_H)));
+    // Held to another window (joined in the layout editor): it stands free where the anchor puts it.
+    let last = m.rects.borrow().get(key).copied();
+    let held = place.anchor.as_ref().and_then(|a| {
+        let size = last.map_or(vec2(width, TAB_H), |r| r.size());
+        p.target(&a.to, 0).map(|t| super::anchored(a, t, size))
+    });
     // Let go away from the edges it stands free (x / y its top left), its whole frame drawn.
-    let float = place.float;
-    let fx = (screen.width() * place.x).max(screen.min.x);
-    let side = side_of(&place, screen, width);
+    let float = place.float || held.is_some();
+    let fx = held.map_or((screen.width() * place.x).max(screen.min.x), |h| h.x);
+    let side = side_of(&super::Place { float, ..place.clone() }, screen, width);
     let left = side == Side::Left;
     let across = side.across() && !float;
     // Kept whole on the screen: its top at least its height (last frame's) above the bottom.
-    let last = m.rects.borrow().get(key).copied();
     let tall = last.map_or(TAB_H, |r| r.height().max(TAB_H));
-    let mut top = (screen.height() * place.y).clamp(screen.min.y, (screen.max.y - tall).max(screen.min.y));
-    if grow != 0.0 && !folded && (float || matches!(side, Side::Left | Side::Right)) {
+    let mut top = held.map_or_else(
+        || (screen.height() * place.y).clamp(screen.min.y, (screen.max.y - tall).max(screen.min.y)),
+        |h| h.y,
+    );
+    if grow != 0.0 && !folded && held.is_none() && (float || matches!(side, Side::Left | Side::Right)) {
         // Growth the screen's top stopped is owed: shrinking pays it back first, so the window does not creep down.
         let owed_id = egui::Id::unique(("modern edge owed", key));
         let owed = ctx.data(|d| d.get_temp::<f32>(owed_id)).unwrap_or(0.0);
@@ -609,7 +624,7 @@ fn edge_window_up(
         });
         p.this.insert(key.to_string(), rect);
         if let Some(d) = drag {
-            edge_drag(p, key, rect, 7, d);
+            edge_moved(p, key, rect, 7, d, held.is_some());
         }
         return toggle;
     }
@@ -690,9 +705,42 @@ fn edge_window_up(
         m.arranging.set(true);
         *p.changed = true;
     } else if let Some(d) = moved {
-        edge_drag(p, key, shown.inner, 16, d);
+        edge_moved(p, key, shown.inner, 16, d, held.is_some());
     }
     toggle
+}
+
+/// An edge window dragged outside the layout editor: one held to another window moves its group (the window at the
+/// group's root), as a panel's drag does; else `edge_drag`.
+fn edge_moved(p: &mut Panels, key: &str, rect: Rect, radius: u8, d: EdgeDrag, held: bool) {
+    if !held {
+        edge_drag(p, key, rect, radius, d);
+        return;
+    }
+    if p.editing {
+        return;
+    }
+    // Held where it was pressed: the group moves by what keeps it there.
+    let off = {
+        let mut g = p.m.edge_ghost.borrow_mut();
+        match g.as_ref() {
+            Some((k, o)) if k == key => *o,
+            _ => {
+                let o = p.ctx.input(|i| i.pointer.press_origin()).unwrap_or(d.at) - rect.min;
+                *g = Some((key.to_string(), o));
+                o
+            }
+        }
+    };
+    if d.stopped {
+        *p.m.edge_ghost.borrow_mut() = None;
+    }
+    let delta = d.at - off - rect.min;
+    let root = p.root(key);
+    if root != key && delta != Vec2::ZERO {
+        p.translate(&root, delta);
+        p.m.arranging.set(true);
+    }
 }
 
 /// The smallest an edge window is sized to.
@@ -749,6 +797,10 @@ pub(super) struct EdgeDrag {
 }
 
 impl EdgeDrag {
+    pub(super) fn new(at: Pos2, stopped: bool) -> Self {
+        Self { at, stopped }
+    }
+
     fn of(resp: &egui::Response) -> Option<EdgeDrag> {
         let stopped = resp.drag_stopped();
         if !(resp.dragged() || stopped) {
@@ -766,7 +818,7 @@ const EDGE_SNAP: f32 = 10.0;
 /// An edge window (or its tab) standing at `rect` dragged: held by its edge it slides along it, the window itself;
 /// pulled more than PULL off, its ghost follows the pointer (or sits on the edge it would be let go near, any of the
 /// four), and let go it lands there, on that edge or standing free. A free one moves with the pointer.
-fn edge_drag(p: &mut Panels, key: &str, rect: Rect, radius: u8, d: EdgeDrag) {
+pub(super) fn edge_drag(p: &mut Panels, key: &str, rect: Rect, radius: u8, d: EdgeDrag) {
     let (m, ctx) = (p.m, p.ctx);
     let screen = ctx.content_rect();
     let (sw, sh) = (screen.width().max(1.0), screen.height().max(1.0));

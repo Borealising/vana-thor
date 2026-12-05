@@ -240,7 +240,7 @@ impl Modern {
             _ if hover.is_some_and(|h| r.contains(h)) => "controls/button_hover",
             _ => "controls/button_normal",
         };
-        super::chrome::nine(&p, self, face, r, super::chrome::Scale::Fixed(0.5), Color32::WHITE);
+        super::chrome::nine(p, self, face, r, super::chrome::Scale::Fixed(0.5), Color32::WHITE);
         let c = if !enabled {
             self.theme.color("muted")
         } else if on {
@@ -657,6 +657,7 @@ impl Modern {
             opacity: Default::default(),
             editing: false,
             fixed: Default::default(),
+            edges: Default::default(),
         };
         let mut out = Pointer::default();
         list_panel(&mut p, gu, v, &mut out);
@@ -701,6 +702,7 @@ impl Modern {
             opacity: Default::default(),
             editing: false,
             fixed: Default::default(),
+            edges: Default::default(),
         };
         let mut out = creator::Pointer::default();
         creator_panel(&mut p, gu, c, &mut out);
@@ -748,6 +750,7 @@ impl Modern {
             opacity: Default::default(),
             editing: false,
             fixed: Default::default(),
+            edges: Default::default(),
         };
         let out = super::config::lobby(&mut p, c, v, s, sw);
         *p.m.rects.borrow_mut() = std::mem::take(&mut p.this);

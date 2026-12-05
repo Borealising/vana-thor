@@ -760,8 +760,19 @@ does.
   panel's opposite edge (start, middle or end aligned, 18 px reach) it is joined there and the link drawn; on another
   panel's title band it becomes a tab. Alt+drag moves a group; a right click parts a panel, or takes a tab out (the
   host's tab parts the group). Grid, closed windows on or off, Reset Layout. `modern-shot --edit`.
+- The editor shows what the UI modes hide, and each element the modes may hide has mode buttons by its label
+  (Explore, Combat, Manage: lit where it shows; Pin), the same toggles as /uimodes (2026-12-05, the user: the editor's
+  selectors are to replace /uimodes); the toolbar has Mode Fades and Reset Modes and lists, with their buttons, what
+  the modes may hide that is not on the screen. The mods' HUD groups are outlined there with their buttons (their mods
+  place them).
+- Edge windows in the editor (2026-12-05): the Timers' three windows (shown while empty in the editor, "None now"),
+  the minimap, Wide Scan, Training, Skillchains and every mod's edge window (Hotbars). Dragged, one slides along its
+  edge or goes to another, as its own drag does; let go with an edge by a panel's edge, it is held to that panel and
+  stands free where the anchor puts it. Out of the editor a drag on it moves its group. Nothing is held to an edge
+  window. The buffs and debuffs windows stop following the recasts' place once the recasts are moved.
+- The macro palette (Ctrl / Alt) shows in the editor (the Ctrl one while neither is held) and can be placed there;
+  until then it stands over the chat window as before.
 - Tab groups (experimental; config `modern_places` `tab`): a group stands at its host's place and shows one member at
   a time with a tab for each open member; the member with the keys comes to the front by itself.
-- Left: layout numbers (paddings, row and button heights) are not theme values yet; the edge windows (Timers, minimap,
-  Training, Wide Scan) keep their own edge placement and are not in the editor; closed panels show as outlines, not
-  sample contents.
+- Left: layout numbers (paddings, row and button heights) are not theme values yet; closed panels and closed mod
+  windows show as outlines or rows in the toolbar, not sample contents; /uimodes is still there.

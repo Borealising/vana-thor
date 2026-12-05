@@ -2,13 +2,17 @@
 //! labelled outlines), over a dimmed screen. A drag moves a panel alone, and what is held to it follows; let go with
 //! an edge by another panel's opposite edge, it is held there (an anchor); let go with the pointer on another panel's
 //! title band, it becomes a tab of that panel. Alt+drag moves the whole group, a right click parts a panel from the one
-//! it is held to (on a tab: takes it out of the tabs). Outside the editor a group only ever moves as one.
+//! it is held to (on a tab: takes it out of the tabs). Outside the editor a group only ever moves as one. An edge window
+//! slides along its edge or goes to another, as its own drag does. Each element the UI modes may hide has its mode
+//! buttons by its label (modes.rs: shown per mode, pinned); a mod's HUD group is outlined, placed by its mod.
 
-use super::{Anchor, BOTTOM, EDGE, Panels, Show, Title, kit};
-use egui::{Align2, Color32, FontId, Id, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
+use super::modes::{MODES, Mode};
+use super::{Anchor, BOTTOM, EDGE, Modern, Panels, Show, Title, kit};
+use crate::config::ModernModes;
+use egui::{Align2, Color32, FontId, Id, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
 /// The panels the editor shows when they are not open: id, name, size in points.
-pub const PANELS: [(&str, &str, [f32; 2]); 22] = [
+pub const PANELS: [(&str, &str, [f32; 2]); 23] = [
     ("chat", "Chat", [700.0, 220.0]),
     ("status", "Status Icons", [320.0, 60.0]),
     ("where", "Location", [300.0, 110.0]),
@@ -31,6 +35,7 @@ pub const PANELS: [(&str, &str, [f32; 2]); 22] = [
     ("check", "Check", [400.0, 300.0]),
     ("palette", "Command Palette", [480.0, 300.0]),
     ("blklist", "Block List", [320.0, 300.0]),
+    ("macro palette", "Macro Palette", [1104.0, 120.0]),
 ];
 
 /// How near (pixels, whatever the interface size) an edge must come to another panel's to join it; the gap left
@@ -64,10 +69,110 @@ pub(super) fn name(id: &str) -> String {
     if let Some(p) = PANELS.iter().find(|p| p.0 == id) {
         return p.1.to_string();
     }
-    match id.strip_prefix("mod:") {
+    if let Some(p) = super::modes::PANELS.iter().find(|p| p.0 == id) {
+        return p.1.to_string();
+    }
+    if id == "widescan" {
+        return "Wide Scan".to_string();
+    }
+    match id.strip_prefix("mod:").or_else(|| id.strip_prefix("hud:")) {
         Some(rest) => rest.replace(':', " / "),
         None => id.to_string(),
     }
+}
+
+/// An element's label: a built-in panel's name (a mod's window may stand in for it), else a mod's window by the name
+/// /uimodes gives it, else `name`.
+fn label_of(mods: &[(String, String)], id: &str) -> String {
+    let built_in = PANELS.iter().map(|p| p.0).chain(super::modes::PANELS.iter().map(|p| p.0)).any(|k| k == id);
+    match mods.iter().find(|m| m.0 == id) {
+        Some(m) if !built_in => m.1.clone(),
+        _ => name(id),
+    }
+}
+
+/// Whether `id` is an edge window (drawn this frame as one, or a built-in one).
+fn edge(p: &Panels, id: &str) -> bool {
+    p.edges.contains(id) || EDGE.contains(&id)
+}
+
+/// The mode buttons' labels and what each says, the last the pin.
+const MODE_BUTTONS: [(&str, &str); 4] = [
+    ("Explore", "Shown in Exploration: out of battle, no menu open."),
+    ("Combat", "Shown in Combat: engaged, and a few seconds after."),
+    ("Manage", "Shown in Management: a menu or a window it opens has the keys."),
+    ("Pin", "Pinned: shown in every mode."),
+];
+const MODE_H: f32 = 20.0;
+
+fn mode_font(m: &Modern) -> FontId {
+    FontId::proportional((m.theme.small - 1.5).max(10.0))
+}
+
+/// The mode buttons' widths, laid out from the left.
+fn mode_widths(ui: &Ui, m: &Modern) -> [f32; 4] {
+    let font = mode_font(m);
+    MODE_BUTTONS.map(|(l, _)| ui.painter().layout_no_wrap(l.to_string(), font.clone(), Color32::WHITE).size().x + 14.0)
+}
+
+/// The mode buttons' whole width.
+fn modes_width(ui: &Ui, m: &Modern) -> f32 {
+    mode_widths(ui, m).iter().sum::<f32>() + 3.0 * 3.0
+}
+
+/// Element `id`'s mode buttons from `min`: one per mode, lit where it shows, and Pin (/uimodes' toggles). True when one
+/// was pressed.
+fn mode_buttons(ui: &Ui, m: &Modern, id: &str, min: Pos2, cfg: &mut ModernModes) -> bool {
+    let font = mode_font(m);
+    let pinned = cfg.pinned.iter().any(|p| p == id);
+    let mut x = min.x;
+    let mut changed = false;
+    for (k, w) in mode_widths(ui, m).into_iter().enumerate() {
+        let r = Rect::from_min_size(pos2(x, min.y), vec2(w, MODE_H));
+        x += w + 3.0;
+        let resp = ui.interact(r, Id::unique(("modern edit mode", id, k)), Sense::click());
+        let (label, tip) = MODE_BUTTONS[k];
+        let st = if k < 3 {
+            let on = !cfg.hidden[k].iter().any(|p| p == id);
+            kit::Btn { lit: on && !pinned, cursor: false, off: pinned }
+        } else {
+            kit::Btn { lit: pinned, cursor: false, off: false }
+        };
+        kit::paint_button(ui.painter(), m, r, label, &font, st, resp.hovered());
+        m.tip(ui, r, label, tip);
+        if !resp.clicked() {
+            continue;
+        }
+        changed = true;
+        let list = if k < 3 { &mut cfg.hidden[k] } else { &mut cfg.pinned };
+        let had = list.iter().any(|p| p == id);
+        // A mode's list holds what it hides, the pin's what it pins.
+        if had {
+            list.retain(|p| p != id);
+        } else {
+            list.push(id.to_string());
+        }
+    }
+    changed
+}
+
+/// An element's label in a chip over its top left (under it at the screen's top). Returns the chip.
+fn label_chip(ui: &Ui, m: &Modern, r: Rect, label: &str, edge: Color32) -> Rect {
+    let (font, text) = (FontId::proportional(m.theme.small), m.theme.color("text"));
+    let g = ui.painter().layout_no_wrap(label.to_string(), font, text);
+    let chip = Rect::from_min_size(r.min + vec2(6.0, -g.size().y - 8.0), g.size() + vec2(14.0, 6.0));
+    let chip = chip.translate(vec2(0.0, if chip.min.y < 0.0 { g.size().y + 14.0 } else { 0.0 }));
+    ui.painter().rect_filled(chip, 4.0, Color32::from_black_alpha(200));
+    ui.painter().rect_stroke(chip, 4.0, Stroke::new(1.0, edge), StrokeKind::Inside);
+    ui.painter().galley(chip.min + vec2(7.0, 3.0), g, text);
+    chip
+}
+
+/// The mode buttons beside an element's label chip: right-aligned on it, never over the chip.
+fn modes_by(ui: &Ui, m: &Modern, id: &str, r: Rect, chip: Rect, cfg: &mut ModernModes) -> bool {
+    let w = modes_width(ui, m);
+    let x = (r.max.x - w).max(chip.max.x + 6.0);
+    mode_buttons(ui, m, id, pos2(x, chip.center().y - MODE_H / 2.0), cfg)
 }
 
 /// A point of `r` by fractions of its size.
@@ -81,7 +186,7 @@ fn snap(p: &Panels, id: &str, r: Rect) -> Option<(Anchor, Vec2)> {
     let reach = SNAP_PX / p.ctx.pixels_per_point();
     let mut best: Option<(f32, Anchor, Vec2)> = None;
     for (to, t) in &p.this {
-        if to == id || p.fixed.contains(to) || EDGE.contains(&to.as_str()) || to == "uiedit" || p.rests_on(to, id) {
+        if to == id || p.fixed.contains(to) || edge(p, to) || to == "uiedit" || p.rests_on(to, id) {
             continue;
         }
         for k in [0.0, 0.5, 1.0] {
@@ -120,7 +225,7 @@ fn merge_target(p: &Panels, id: &str, at: Pos2) -> Option<(String, Rect)> {
         let ok = to != id
             && !member(p, to)
             && !p.fixed.contains(to)
-            && !EDGE.contains(&to.as_str())
+            && !edge(p, to)
             && to != "uiedit"
             && host != id
             && !p.rests_on(to, id)
@@ -192,23 +297,35 @@ fn backdrop(p: &Panels, grid: bool) {
     }
 }
 
-/// The editor's bar at the screen's top: what to do, the grid, closed panels, Reset and Done.
-fn toolbar(p: &mut Panels, open: &mut bool) -> bool {
+/// The editor's bar at the screen's top: what to do, the grid, closed panels, the modes' fades, Reset Layout, Reset
+/// Modes and Done; under them the elements the modes may hide that are not on the screen, with their mode buttons.
+/// The second value is true when a mode changed.
+fn toolbar(
+    p: &mut Panels,
+    open: &mut bool,
+    cfg: &mut ModernModes,
+    mode: Mode,
+    away: &[(String, String)],
+) -> (bool, bool) {
     let m = p.m;
     let s = p.ctx.content_rect();
-    let width = 760.0;
+    let width = 900.0;
     let at = pos2(s.center().x - width / 2.0, s.min.y + 54.0);
     let (grid, hide) = {
         let e = m.edit.borrow();
         (e.grid, e.hide_closed)
     };
     let mut act = None;
-    p.panel_at("uiedit", Some(Title { icon: None, text: "Edit Layout", note: None, name: false }), width, at, |ui| {
+    let mut modes_changed = false;
+    let note = format!("mode now: {}", MODES[mode as usize].1);
+    let title = Title { icon: None, text: "Edit Layout", note: Some(&note), name: false };
+    p.panel_at("uiedit", Some(title), width, at, |ui| {
         ui.label(
             egui::RichText::new(
                 "Drag a window to move it. Drop its edge by another window's edge to join them; joined windows move \
                  as one. Drop it on another window's title to add it as a tab. Alt+drag moves a group; right click \
-                 parts a window, or takes a tab out.",
+                 parts a window, or takes a tab out. The buttons by a window's name pick the modes it shows in; a \
+                 pinned one shows in all of them.",
             )
             .size(m.theme.small)
             .color(m.theme.color("muted")),
@@ -220,7 +337,9 @@ fn toolbar(p: &mut Panels, open: &mut bool) -> bool {
             let buttons = [
                 (0, if grid { "Grid: On" } else { "Grid: Off" }, grid),
                 (1, if hide { "Closed Windows: Hidden" } else { "Closed Windows: Shown" }, !hide),
+                (4, if cfg.fades { "Mode Fades: On" } else { "Mode Fades: Off" }, cfg.fades),
                 (2, "Reset Layout", false),
+                (5, "Reset Modes", false),
                 (3, "Done", true),
             ];
             for (k, label, lit) in buttons {
@@ -233,6 +352,27 @@ fn toolbar(p: &mut Panels, open: &mut bool) -> bool {
                 }
             }
         });
+        if away.is_empty() {
+            return;
+        }
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Not on the screen now:").size(m.theme.small).color(m.theme.color("gold")));
+        ui.add_space(2.0);
+        let font = FontId::proportional(m.theme.small);
+        let bw = modes_width(ui, m);
+        let col = (width - 60.0) / 2.0;
+        egui::Grid::new(Id::unique("modern edit away")).spacing(vec2(16.0, 4.0)).show(ui, |ui| {
+            for (k, (id, label)) in away.iter().enumerate() {
+                let (r, _) = ui.allocate_exact_size(vec2(col, MODE_H + 2.0), Sense::hover());
+                let name_w = (col - bw - 8.0).max(40.0);
+                let g = super::one_line(ui.painter(), label, font.clone(), m.theme.color("text"), name_w);
+                ui.painter().galley(pos2(r.min.x, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
+                modes_changed |= mode_buttons(ui, m, id, pos2(r.max.x - bw, r.min.y + 1.0), cfg);
+                if k % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
     });
     match act {
         Some(0) => m.edit.borrow_mut().grid = !grid,
@@ -242,22 +382,30 @@ fn toolbar(p: &mut Panels, open: &mut bool) -> bool {
             *p.changed = true;
         }
         Some(3) => *open = false,
+        Some(4) => {
+            cfg.fades = !cfg.fades;
+            modes_changed = true;
+        }
+        Some(5) => {
+            *cfg = ModernModes::default();
+            modes_changed = true;
+        }
         _ => {}
     }
-    act.is_some()
+    (act.is_some(), modes_changed)
 }
 
-/// Each panel's outline, label and anchor link, and the drags that move and join them.
-fn overlay(p: &mut Panels) {
+/// Each panel's outline, label, mode buttons and anchor link, and the drags that move and join them; then the mods'
+/// HUD groups, outlined. True when a mode changed.
+fn overlay(p: &mut Panels, cfg: &mut ModernModes, mods: &[(String, String)], moded: &[String]) -> bool {
     let m = p.m;
     let ctx = p.ctx;
     let (accent, accent2, text) = (m.theme.color("accent"), m.theme.color("accent2"), m.theme.color("text"));
+    let mut modes_changed = false;
     let mut ids: Vec<(String, Rect)> = p
         .this
         .iter()
-        .filter(|(id, _)| {
-            !p.fixed.contains(*id) && !EDGE.contains(&id.as_str()) && id.as_str() != "uiedit" && !member(p, id)
-        })
+        .filter(|(id, _)| !p.fixed.contains(*id) && id.as_str() != "uiedit" && !member(p, id))
         .map(|(k, r)| (k.clone(), *r))
         .collect();
     ids.sort_by(|a, b| a.0.cmp(&b.0));
@@ -301,14 +449,11 @@ fn overlay(p: &mut Panels) {
                         }
                     }
                 }
-                // The label, in a chip at the top left.
-                let label = name(id);
-                let g = ui.painter().layout_no_wrap(label, font.clone(), text);
-                let chip = Rect::from_min_size(rr.min + vec2(6.0, -g.size().y - 8.0), g.size() + vec2(14.0, 6.0));
-                let chip = chip.translate(vec2(0.0, if chip.min.y < 0.0 { g.size().y + 14.0 } else { 0.0 }));
-                ui.painter().rect_filled(chip, 4.0, Color32::from_black_alpha(200));
-                ui.painter().rect_stroke(chip, 4.0, Stroke::new(1.0, edge), StrokeKind::Inside);
-                ui.painter().galley(chip.min + vec2(7.0, 3.0), g, text);
+                // The label, in a chip at the top left, and the mode buttons beside it.
+                let chip = label_chip(ui, m, rr, &label_of(mods, id), edge);
+                if moded.iter().any(|k| k == id) {
+                    modes_changed |= modes_by(ui, m, id, rr, chip, cfg);
+                }
                 if hot {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                 }
@@ -339,8 +484,19 @@ fn overlay(p: &mut Panels) {
         if resp.drag_started()
             && let Some(at) = ptr
         {
-            let group = ctx.input(|i| i.modifiers.alt);
-            m.edit.borrow_mut().drag = Some(Drag { id: id.clone(), grab: at - r.min, group });
+            // The buffs and debuffs stand under the recasts until moved: moving the recasts leaves them where they are.
+            if id == "timers_recasts" {
+                for k in ["timers_buffs", "timers_debuffs"] {
+                    if !p.layout.contains_key(k) {
+                        let pl = p.place(k);
+                        p.layout.insert(k.to_string(), pl);
+                        *p.changed = true;
+                    }
+                }
+            }
+            // Held where it was pressed (egui starts the drag a few points later).
+            let (group, from) = ctx.input(|i| (i.modifiers.alt, i.pointer.press_origin().unwrap_or(at)));
+            m.edit.borrow_mut().drag = Some(Drag { id: id.clone(), grab: from - r.min, group });
         }
         let mine = m.edit.borrow().drag.as_ref().is_some_and(|d| &d.id == id);
         if !mine {
@@ -352,6 +508,44 @@ fn overlay(p: &mut Panels) {
             (d.grab, d.group)
         };
         let Some(at) = ptr else { continue };
+        // An edge window: along its edge or to another, as its own drag moves it; or joined to a window.
+        if edge(p, id) {
+            let s = ctx.content_rect();
+            let (sw, sh) = (s.width().max(1.0), s.height().max(1.0));
+            let free = |p: &Panels, min: Pos2| super::Place {
+                float: true,
+                edge: 0,
+                x: (min.x / sw).clamp(0.0, 0.99),
+                y: (min.y / sh).clamp(0.0, 0.99),
+                anchor: None,
+                ..p.place(id)
+            };
+            // Pulled off the window it was held to: free where it stands, then moved as any.
+            if resp.dragged() && p.place(id).anchor.is_some() {
+                p.layout.insert(id.clone(), free(p, r.min));
+                *p.changed = true;
+            }
+            let moved = Rect::from_min_size(at - grab, r.size());
+            let join = if group { None } else { snap(p, id, moved) };
+            if let Some((a, d)) = &join
+                && let Some(t) = p.this.get(&a.to)
+            {
+                preview = Some((moved.translate(*d), *t));
+            }
+            if join.is_none() && (resp.dragged() || resp.drag_stopped()) {
+                super::extras::edge_drag(p, id, *r, 7, super::extras::EdgeDrag::new(at, resp.drag_stopped()));
+            }
+            if resp.drag_stopped() {
+                m.edit.borrow_mut().drag = None;
+                *m.edge_ghost.borrow_mut() = None;
+                if let Some((a, d)) = join {
+                    let pl = super::Place { anchor: Some(a), ..free(p, moved.translate(d).min) };
+                    p.layout.insert(id.clone(), pl);
+                    *p.changed = true;
+                }
+            }
+            continue;
+        }
         let mut min = at - grab;
         let grid = m.edit.borrow().grid;
         if grid {
@@ -431,11 +625,36 @@ fn overlay(p: &mut Panels) {
     {
         p.translate(&root, d);
     }
+    // The mods' HUD groups: outlined with their mode buttons; their mods place them.
+    let groups: Vec<(String, Rect)> = m.hud_groups.borrow().iter().map(|(k, r)| (k.clone(), *r)).collect();
+    for (id, r) in groups {
+        egui::Area::new(Id::unique(("modern edit hud", id.as_str()))).order(Order::Foreground).fixed_pos(r.min).show(
+            ctx,
+            |ui| {
+                let (rr, resp) = ui.allocate_exact_size(r.size(), Sense::hover());
+                let edge = if resp.hovered() { accent } else { accent.gamma_multiply(0.35) };
+                ui.painter().rect_stroke(rr.expand(2.0), 4.0, Stroke::new(1.0, edge), StrokeKind::Inside);
+                let label = format!("{} (placed by its mod)", label_of(mods, &id));
+                let chip = label_chip(ui, m, rr.expand(2.0), &label, edge);
+                if moded.contains(&id) {
+                    modes_changed |= modes_by(ui, m, &id, rr, chip, cfg);
+                }
+            },
+        );
+    }
+    modes_changed
 }
 
-/// The editor over the frame's panels (after every panel is drawn); `open` goes false on Done. True when one of its
-/// buttons was pressed.
-pub fn draw(p: &mut Panels, open: &mut bool) -> bool {
+/// The editor over the frame's panels (after every panel is drawn); `open` goes false on Done. `cfg`, `mode` and `mods`
+/// are the UI modes' (modes.rs: the config, the mode now, the mods' windows they list). True when one of its buttons was
+/// pressed, and when a mode changed.
+pub fn draw(
+    p: &mut Panels,
+    open: &mut bool,
+    cfg: &mut ModernModes,
+    mode: Mode,
+    mods: &[(String, String)],
+) -> (bool, bool) {
     {
         let mut e = p.m.edit.borrow_mut();
         e.ghosts.clear();
@@ -445,14 +664,24 @@ pub fn draw(p: &mut Panels, open: &mut bool) -> bool {
     }
     if !p.editing {
         p.m.edit.borrow_mut().drag = None;
-        return false;
+        return (false, false);
     }
     // The chat window stays at its full room (what rides on it would slide as it folds).
     p.m.arranging.set(true);
     closed(p);
     let grid = p.m.edit.borrow().grid;
     backdrop(p, grid);
-    let pressed = toolbar(p, open);
-    overlay(p);
-    pressed
+    // What the modes may hide, and of it what is not on the screen (listed in the toolbar).
+    let rows = super::modes::rows(mods);
+    let moded: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+    let away: Vec<(String, String)> = rows
+        .into_iter()
+        .filter(|(id, _)| {
+            let drawn = p.this.contains_key(id) && !p.fixed.contains(id) && !member(p, id);
+            !drawn && !p.m.hud_groups.borrow().contains_key(id)
+        })
+        .collect();
+    let (pressed, mut changed) = toolbar(p, open, cfg, mode, &away);
+    changed |= overlay(p, cfg, mods, &moded);
+    (pressed, changed)
 }

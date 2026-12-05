@@ -520,6 +520,7 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
         opacity: Default::default(),
         editing: false,
         fixed: Default::default(),
+        edges: Default::default(),
     };
     // The chat window first, as the layer draws it: the location panel sits on it.
     let wh = [0x80, 0x80, 0x80, 0x80];
@@ -763,7 +764,7 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
     }
     if opts.edit {
         p.editing = true;
-        super::edit::draw(&mut p, &mut true);
+        super::edit::draw(&mut p, &mut true, &mut Default::default(), super::modes::Mode::Exploration, &[]);
     }
     *m.rects.borrow_mut() = std::mem::take(&mut p.this);
     if opts.borders.is_some() {

@@ -115,6 +115,8 @@ pub struct Modern {
     tabs_now: std::cell::RefCell<HashMap<String, Vec<String>>>,
     tab_pick: std::cell::RefCell<HashMap<String, String>>,
     tab_rects: std::cell::RefCell<Vec<(String, String, Rect)>>,
+    /// Each mod HUD group's rect this frame ("hud:<mod>:<window>"), outlined by the layout editor.
+    hud_groups: std::cell::RefCell<HashMap<String, Rect>>,
     theme_checked: std::time::Instant,
     art: Art,
     /// The chat window's tab and whether its settings are open.
@@ -233,6 +235,7 @@ impl Modern {
             tabs_now: Default::default(),
             tab_pick: Default::default(),
             tab_rects: Default::default(),
+            hud_groups: Default::default(),
             theme_checked: std::time::Instant::now(),
             art: Art::load(ctx),
             chat_tab: Default::default(),
@@ -421,6 +424,8 @@ impl Modern {
         let mode = modes::current(w, &self.engaged_at, focus);
         let mod_windows = w.lua.mode_windows();
         let vis = modes::visibility(ctx, &cfg.modern_modes, mode, &mod_windows);
+        // The layout editor shows what the mode hides; each element's mode buttons say where it shows.
+        let vis = if w.ui_edit && w.modern { vis.into_keys().map(|k| (k, 1.0)).collect() } else { vis };
         // The Lua mods' HUD elements, under every panel, as the modern layer draws its elements (each HUD window faded by
         // the mode as a panel is).
         hudmods::draw(self, ctx, gu, w, &vis);
@@ -462,6 +467,7 @@ impl Modern {
             opacity: w.lua.window_opacities(&w.window_opacity),
             editing: w.ui_edit && w.modern,
             fixed: Default::default(),
+            edges: Default::default(),
         };
         // The chat window first: what sits on it places by this frame's height.
         self.chat_edge.set(None);
@@ -527,8 +533,12 @@ impl Modern {
         if modes::editor(&mut p, &mut w.uimodes_open, &mut cfg.modern_modes, mode, &mod_windows) {
             *p.changed = true;
         }
-        if edit::draw(&mut p, &mut w.ui_edit) {
+        let (pressed, modes_changed) = edit::draw(&mut p, &mut w.ui_edit, &mut cfg.modern_modes, mode, &mod_windows);
+        if pressed {
             w.sounds.push(crate::audio::Ui::Select as u32);
+        }
+        if modes_changed {
+            *p.changed = true;
         }
         ctxmenu::draw(self, ctx, w);
         w.ctx_menu_open = self.ctx_menu.borrow().is_some() || self.chat_menu.borrow().is_some();
@@ -703,6 +713,8 @@ struct Panels<'a> {
     editing: bool,
     /// The panels drawn this frame at a fixed point (beside another, a prompt): the editor leaves them be.
     fixed: std::collections::HashSet<String>,
+    /// The edge windows drawn this frame (extras.rs edge_window): the editor slides them along their edges.
+    edges: std::collections::HashSet<String>,
 }
 
 /// The panel that takes the keys now, as the key dispatch (client/mod.rs) routes them: the prompt, the chat line, an
@@ -1190,7 +1202,7 @@ impl<'a> Panels<'a> {
         // (its sections' order) until they are moved.
         let below = |k: f32| {
             let r = self.place("timers_recasts");
-            Place { y: r.y + 0.12 * k, ..r }
+            Place { y: r.y + 0.12 * k, anchor: None, ..r }
         };
         let saved = self.layout.get(id).cloned().or_else(|| match id {
             "timers_recasts" => self.layout.get("timers").cloned(),
@@ -2090,6 +2102,7 @@ mod panel_tests {
                     opacity: Default::default(),
                     editing,
                     fixed: Default::default(),
+                    edges: Default::default(),
                 };
                 for id in ["cast", "countdown"] {
                     p.panel(id, None, 220.0, |ui| {
@@ -2098,7 +2111,7 @@ mod panel_tests {
                 }
                 if editing {
                     m.edit.borrow_mut().hide_closed = true;
-                    edit::draw(&mut p, &mut true);
+                    edit::draw(&mut p, &mut true, &mut Default::default(), super::modes::Mode::Exploration, &[]);
                 }
                 out = p.this.clone();
                 *m.rects.borrow_mut() = std::mem::take(&mut p.this);
@@ -2156,6 +2169,127 @@ mod panel_tests {
         assert!(layout.get("countdown").and_then(|p| p.anchor.as_ref()).is_some());
     }
 
+    /// An edge window (the Timers' recasts) let go in the editor with its edge by a panel's is held to it, and out of
+    /// the editor it follows that panel.
+    #[test]
+    fn editor_joins_an_edge_window() {
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        layout.insert("where".into(), Place { x: 0.3, y: 0.5, ..Default::default() });
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let frame = |layout: &mut Layout, editing: bool, t: f64, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+            let mut out = HashMap::new();
+            egui_pass(&ctx, raw, |ui| {
+                let (mut changed, mut chat_font) = (false, 14.0);
+                let mut p = Panels {
+                    m: &m,
+                    ctx: ui.ctx(),
+                    gu: None,
+                    layout,
+                    vis: Default::default(),
+                    changed: &mut changed,
+                    chat_font: &mut chat_font,
+                    battle_in_all: &mut true,
+                    condense: &mut true,
+                    chat_hidden: &mut Vec::new(),
+                    folded: &mut Default::default(),
+                    scan_kinds: &mut 7,
+                    this: Default::default(),
+                    rooms: Default::default(),
+                    retail: Default::default(),
+                    focus: None,
+                    hidden: Vec::new(),
+                    placed: Default::default(),
+                    opacity: Default::default(),
+                    editing,
+                    fixed: Default::default(),
+                    edges: Default::default(),
+                };
+                extras::edge_window(&mut p, "timers_recasts", 200.0, false, false, "Recasts", |ui, _, _| {
+                    ui.label("Berserk");
+                    false
+                });
+                p.panel("where", None, 220.0, |ui| {
+                    ui.label("West Ronfaure");
+                });
+                if editing {
+                    m.edit.borrow_mut().hide_closed = true;
+                    edit::draw(&mut p, &mut true, &mut Default::default(), super::modes::Mode::Exploration, &[]);
+                }
+                out = p.this.clone();
+                *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+            });
+            out
+        };
+        let mv = |p: Pos2| egui::Event::PointerMoved(p);
+        let button = |p: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let mut t = 0.0;
+        let mut rects = HashMap::new();
+        for _ in 0..3 {
+            t += 0.1;
+            rects = frame(&mut layout, true, t, vec![]);
+        }
+        let (wh, rc) = (rects["where"], rects["timers_recasts"]);
+        // Its left edge 6 points right of the location's right edge, tops 5 apart.
+        let grab = rc.center();
+        let target = pos2(wh.max.x + 6.0 + (grab.x - rc.min.x), wh.min.y + 5.0 + (grab.y - rc.min.y));
+        let mut evs = vec![vec![mv(grab), button(grab, true)]];
+        for k in 1..=8 {
+            evs.push(vec![mv(grab + (target - grab) * (k as f32 / 8.0))]);
+        }
+        evs.push(vec![button(target, false)]);
+        for e in evs {
+            t += 0.05;
+            rects = frame(&mut layout, true, t, e);
+        }
+        // Held by its left edge to the location's right edge (the nearest of the three alignments).
+        let a = layout.get("timers_recasts").and_then(|p| p.anchor.clone()).expect("joined");
+        assert_eq!((a.to.as_str(), a.from[0], a.at[0], a.from[1]), ("where", 0.0, 1.0, a.at[1]));
+        let held = |rects: &HashMap<String, Rect>| {
+            let (wh, rc) = (rects["where"], rects["timers_recasts"]);
+            let y = |r: Rect| r.min.y + a.at[1] * r.height();
+            (rc.min.x - (wh.max.x + 4.0)).abs() < 0.5 && (y(rc) - y(wh)).abs() < 0.5
+        };
+        for _ in 0..3 {
+            t += 0.1;
+            rects = frame(&mut layout, false, t, vec![]);
+        }
+        assert!(held(&rects), "{:?} {:?}", rects["where"], rects["timers_recasts"]);
+        // The location panel moved: the recasts follow.
+        layout.get_mut("where").unwrap().y = 0.3;
+        for _ in 0..2 {
+            t += 0.1;
+            rects = frame(&mut layout, false, t, vec![]);
+        }
+        assert!(held(&rects), "{:?} {:?}", rects["where"], rects["timers_recasts"]);
+        // Out of the editor a drag on the recasts moves the group: the location panel, and the recasts with it.
+        let before = rects["where"];
+        let grab = rects["timers_recasts"].center();
+        let to = grab + vec2(100.0, 50.0);
+        let mut evs = vec![vec![mv(grab), button(grab, true)]];
+        for k in 1..=6 {
+            evs.push(vec![mv(grab + (to - grab) * (k as f32 / 6.0))]);
+        }
+        evs.push(vec![button(to, false)]);
+        evs.push(vec![]);
+        for e in evs {
+            t += 0.05;
+            rects = frame(&mut layout, false, t, e);
+        }
+        let moved = rects["where"].min - before.min;
+        assert!((moved - vec2(100.0, 50.0)).length() < 12.0, "{moved:?}");
+        assert!(held(&rects), "{:?} {:?}", rects["where"], rects["timers_recasts"]);
+        assert!(layout.get("timers_recasts").and_then(|p| p.anchor.as_ref()).is_some());
+    }
+
     /// A panel dropped on another's title band in the editor becomes its tab: the group shows one at a time at the
     /// host's place, a click on a tab switches, and a right click on the tab in the editor takes it out again.
     #[test]
@@ -2193,6 +2327,7 @@ mod panel_tests {
                     opacity: Default::default(),
                     editing,
                     fixed: Default::default(),
+                    edges: Default::default(),
                 };
                 for id in ["cast", "countdown"] {
                     p.panel(id, None, 220.0, |ui| {
@@ -2201,7 +2336,7 @@ mod panel_tests {
                 }
                 if editing {
                     m.edit.borrow_mut().hide_closed = true;
-                    edit::draw(&mut p, &mut true);
+                    edit::draw(&mut p, &mut true, &mut Default::default(), super::modes::Mode::Exploration, &[]);
                 }
                 out = p.this.clone();
                 *m.rects.borrow_mut() = std::mem::take(&mut p.this);
@@ -2299,6 +2434,7 @@ mod panel_tests {
                 opacity: Default::default(),
                 editing: false,
                 fixed: Default::default(),
+                edges: Default::default(),
             };
             assert_eq!(p.root("combat"), "chat");
             assert_eq!(p.root("chat"), "chat");
@@ -2357,6 +2493,7 @@ mod panel_tests {
                     opacity: Default::default(),
                     editing: false,
                     fixed: Default::default(),
+                    edges: Default::default(),
                 };
                 let combat = p.panel("combat", None, 200.0, |ui| {
                     ui.label("Attack");
@@ -2441,6 +2578,7 @@ mod panel_tests {
                     opacity: Default::default(),
                     editing: false,
                     fixed: Default::default(),
+                    edges: Default::default(),
                 };
                 seen.push(p.panel("focus", None, 200.0, |ui| {
                     ui.label("Focus");
