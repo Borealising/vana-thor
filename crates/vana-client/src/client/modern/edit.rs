@@ -8,7 +8,7 @@
 //! toolbar's Show list narrows it to what one mode shows; each element says what it is (inside an outline, or hovered).
 
 use super::modes::{MODES, Mode};
-use super::{Anchor, BOTTOM, EDGE, Modern, Panels, Show, Title, kit};
+use super::{Anchor, BOTTOM, Modern, Panels, Show, Title, kit};
 use crate::config::ModernModes;
 use egui::{Align2, Color32, FontId, Id, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
@@ -153,9 +153,9 @@ fn label_of(mods: &[(String, String)], id: &str) -> String {
     }
 }
 
-/// Whether `id` is an edge window (drawn this frame as one, or a built-in one).
+/// Whether `id` is held by a screen edge this frame (extras.rs edge_window): its drag slides it along the edge.
 fn edge(p: &Panels, id: &str) -> bool {
-    p.edges.contains(id) || EDGE.contains(&id)
+    p.edges.contains(id)
 }
 
 /// The mode buttons' labels and what each says, the last the pin.
@@ -248,7 +248,7 @@ fn snap(p: &Panels, id: &str, r: Rect) -> Option<(Anchor, Vec2)> {
     let reach = SNAP_PX / p.ctx.pixels_per_point();
     let mut best: Option<(f32, Anchor, Vec2)> = None;
     for (to, t) in &p.this {
-        if to == id || p.fixed.contains(to) || edge(p, to) || to == "uiedit" || p.rests_on(to, id) {
+        if to == id || p.fixed.contains(to) || to == "uiedit" || p.rests_on(to, id) {
             continue;
         }
         for k in [0.0, 0.5, 1.0] {
@@ -287,7 +287,6 @@ fn merge_target(p: &Panels, id: &str, at: Pos2) -> Option<(String, Rect)> {
         let ok = to != id
             && !member(p, to)
             && !p.fixed.contains(to)
-            && !edge(p, to)
             && to != "uiedit"
             && host != id
             && !p.rests_on(to, id)
@@ -296,12 +295,13 @@ fn merge_target(p: &Panels, id: &str, at: Pos2) -> Option<(String, Rect)> {
     })
 }
 
-/// The place that puts panel `id` (`size` big) with its top left at `min`, held to nothing, on its side of the screen.
+/// The place that puts panel `id` (`size` big) with its top left at `min`, held to nothing (nor by a screen edge), on
+/// its side of the screen.
 fn place_at(p: &Panels, id: &str, min: Pos2, size: Vec2) -> super::Place {
     let s = p.ctx.content_rect();
     let (sw, sh) = (s.width().max(1.0), s.height().max(1.0));
     let mut pl = p.place(id);
-    pl.anchor = None;
+    (pl.anchor, pl.float, pl.edge) = (None, true, 0);
     let right = pl.x < 0.0;
     pl.x = if right { ((min.x + size.x) / sw - 1.0).clamp(-1.0, -0.0001) } else { (min.x / sw).clamp(0.0, 0.99) };
     if BOTTOM.contains(&id) {
@@ -312,18 +312,41 @@ fn place_at(p: &Panels, id: &str, min: Pos2, size: Vec2) -> super::Place {
     pl
 }
 
-/// The panels not open, as labelled outlines at their places (so they can be moved and joined like the rest).
-fn closed(p: &mut Panels) {
+/// Panel `id` merged into `host`'s tabs, its own members with it: the places that change. A host held by a screen edge
+/// stands free where it is (a tab group is never held by an edge).
+fn merge_into(p: &Panels, id: &str, host: &str) -> Vec<(String, super::Place)> {
+    let mut out = Vec::new();
+    if p.edges.contains(host)
+        && let Some(t) = p.this.get(host)
+    {
+        let mut hp = place_at(p, host, t.min, t.size());
+        hp.tab = None;
+        out.push((host.to_string(), hp));
+    }
+    for k in p.members(id) {
+        let mut kp = p.place(&k);
+        (kp.tab, kp.anchor) = (Some(host.to_string()), None);
+        out.push((k, kp));
+    }
+    out
+}
+
+/// The panels not open, the mods' windows (`shut`: id, title, width) too, as labelled outlines at their places (so
+/// they can be moved and joined like the rest).
+fn closed(p: &mut Panels, shut: &[(String, String, f32)], abouts: &[(String, String)]) {
     if p.m.edit.borrow().hide_closed {
         return;
     }
     let m = p.m;
-    for (id, label, size) in PANELS {
+    let built_in = PANELS.iter().map(|(id, label, size)| (id.to_string(), label.to_string(), vec2(size[0], size[1])));
+    let mods = shut.iter().map(|(id, label, w)| (id.clone(), label.clone(), vec2(*w, 120.0)));
+    for (id, label, size) in built_in.chain(mods).collect::<Vec<_>>() {
+        let id = id.as_str();
         if p.this.contains_key(id) || p.hidden.contains(&id) || p.vis(id) <= 0.01 {
             continue;
         }
-        let size = m.edit.borrow().seen.get(id).copied().unwrap_or(vec2(size[0], size[1]));
-        let title = Title { icon: None, text: label, note: Some("not open"), name: false };
+        let size = m.edit.borrow().seen.get(id).copied().unwrap_or(size);
+        let title = Title { icon: None, text: &label, note: Some("not open"), name: false };
         let show = Show {
             title: Some(title),
             size: vec2(size.x, 0.0),
@@ -335,7 +358,7 @@ fn closed(p: &mut Panels) {
             // The title row and the margins take about 74 points of it; what it is in the rest.
             let w = room.x - 44.0;
             let (font, c) = (FontId::proportional(m.theme.small), m.theme.color("muted"));
-            let g = about(id).map(|t| ui.painter().layout(t.to_string(), font, c, w));
+            let g = describe(id, abouts).map(|t| ui.painter().layout(t.to_string(), font, c, w));
             let h = (size.y - 74.0).max(g.as_ref().map_or(8.0, |g| g.size().y));
             let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
             if let Some(g) = g {
@@ -679,13 +702,20 @@ fn overlay(
             {
                 preview = Some((moved.translate(*d), *t));
             }
-            if join.is_none() && (resp.dragged() || resp.drag_stopped()) {
+            // Or a tab of the window whose title it is over.
+            let merge = if group { None } else { merge_target(p, id, at) };
+            if let Some((_, band)) = &merge {
+                (merging, preview) = (Some(*band), None);
+            }
+            if join.is_none() && merge.is_none() && (resp.dragged() || resp.drag_stopped()) {
                 super::extras::edge_drag(p, id, *r, 7, super::extras::EdgeDrag::new(at, resp.drag_stopped()));
             }
             if resp.drag_stopped() {
                 m.edit.borrow_mut().drag = None;
                 *m.edge_ghost.borrow_mut() = None;
-                if let Some((a, d)) = join {
+                if let Some((host, _)) = merge {
+                    moves.extend(merge_into(p, id, &host));
+                } else if let Some((a, d)) = join {
                     let pl = super::Place { anchor: Some(a), ..free(p, moved.translate(d).min) };
                     p.layout.insert(id.clone(), pl);
                     *p.changed = true;
@@ -725,21 +755,18 @@ fn overlay(
         }
         if resp.drag_stopped() {
             m.edit.borrow_mut().drag = None;
-            // Merged: into the group's tabs, its own members with it.
             if let Some((host, _)) = &merge {
-                let mut pl = p.place(id);
-                (pl.tab, pl.anchor) = (Some(host.clone()), None);
-                for k in p.members(id).into_iter().filter(|k| k != id) {
-                    let mut kp = p.place(&k);
-                    kp.tab = Some(host.clone());
-                    moves.push((k, kp));
-                }
                 moves.retain(|(k, _)| k != id);
-                moves.push((id.clone(), pl));
-            }
-            if let Some((a, _)) = join {
+                moves.extend(merge_into(p, id, host));
+            } else if let Some((a, _)) = join {
                 let mut pl = place_at(p, id, shown_at.min, r.size());
                 pl.anchor = Some(a);
+                moves.push((id.clone(), pl));
+            } else if m.drawers.borrow().contains(id.as_str())
+                && let Some(pl) = super::extras::edge_hold(m, &p.place(id), shown_at, s)
+            {
+                // A window that may be held by a screen edge, let go by one, is held there.
+                moves.retain(|(k, _)| k != id);
                 moves.push((id.clone(), pl));
             }
         }
@@ -799,7 +826,9 @@ fn overlay(
 
 /// The editor over the frame's panels (after every panel is drawn); `open` goes false on Done. `cfg`, `mode` and `mods`
 /// are the UI modes' (modes.rs: the config, the mode now, the mods' windows they list); `abouts` each mod's id and
-/// description. True when one of its buttons was pressed, and when a mode changed.
+/// description; `shut` the mods' windows not open (id, title, width). True when one of its buttons was pressed, and
+/// when a mode changed.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     p: &mut Panels,
     open: &mut bool,
@@ -807,6 +836,7 @@ pub fn draw(
     mode: Mode,
     mods: &[(String, String)],
     abouts: &[(String, String)],
+    shut: &[(String, String, f32)],
 ) -> (bool, bool) {
     {
         let mut e = p.m.edit.borrow_mut();
@@ -822,7 +852,7 @@ pub fn draw(
     }
     // The chat window stays at its full room (what rides on it would slide as it folds).
     p.m.arranging.set(true);
-    closed(p);
+    closed(p, shut, abouts);
     let grid = p.m.edit.borrow().grid;
     backdrop(p, grid);
     // What the modes may hide, and of it what is not on the screen (listed in the toolbar).
@@ -831,7 +861,8 @@ pub fn draw(
     let away: Vec<(String, String)> = rows
         .into_iter()
         .filter(|(id, _)| {
-            let drawn = p.this.contains_key(id) && !p.fixed.contains(id) && !member(p, id);
+            // A tab of a group is on the screen in its group.
+            let drawn = (p.this.contains_key(id) || member(p, id)) && !p.fixed.contains(id);
             !drawn && !p.m.hud_groups.borrow().contains_key(id) && p.vis(id) > 0.01
         })
         .collect();

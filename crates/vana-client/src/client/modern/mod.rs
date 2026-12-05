@@ -198,6 +198,12 @@ pub struct Modern {
     edge_grip: std::cell::Cell<Option<extras::EdgeDrag>>,
     /// The edge window being dragged and where the pointer holds it (its ghost follows the pointer).
     edge_ghost: std::cell::RefCell<Option<(String, Vec2)>>,
+    /// The windows that may be held by a screen edge (extras.rs edge_window), and whether one is drawn as a panel now
+    /// (its heading then leaves the drag to the panel).
+    drawers: std::cell::RefCell<std::collections::HashSet<String>>,
+    as_panel: std::cell::Cell<bool>,
+    /// The mods' windows' titles by panel id, for their tabs.
+    titles: std::cell::RefCell<HashMap<String, String>>,
     /// The top bar this frame: the span its boxes take and how far faded in (the top edge's windows sit under it).
     top_bar: std::cell::Cell<Option<(Rect, f32)>>,
     /// The skillchain helper's chains shown with all their ways.
@@ -287,6 +293,9 @@ impl Modern {
             retail: Default::default(),
             edge_grip: Default::default(),
             edge_ghost: Default::default(),
+            drawers: Default::default(),
+            as_panel: Default::default(),
+            titles: Default::default(),
             top_bar: Default::default(),
             cursors: Default::default(),
             log_sel: Default::default(),
@@ -583,8 +592,29 @@ impl Modern {
             *p.changed = true;
         }
         let abouts = if p.editing { w.lua.descriptions() } else { Vec::new() };
+        // The mods' windows not open, outlined in the editor as the built-in ones are (not the popups and prompts, nor
+        // those standing in for a built-in panel, which draw their own).
+        let shut: Vec<(String, String, f32)> = if p.editing {
+            w.lua
+                .windows_where(|x| !x.open && !x.popup && !x.modal && x.anchor.is_none() && x.panel.is_none())
+                .into_iter()
+                .map(|(mod_id, x)| {
+                    let label = if x.title.is_empty() { x.id.clone() } else { x.title.clone() };
+                    let width = if x.width > 0.0 {
+                        x.width
+                    } else if x.edge {
+                        extras::WIDTH
+                    } else {
+                        360.0
+                    };
+                    (format!("mod:{mod_id}:{}", x.id), label, width)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let (pressed, modes_changed) =
-            edit::draw(&mut p, &mut w.ui_edit, &mut cfg.modern_modes, mode, &mod_windows, &abouts);
+            edit::draw(&mut p, &mut w.ui_edit, &mut cfg.modern_modes, mode, &mod_windows, &abouts, &shut);
         if pressed {
             w.sounds.push(crate::audio::Ui::Select as u32);
         }
@@ -826,8 +856,6 @@ const BOTTOM: [&str; 2] = ["chat", "party"];
 const COLUMN: [&str; 3] = ["command", "command sub", "window"];
 /// Seconds a texture of Modern::images stays undrawn before it goes.
 const IMAGE_KEEP: f64 = 60.0;
-/// The windows on a screen edge (extras.rs edge_window): they slide along it, so nothing docks on them.
-const EDGE: [&str; 7] = ["timers", "minimap", "widescan", "regime", "timers_recasts", "timers_buffs", "timers_debuffs"];
 
 /// Where a panel `size` big stands held by `a` to the rect `t`.
 fn anchored(a: &Anchor, t: Rect, size: Vec2) -> Pos2 {
@@ -1253,7 +1281,7 @@ impl<'a> Panels<'a> {
         // (its sections' order) until they are moved.
         let below = |k: f32| {
             let r = self.place("timers_recasts");
-            Place { y: r.y + 0.12 * k, anchor: None, ..r }
+            Place { y: r.y + 0.12 * k, anchor: None, tab: None, ..r }
         };
         let saved = self.layout.get(id).cloned().or_else(|| match id {
             "timers_recasts" => self.layout.get("timers").cloned(),
@@ -1262,10 +1290,6 @@ impl<'a> Panels<'a> {
             _ => None,
         });
         let mut p = saved.or_else(|| self.retail.get(id).cloned()).unwrap_or_else(|| default_place(id));
-        // An anchor on an edge window (saved before they refused them) gives way to the place itself.
-        if p.anchor.as_ref().is_some_and(|a| EDGE.contains(&a.to.as_str())) {
-            p.anchor = None;
-        }
         if BOTTOM.contains(&id) && p.b <= 0.0 {
             p.b = default_place(id).b;
         }
@@ -1529,7 +1553,10 @@ impl<'a> Panels<'a> {
                     ui.set_width(room.x - margin.sum().x);
                     ui.visuals_mut().override_text_color = Some(m.theme.color("text"));
                     if tabs.len() > 1 {
-                        let labels: Vec<String> = tabs.iter().map(|t| edit::name(t)).collect();
+                        let titles = m.titles.borrow();
+                        let labels: Vec<String> =
+                            tabs.iter().map(|t| titles.get(t).cloned().unwrap_or_else(|| edit::name(t))).collect();
+                        drop(titles);
                         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
                         let open = tabs.iter().position(|t| t == id);
                         let hst = host.clone().unwrap_or_default();
@@ -1667,10 +1694,20 @@ impl<'a> Panels<'a> {
         }
         if shown.response.drag_stopped() && m.dragging.borrow().as_deref() == Some(id) {
             *m.dragging.borrow_mut() = None;
+            // A window that may be held by a screen edge, let go by one, is held there.
+            if root == id
+                && host.is_none()
+                && m.drawers.borrow().contains(id)
+                && let Some(pl) = extras::edge_hold(m, &place, r, screen)
+            {
+                place = pl;
+                changed = true;
+            }
         }
         // A resize moves the bottom with the pointer: a bottom-placed panel keeps its top.
         if let Some(g) = shown.inner {
-            (place.w, place.h) = ((room.x + g.x).max(240.0), (room.y + g.y).max(60.0));
+            let tall = if room.y > 0.0 { room.y } else { r.height() };
+            (place.w, place.h) = ((room.x + g.x).max(240.0), (tall + g.y).max(60.0));
             if bottom && place.anchor.is_none() {
                 place.b = (r.min.y + if h > 0.0 { h } else { r.height() } + g.y) / sh;
             }
@@ -2162,7 +2199,15 @@ mod panel_tests {
                 }
                 if editing {
                     m.edit.borrow_mut().hide_closed = true;
-                    edit::draw(&mut p, &mut true, &mut Default::default(), super::modes::Mode::Exploration, &[], &[]);
+                    edit::draw(
+                        &mut p,
+                        &mut true,
+                        &mut Default::default(),
+                        super::modes::Mode::Exploration,
+                        &[],
+                        &[],
+                        &[],
+                    );
                 }
                 out = p.this.clone();
                 *m.rects.borrow_mut() = std::mem::take(&mut p.this);
@@ -2259,7 +2304,7 @@ mod panel_tests {
                     fixed: Default::default(),
                     edges: Default::default(),
                 };
-                extras::edge_window(&mut p, "timers_recasts", 200.0, false, false, "Recasts", |ui, _, _| {
+                extras::edge_window(&mut p, "timers_recasts", 200.0, false, false, "Recasts", |ui, _, _, _| {
                     ui.label("Berserk");
                     false
                 });
@@ -2268,7 +2313,15 @@ mod panel_tests {
                 });
                 if editing {
                     m.edit.borrow_mut().hide_closed = true;
-                    edit::draw(&mut p, &mut true, &mut Default::default(), super::modes::Mode::Exploration, &[], &[]);
+                    edit::draw(
+                        &mut p,
+                        &mut true,
+                        &mut Default::default(),
+                        super::modes::Mode::Exploration,
+                        &[],
+                        &[],
+                        &[],
+                    );
                 }
                 out = p.this.clone();
                 *m.rects.borrow_mut() = std::mem::take(&mut p.this);
@@ -2387,7 +2440,15 @@ mod panel_tests {
                 }
                 if editing {
                     m.edit.borrow_mut().hide_closed = true;
-                    edit::draw(&mut p, &mut true, &mut Default::default(), super::modes::Mode::Exploration, &[], &[]);
+                    edit::draw(
+                        &mut p,
+                        &mut true,
+                        &mut Default::default(),
+                        super::modes::Mode::Exploration,
+                        &[],
+                        &[],
+                        &[],
+                    );
                 }
                 out = p.this.clone();
                 *m.rects.borrow_mut() = std::mem::take(&mut p.this);
@@ -2448,6 +2509,141 @@ mod panel_tests {
             frame(&mut layout, true, t, e);
         }
         assert_eq!(layout.get("countdown").and_then(|p| p.tab.clone()), None);
+    }
+
+    /// Edge windows follow the panels' rules: one dropped on another's title becomes its tab (the host leaves its
+    /// edge), a panel joins the group, and a drag on the group out of the editor moves what is held to it.
+    #[test]
+    fn edge_windows_tab_and_anchor() {
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        layout.insert("timers_recasts".into(), Place { x: 0.0, y: 0.2, ..Default::default() });
+        layout.insert("timers_buffs".into(), Place { x: 0.0, y: 0.6, ..Default::default() });
+        layout.insert("cast".into(), Place { x: 0.5, y: 0.5, ..Default::default() });
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let frame = |layout: &mut Layout, editing: bool, t: f64, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+            let mut out = HashMap::new();
+            egui_pass(&ctx, raw, |ui| {
+                m.new_frame();
+                let (mut changed, mut chat_font) = (false, 14.0);
+                let mut p = Panels {
+                    m: &m,
+                    ctx: ui.ctx(),
+                    gu: None,
+                    layout,
+                    vis: Default::default(),
+                    changed: &mut changed,
+                    chat_font: &mut chat_font,
+                    battle_in_all: &mut true,
+                    condense: &mut true,
+                    chat_hidden: &mut Vec::new(),
+                    folded: &mut Default::default(),
+                    scan_kinds: &mut 7,
+                    this: Default::default(),
+                    rooms: Default::default(),
+                    retail: Default::default(),
+                    focus: None,
+                    hidden: Vec::new(),
+                    placed: Default::default(),
+                    opacity: Default::default(),
+                    editing,
+                    fixed: Default::default(),
+                    edges: Default::default(),
+                };
+                for (key, row) in [("timers_recasts", "Berserk"), ("timers_buffs", "Protect")] {
+                    extras::edge_window(&mut p, key, 200.0, false, false, key, |ui, _, _, _| {
+                        ui.label(row);
+                        ui.add_space(40.0);
+                        false
+                    });
+                }
+                p.panel("cast", None, 220.0, |ui| {
+                    ui.label("Cure");
+                });
+                if editing {
+                    m.edit.borrow_mut().hide_closed = true;
+                    edit::draw(
+                        &mut p,
+                        &mut true,
+                        &mut Default::default(),
+                        super::modes::Mode::Exploration,
+                        &[],
+                        &[],
+                        &[],
+                    );
+                }
+                out = p.this.clone();
+                *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+            });
+            out
+        };
+        let mv = |p: Pos2| egui::Event::PointerMoved(p);
+        let button = |p: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let mut t = 0.0;
+        let mut drag = |layout: &mut Layout, editing: bool, from: Pos2, to: Pos2| {
+            let mut evs = vec![vec![mv(from), button(from, true)]];
+            for k in 1..=8 {
+                evs.push(vec![mv(from + (to - from) * (k as f32 / 8.0))]);
+            }
+            evs.push(vec![button(to, false)]);
+            evs.push(vec![]);
+            let mut rects = HashMap::new();
+            for e in evs {
+                t += 0.05;
+                rects = frame(layout, editing, t, e);
+            }
+            for _ in 0..3 {
+                t += 0.1;
+                rects = frame(layout, editing, t, vec![]);
+            }
+            rects
+        };
+        let rects = drag(&mut layout, true, pos2(-100.0, -100.0), pos2(-100.0, -100.0));
+        assert!(m.drawers.borrow().contains("timers_buffs"));
+        // The buffs dropped on the recasts' title: a tab of theirs, and the recasts stand free.
+        let (rc, bf) = (rects["timers_recasts"], rects["timers_buffs"]);
+        let rects = drag(&mut layout, true, bf.center(), pos2(rc.center().x, rc.min.y + 10.0));
+        assert_eq!(layout.get("timers_buffs").and_then(|p| p.tab.clone()).as_deref(), Some("timers_recasts"));
+        assert!(layout.get("timers_recasts").is_some_and(|p| p.float && p.anchor.is_none()));
+        // The cast bar joined by its left edge to the group's right edge, tops 5 apart.
+        let (rc, cast) = (rects["timers_recasts"], rects["cast"]);
+        let grab = cast.center();
+        let to = pos2(rc.max.x + 6.0 + (grab.x - cast.min.x), rc.min.y + 5.0 + (grab.y - cast.min.y));
+        drag(&mut layout, true, grab, to);
+        let a = layout.get("cast").and_then(|p| p.anchor.clone()).expect("joined");
+        assert_eq!((a.to.as_str(), a.from[0], a.at[0]), ("timers_recasts", 0.0, 1.0));
+        // Out of the editor: one tab shows, and a drag on it moves the group, the cast bar with it.
+        let rects = drag(&mut layout, false, pos2(-100.0, -100.0), pos2(-100.0, -100.0));
+        assert!(rects.contains_key("timers_recasts") && !rects.contains_key("timers_buffs"), "{rects:?}");
+        let tabs: Vec<String> = m.tab_rects.borrow().iter().map(|t| t.1.clone()).collect();
+        assert_eq!(tabs, ["timers_recasts", "timers_buffs"]);
+        let (rc, cast) = (rects["timers_recasts"], rects["cast"]);
+        let grab = pos2(rc.center().x, rc.max.y - 20.0);
+        let rects = drag(&mut layout, false, grab, grab + vec2(150.0, 60.0));
+        let moved = rects["timers_recasts"].min - rc.min;
+        assert!((moved - vec2(150.0, 60.0)).length() < 12.0, "{moved:?}");
+        assert!(((rects["cast"].min - cast.min) - moved).length() < 1.0, "{:?} {cast:?}", rects["cast"]);
+        // Dragged to the left edge the group stays free (a tab group is never held by an edge); taken out of it the buffs
+        // do, let go there.
+        let rc = rects["timers_recasts"];
+        let grab = pos2(rc.center().x, rc.max.y - 20.0);
+        drag(&mut layout, false, grab, grab - vec2(rc.min.x + 30.0, 0.0));
+        assert!(layout.get("timers_recasts").is_some_and(|p| p.float));
+        let b = layout.get_mut("timers_buffs").unwrap();
+        (b.tab, b.float, b.x, b.y) = (None, true, 0.3, 0.5);
+        let rects = drag(&mut layout, false, pos2(-100.0, -100.0), pos2(-100.0, -100.0));
+        let bf = rects["timers_buffs"];
+        let grab = pos2(bf.center().x, bf.max.y - 20.0);
+        drag(&mut layout, false, grab, grab - vec2(bf.min.x + 30.0, 0.0));
+        assert!(layout.get("timers_buffs").is_some_and(|p| !p.float && p.x == 0.0), "{:?}", layout.get("timers_buffs"));
     }
 
     /// A group moves as one: dragging any panel in it moves the panel at its root.

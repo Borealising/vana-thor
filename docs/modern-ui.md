@@ -766,10 +766,16 @@ does.
   the modes may hide that is not on the screen. The mods' HUD groups are outlined there with their buttons (their mods
   place them).
 - Edge windows in the editor (2026-12-05): the Timers' three windows (shown while empty in the editor, "None now"),
-  the minimap, Wide Scan, Training, Skillchains and every mod's edge window (Hotbars). Dragged, one slides along its
-  edge or goes to another, as its own drag does; let go with an edge by a panel's edge, it is held to that panel and
-  stands free where the anchor puts it. Out of the editor a drag on it moves its group. Nothing is held to an edge
-  window. The buffs and debuffs windows stop following the recasts' place once the recasts are moved.
+  the minimap, Wide Scan, Training, Skillchains and every mod's edge window (Hotbars). The buffs and debuffs windows
+  stop following the recasts' place once the recasts are moved.
+- One set of rules for every window, built-in or a mod's (user, 2026-12-05): an edge window held by a screen edge
+  slides along it and folds into it; standing free, held to another window or in a tab group it is a panel like any
+  other (extras.rs as_panel: the panel frame, its heading, folded to the heading alone), joined and tabbed as they
+  are, and let go by a screen edge it is held there again. Windows join to edge windows, and an edge window dropped on
+  a title band becomes a tab (a host held by an edge first stands free: a tab group is never held by an edge). The
+  Timers' recasts, buffs and debuffs can be one window with three tabs. A mod's tab is named by its window's title. A
+  mod's window not open shows as an outline, as a built-in one does (not popups, prompts or windows standing in for a
+  built-in panel).
 - The toolbar's Show list (All modes by default, or Exploration, Combat, Management) narrows the editor to what that
   mode shows: the elements the modes may hide by their mode buttons, and the windows that only open in one mode by it
   (the menus and the windows they open in Management, the battle commands in Combat). Each closed panel's outline says
