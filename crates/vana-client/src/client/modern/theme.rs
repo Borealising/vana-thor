@@ -79,7 +79,7 @@ struct StyleFile {
 }
 
 impl ThemeFile {
-    ///  over . Paths (fonts, sprites) are already resolved against their own theme's folder.
+    /// `self` over `base`. Paths (fonts, sprites) are already resolved against their own theme's folder.
     fn over(self, base: ThemeFile) -> ThemeFile {
         let mut out = base;
         out.palette.extend(self.palette);
@@ -709,12 +709,12 @@ fn cjk_font() -> Option<Arc<FontData>> {
 /// The theme's faces (by default Fira Sans for the interface (egui's Proportional), Fira Sans SemiBold for titles
 /// (STRONG), Inter Bold Italic for the bars' labels and the party's names (LABEL), Inter SemiBold for names out of the
 /// zone (NAME), JetBrains Mono for logs (Monospace)); egui's fonts stay behind them for missing glyphs, then a system
-/// Japanese font ().
+/// Japanese font (`CJK`).
 pub fn install_fonts(ctx: &Context, theme: &Theme) {
     install_fonts_with(ctx, theme, None);
 }
 
-///  with another body and title face (, for comparing typefaces).
+/// `install_fonts` with another body and title face (`modern-shot --font`, for comparing typefaces).
 pub fn install_fonts_with(ctx: &Context, theme: &Theme, body: Option<(Vec<u8>, Vec<u8>)>) {
     let mut defs = FontDefinitions::default();
     for (name, bytes) in FONTS {

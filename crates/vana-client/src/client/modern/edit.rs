@@ -1,7 +1,8 @@
 //! The layout editor (ours; /uiedit, Settings' Edit Layout): every panel shows, open or not (those not open as
 //! labelled outlines), over a dimmed screen. A drag moves a panel alone, and what is held to it follows; let go with
-//! an edge by another panel's opposite edge, it is held there (an anchor). Alt+drag moves the whole group, a right
-//! click parts a panel from the one it is held to. Outside the editor a group only ever moves as one.
+//! an edge by another panel's opposite edge, it is held there (an anchor); let go with the pointer on another panel's
+//! title band, it becomes a tab of that panel. Alt+drag moves the whole group, a right click parts a panel from the one
+//! it is held to (on a tab: takes it out of the tabs). Outside the editor a group only ever moves as one.
 
 use super::{Anchor, BOTTOM, EDGE, Panels, Show, Title, kit};
 use egui::{Align2, Color32, FontId, Id, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
@@ -59,7 +60,7 @@ struct Drag {
 }
 
 /// A panel's name for its label.
-fn name(id: &str) -> String {
+pub(super) fn name(id: &str) -> String {
     if let Some(p) = PANELS.iter().find(|p| p.0 == id) {
         return p.1.to_string();
     }
@@ -102,6 +103,30 @@ fn snap(p: &Panels, id: &str, r: Rect) -> Option<(Anchor, Vec2)> {
         }
     }
     best.map(|b| (b.1, b.2))
+}
+
+/// Whether `id` is tabbed into another panel (its group then shows under the host's id).
+fn member(p: &Panels, id: &str) -> bool {
+    p.place(id).tab.is_some_and(|h| h != id)
+}
+
+/// The tab group the pointer at `at` would merge panel `id` into: over another panel's title band, the host of that
+/// panel's group (or the panel itself), and the band.
+fn merge_target(p: &Panels, id: &str, at: Pos2) -> Option<(String, Rect)> {
+    let band_h: f32 = 40.0;
+    p.this.iter().find_map(|(to, t)| {
+        let band = Rect::from_min_max(t.min, pos2(t.max.x, t.min.y + band_h.min(t.height())));
+        let host = p.host(to).unwrap_or_else(|| to.clone());
+        let ok = to != id
+            && !member(p, to)
+            && !p.fixed.contains(to)
+            && !EDGE.contains(&to.as_str())
+            && to != "uiedit"
+            && host != id
+            && !p.rests_on(to, id)
+            && band.contains(at);
+        ok.then_some((host, band))
+    })
 }
 
 /// The place that puts panel `id` (`size` big) with its top left at `min`, held to nothing, on its side of the screen.
@@ -182,7 +207,8 @@ fn toolbar(p: &mut Panels, open: &mut bool) -> bool {
         ui.label(
             egui::RichText::new(
                 "Drag a window to move it. Drop its edge by another window's edge to join them; joined windows move \
-                 as one. Alt+drag moves a group, right click parts a window.",
+                 as one. Drop it on another window's title to add it as a tab. Alt+drag moves a group; right click \
+                 parts a window, or takes a tab out.",
             )
             .size(m.theme.small)
             .color(m.theme.color("muted")),
@@ -229,7 +255,9 @@ fn overlay(p: &mut Panels) {
     let mut ids: Vec<(String, Rect)> = p
         .this
         .iter()
-        .filter(|(id, _)| !p.fixed.contains(*id) && !EDGE.contains(&id.as_str()) && id.as_str() != "uiedit")
+        .filter(|(id, _)| {
+            !p.fixed.contains(*id) && !EDGE.contains(&id.as_str()) && id.as_str() != "uiedit" && !member(p, id)
+        })
         .map(|(k, r)| (k.clone(), *r))
         .collect();
     ids.sort_by(|a, b| a.0.cmp(&b.0));
@@ -239,6 +267,8 @@ fn overlay(p: &mut Panels) {
     let mut moves: Vec<(String, super::Place)> = Vec::new();
     let mut translate: Option<(String, Vec2)> = None;
     let mut preview: Option<(Rect, Rect)> = None;
+    let mut merging: Option<Rect> = None;
+    let tab_rects = m.tab_rects.borrow().clone();
     for (id, r) in &ids {
         let shown = egui::Area::new(Id::unique(("modern edit", id.as_str())))
             .order(Order::Foreground)
@@ -289,10 +319,23 @@ fn overlay(p: &mut Panels) {
             ctx.move_to_top(shown.response.layer_id);
         }
         let resp = shown.inner;
-        if resp.secondary_clicked() && p.place(id).anchor.is_some() {
+        let ptr = ctx.input(|i| i.pointer.interact_pos());
+        // A right click on a tab takes that window out of the group (on the host's own tab, the group parts); else it
+        // parts the window from the one it is held to.
+        let tab = ptr.and_then(|at| tab_rects.iter().find(|(h, _, r)| h == id && r.contains(at)));
+        if resp.secondary_clicked()
+            && let Some((h, t, _)) = tab
+        {
+            let out: Vec<String> =
+                if t == h { p.members(h).into_iter().filter(|k| k != h).collect() } else { vec![t.clone()] };
+            for (k, out) in out.iter().enumerate() {
+                let mut pl = place_at(p, out, r.min + vec2(24.0, 24.0) * (k as f32 + 1.0), r.size());
+                pl.tab = None;
+                moves.push((out.clone(), pl));
+            }
+        } else if resp.secondary_clicked() && p.place(id).anchor.is_some() {
             moves.push((id.clone(), place_at(p, id, r.min, r.size())));
         }
-        let ptr = ctx.input(|i| i.pointer.interact_pos());
         if resp.drag_started()
             && let Some(at) = ptr
         {
@@ -322,7 +365,11 @@ fn overlay(p: &mut Panels) {
         min.x = if (s.max.x - (min.x + r.width())).abs() < reach { s.max.x - r.width() } else { min.x };
         min.y = if (s.max.y - (min.y + r.height())).abs() < reach { s.max.y - r.height() } else { min.y };
         let moved = Rect::from_min_size(min, r.size());
-        let join = if group { None } else { snap(p, id, moved) };
+        let merge = if group { None } else { merge_target(p, id, at) };
+        if let Some((_, band)) = &merge {
+            merging = Some(*band);
+        }
+        let join = if group || merge.is_some() { None } else { snap(p, id, moved) };
         let shown_at = join.as_ref().map_or(moved, |(_, d)| moved.translate(*d));
         if let Some((a, _)) = &join
             && let Some(t) = p.this.get(&a.to)
@@ -337,6 +384,18 @@ fn overlay(p: &mut Panels) {
         }
         if resp.drag_stopped() {
             m.edit.borrow_mut().drag = None;
+            // Merged: into the group's tabs, its own members with it.
+            if let Some((host, _)) = &merge {
+                let mut pl = p.place(id);
+                (pl.tab, pl.anchor) = (Some(host.clone()), None);
+                for k in p.members(id).into_iter().filter(|k| k != id) {
+                    let mut kp = p.place(&k);
+                    kp.tab = Some(host.clone());
+                    moves.push((k, kp));
+                }
+                moves.retain(|(k, _)| k != id);
+                moves.push((id.clone(), pl));
+            }
             if let Some((a, _)) = join {
                 let mut pl = place_at(p, id, shown_at.min, r.size());
                 pl.anchor = Some(a);
@@ -352,6 +411,11 @@ fn overlay(p: &mut Panels) {
         links.line_segment([from, to], Stroke::new(2.0, accent2));
         links.circle_filled(from, 4.0, accent2);
         links.circle_stroke(to, 5.0, Stroke::new(1.5, accent2));
+    }
+    if let Some(b) = merging {
+        links.rect_filled(b, 6.0, accent.gamma_multiply(0.25));
+        links.rect_stroke(b, 6.0, Stroke::new(2.0, accent), StrokeKind::Outside);
+        links.text(b.center(), Align2::CENTER_CENTER, "add as a tab", font.clone(), text);
     }
     if let Some((a, t)) = preview {
         links.rect_stroke(a, 6.0, Stroke::new(2.0, accent), StrokeKind::Outside);

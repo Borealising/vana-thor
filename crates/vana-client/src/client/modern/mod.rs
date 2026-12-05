@@ -110,6 +110,11 @@ pub struct Modern {
     appear: std::cell::RefCell<HashMap<String, (f64, u64)>>,
     /// The layout editor's drag and switches (edit.rs).
     edit: std::cell::RefCell<edit::State>,
+    /// Tab groups: the members drawn last frame and this frame by host, the tab picked, and each tab's rect this frame.
+    tabs_seen: std::cell::RefCell<HashMap<String, Vec<String>>>,
+    tabs_now: std::cell::RefCell<HashMap<String, Vec<String>>>,
+    tab_pick: std::cell::RefCell<HashMap<String, String>>,
+    tab_rects: std::cell::RefCell<Vec<(String, String, Rect)>>,
     theme_checked: std::time::Instant,
     art: Art,
     /// The chat window's tab and whether its settings are open.
@@ -224,6 +229,10 @@ impl Modern {
             now: Default::default(),
             appear: Default::default(),
             edit: Default::default(),
+            tabs_seen: Default::default(),
+            tabs_now: Default::default(),
+            tab_pick: Default::default(),
+            tab_rects: Default::default(),
             theme_checked: std::time::Instant::now(),
             art: Art::load(ctx),
             chat_tab: Default::default(),
@@ -284,7 +293,13 @@ impl Modern {
         }
     }
 
-    /// Switches to theme  (fonts, sprites, chrome), keeping the mods' colours.
+    /// A new frame for the tab groups: last frame's members kept, this frame's started.
+    fn new_frame(&self) {
+        *self.tabs_seen.borrow_mut() = std::mem::take(&mut *self.tabs_now.borrow_mut());
+        self.tab_rects.borrow_mut().clear();
+    }
+
+    /// Switches to theme `name` (fonts, sprites, chrome), keeping the mods' colours.
     pub fn set_theme(&mut self, ctx: &Context, name: &str) {
         let t = Theme::named(name);
         theme::install_fonts(ctx, &t);
@@ -331,6 +346,7 @@ impl Modern {
     ) -> bool {
         self.follow_theme(ctx, &cfg.modern_theme);
         self.now.set(ctx.input(|i| i.time));
+        self.new_frame();
         let zoom = self.theme.zoom(window[1] as f32, cfg.modern_scale);
         if (zoom - self.zoom).abs() > 0.001 {
             ctx.set_zoom_factor(zoom);
@@ -1267,16 +1283,51 @@ impl<'a> Panels<'a> {
         false
     }
 
-    /// The panel at the root of `id`'s group: the one it is held to, through others, that is held to nothing.
+    /// The panel at the root of `id`'s group: the one it is held to (or tabbed into), through others, that is held
+    /// to nothing.
     fn root(&self, id: &str) -> String {
         let mut cur = id.to_string();
         for _ in 0..8 {
-            match self.place(&cur).anchor {
-                Some(a) => cur = a.to,
-                None => break,
+            let p = self.place(&cur);
+            match (p.tab.filter(|h| *h != cur), p.anchor) {
+                (Some(h), _) => cur = h,
+                (None, Some(a)) => cur = a.to,
+                (None, None) => break,
             }
         }
         cur
+    }
+
+    /// The host of the tab group `id` is in: the panel it is tabbed into, itself when others are tabbed into it.
+    fn host(&self, id: &str) -> Option<String> {
+        if let Some(h) = self.place(id).tab.filter(|h| h != id) {
+            return Some(h);
+        }
+        self.layout.values().any(|p| p.tab.as_deref() == Some(id)).then(|| id.to_string())
+    }
+
+    /// A tab group's members, its host first.
+    fn members(&self, host: &str) -> Vec<String> {
+        let rest = self.layout.iter().filter(|(k, p)| p.tab.as_deref() == Some(host) && k.as_str() != host);
+        std::iter::once(host.to_string()).chain(rest.map(|(k, _)| k.clone())).collect()
+    }
+
+    /// The members of `host`'s group drawn last frame or this one, in the group's order.
+    fn present(&self, host: &str) -> Vec<String> {
+        let (seen, now) = (self.m.tabs_seen.borrow(), self.m.tabs_now.borrow());
+        let on =
+            |k: &String| seen.get(host).is_some_and(|v| v.contains(k)) || now.get(host).is_some_and(|v| v.contains(k));
+        self.members(host).into_iter().filter(on).collect()
+    }
+
+    /// The member of `host`'s group shown: the one with the keys, else the tab picked, else the first open.
+    fn active_tab(&self, host: &str) -> Option<String> {
+        let present = self.present(host);
+        if let Some(f) = self.focus.filter(|f| present.iter().any(|p| p == f)) {
+            return Some(f.to_string());
+        }
+        let pick = self.m.tab_pick.borrow().get(host).cloned();
+        pick.filter(|p| present.contains(p)).or_else(|| present.first().cloned())
     }
 
     /// A panel's place moved by `d` points (kept on its side of the screen).
@@ -1323,24 +1374,39 @@ impl<'a> Panels<'a> {
         if vis <= 0.01 {
             return None;
         }
+        // In a tab group: only the member shown draws, at the group's place (its host's).
+        let host = if o.at.is_none() { self.host(id) } else { None };
+        if let Some(hst) = &host {
+            self.m.tabs_now.borrow_mut().entry(hst.clone()).or_default().push(id.to_string());
+            if self.active_tab(hst).is_some_and(|a| a != id) {
+                return None;
+            }
+        }
+        let key = host.clone().unwrap_or_else(|| id.to_string());
+        let key = key.as_str();
+        let tabs: Vec<String> = match &host {
+            Some(hst) if self.editing => self.members(hst),
+            Some(hst) => self.present(hst),
+            None => Vec::new(),
+        };
         let opened = self.opened(id);
         let vis = vis * opened;
         let (m, ctx) = (self.m, self.ctx);
         let screen = ctx.content_rect();
-        let mut place = self.place(id);
-        let room = if o.resizable { self.room(id, o.size) } else { o.size };
-        let h = o.height.or_else(|| m.rects.borrow().get(id).map(|r| r.height())).unwrap_or(0.0);
+        let mut place = self.place(key);
+        let room = if o.resizable { self.room(key, o.size) } else { o.size };
+        let h = o.height.or_else(|| m.rects.borrow().get(key).map(|r| r.height())).unwrap_or(0.0);
         // A mod's top left (window pixels, negative from the right or bottom edge) makes it a panel at a fixed point:
         // the player's drag no longer moves it, and its place stays saved.
         let ppp = ctx.pixels_per_point();
         let at = o.at.or_else(|| {
             let p = placed.filter(|p| p.x.is_some() || p.y.is_some())?;
-            let own = self.resolve(id, &place, h);
+            let own = self.resolve(key, &place, h);
             let side =
                 |v: Option<f32>, edge: f32, own: f32| v.map_or(own, |v| if v < 0.0 { edge + v / ppp } else { v / ppp });
             Some(pos2(side(p.x, screen.max.x, own.x), side(p.y, screen.max.y, own.y)))
         });
-        let mut pos = at.unwrap_or_else(|| self.resolve(id, &place, h));
+        let mut pos = at.unwrap_or_else(|| self.resolve(key, &place, h));
         // The command window steps right of a retail window it would hide (they draw under every panel): the item
         // pickers a page opens at the top left (Set Bazaar's prices, the hand-over).
         if id == "window" && at.is_none() {
@@ -1357,7 +1423,7 @@ impl<'a> Panels<'a> {
         }
         // A panel running past the screen's bottom rises until it fits (its place stays): rows under the edge could be
         // walked to but not seen.
-        if at.is_none() && o.height.is_none() && !BOTTOM.contains(&id) && h > 0.0 {
+        if at.is_none() && o.height.is_none() && !BOTTOM.contains(&key) && h > 0.0 {
             pos.y = pos.y.min(screen.max.y - h).max(screen.min.y);
         }
         // A panel placed by its exact height is kept on screen here, by that height: egui keeps an area on screen by its
@@ -1403,6 +1469,21 @@ impl<'a> Panels<'a> {
                 let inner = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
                     ui.set_width(room.x - margin.sum().x);
                     ui.visuals_mut().override_text_color = Some(m.theme.color("text"));
+                    if tabs.len() > 1 {
+                        let labels: Vec<String> = tabs.iter().map(|t| edit::name(t)).collect();
+                        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                        let open = tabs.iter().position(|t| t == id);
+                        let hst = host.clone().unwrap_or_default();
+                        for (k, resp) in
+                            tabs::strip(ui, m, &format!("tabs {hst}"), &refs, open, None).iter().enumerate()
+                        {
+                            m.tab_rects.borrow_mut().push((hst.clone(), tabs[k].clone(), resp.rect));
+                            if resp.clicked() {
+                                m.tab_pick.borrow_mut().insert(hst.clone(), tabs[k].clone());
+                            }
+                        }
+                        ui.add_space(6.0);
+                    }
                     if let Some(t) = &title {
                         title_row(ui, m, t);
                         ui.add_space(6.0);
@@ -1465,8 +1546,8 @@ impl<'a> Panels<'a> {
         // that much too low or too high, then jumped. It moves now by the height it was drawn at.
         if at.is_none() && !exact && m.dragging.borrow().as_deref() != Some(id) && (r.height() - h).abs() > 0.5 {
             let top = |h: f32| {
-                let y = self.resolve(id, &place, h).y;
-                if o.height.is_none() && !BOTTOM.contains(&id) && h > 0.0 {
+                let y = self.resolve(key, &place, h).y;
+                if o.height.is_none() && !BOTTOM.contains(&key) && h > 0.0 {
                     y.min(screen.max.y - h).max(screen.min.y)
                 } else {
                     y
@@ -1490,6 +1571,9 @@ impl<'a> Panels<'a> {
             log::debug!("panel {id}: pos {pos:?} h {h} rect {r:?} showing {showing:?} anchor {:?}", place.anchor);
         }
         self.this.insert(id.to_string(), showing);
+        if key != id {
+            self.this.insert(key.to_string(), showing);
+        }
         if let Some(fh) = o.full {
             self.rooms.insert(id.to_string(), zoom * Rect::from_min_max(pos2(r.min.x, r.max.y - fh), r.max));
         }
@@ -1497,11 +1581,11 @@ impl<'a> Panels<'a> {
             return Some(showing);
         }
         let mut changed = false;
-        let bottom = BOTTOM.contains(&id);
+        let bottom = BOTTOM.contains(&key);
         let (sw, sh) = (screen.width().max(1.0), screen.height().max(1.0));
         // egui drags a movable window from the press: a click that never moves it leaves its place (and dock) alone.
         let moved = shown.response.total_drag_delta().is_some_and(|d| d.length() > 2.0);
-        let root = self.root(id);
+        let root = self.root(key);
         if shown.response.dragged() && (moved || m.dragging.borrow().as_deref() == Some(id)) && root != id {
             // Held to another: the whole group moves, by how far this one was dragged.
             *m.dragging.borrow_mut() = Some(id.to_string());
@@ -1535,7 +1619,7 @@ impl<'a> Panels<'a> {
             changed = true;
         }
         if changed {
-            self.layout.insert(id.to_string(), place);
+            self.layout.insert(key.to_string(), place);
             *self.changed = true;
         }
         Some(showing)
@@ -2073,6 +2157,114 @@ mod panel_tests {
         assert!((rects["cast"].min.x - cast.min.x - 120.0).abs() < 2.0, "{:?} from {cast:?}", rects["cast"]);
         assert!((rects["countdown"].min.y - (rects["cast"].max.y + 4.0)).abs() < 0.5);
         assert!(layout.get("countdown").and_then(|p| p.anchor.as_ref()).is_some());
+    }
+
+    /// A panel dropped on another's title band in the editor becomes its tab: the group shows one at a time at the
+    /// host's place, a click on a tab switches, and a right click on the tab in the editor takes it out again.
+    #[test]
+    fn editor_merges_tabs() {
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let frame = |layout: &mut Layout, editing: bool, t: f64, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+            let mut out = HashMap::new();
+            egui_pass(&ctx, raw, |ui| {
+                m.new_frame();
+                let (mut changed, mut chat_font) = (false, 14.0);
+                let mut p = Panels {
+                    m: &m,
+                    ctx: ui.ctx(),
+                    gu: None,
+                    layout,
+                    vis: Default::default(),
+                    changed: &mut changed,
+                    chat_font: &mut chat_font,
+                    battle_in_all: &mut true,
+                    condense: &mut true,
+                    chat_hidden: &mut Vec::new(),
+                    folded: &mut Default::default(),
+                    scan_kinds: &mut 7,
+                    this: Default::default(),
+                    rooms: Default::default(),
+                    retail: Default::default(),
+                    focus: None,
+                    hidden: Vec::new(),
+                    placed: Default::default(),
+                    opacity: Default::default(),
+                    editing,
+                    fixed: Default::default(),
+                };
+                for id in ["cast", "countdown"] {
+                    p.panel(id, None, 220.0, |ui| {
+                        ui.label(id);
+                    });
+                }
+                if editing {
+                    m.edit.borrow_mut().hide_closed = true;
+                    edit::draw(&mut p, &mut true);
+                }
+                out = p.this.clone();
+                *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+            });
+            out
+        };
+        let mv = |p: Pos2| egui::Event::PointerMoved(p);
+        let button = |p: Pos2, pressed: bool, b: egui::PointerButton| egui::Event::PointerButton {
+            pos: p,
+            button: b,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let left = egui::PointerButton::Primary;
+        let mut t = 0.0;
+        let mut rects = HashMap::new();
+        for _ in 0..3 {
+            t += 0.1;
+            rects = frame(&mut layout, true, t, vec![]);
+        }
+        let (cast, cd) = (rects["cast"], rects["countdown"]);
+        let grab = cd.center();
+        let to = pos2(cast.center().x, cast.min.y + 10.0);
+        let mut evs = vec![vec![mv(grab), button(grab, true, left)]];
+        for k in 1..=6 {
+            evs.push(vec![mv(grab + (to - grab) * (k as f32 / 6.0))]);
+        }
+        evs.push(vec![button(to, false, left)]);
+        for e in evs {
+            t += 0.05;
+            frame(&mut layout, true, t, e);
+        }
+        assert_eq!(layout.get("countdown").and_then(|p| p.tab.clone()).as_deref(), Some("cast"));
+        // Out of the editor one shows, the host first, with a tab for each.
+        for _ in 0..3 {
+            t += 0.1;
+            rects = frame(&mut layout, false, t, vec![]);
+        }
+        assert!(rects.contains_key("cast") && !rects.contains_key("countdown"));
+        let tabs = m.tab_rects.borrow().clone();
+        assert_eq!(tabs.iter().map(|t| t.1.as_str()).collect::<Vec<_>>(), ["cast", "countdown"]);
+        let at = tabs[1].2.center();
+        for e in [vec![mv(at), button(at, true, left)], vec![button(at, false, left)], vec![], vec![]] {
+            t += 0.05;
+            rects = frame(&mut layout, false, t, e);
+        }
+        assert!(rects.contains_key("countdown"), "{rects:?}");
+        assert!((rects["countdown"].min - cast.min).length() < 1.0);
+        // In the editor a right click on its tab takes it out.
+        for _ in 0..3 {
+            t += 0.1;
+            frame(&mut layout, true, t, vec![]);
+        }
+        let at = m.tab_rects.borrow().iter().find(|t| t.1 == "countdown").unwrap().2.center();
+        let right = egui::PointerButton::Secondary;
+        for e in [vec![mv(at), button(at, true, right)], vec![button(at, false, right)], vec![]] {
+            t += 0.05;
+            frame(&mut layout, true, t, e);
+        }
+        assert_eq!(layout.get("countdown").and_then(|p| p.tab.clone()), None);
     }
 
     /// A group moves as one: dragging any panel in it moves the panel at its root.

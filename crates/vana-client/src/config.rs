@@ -624,6 +624,9 @@ pub struct ModernPlace {
     pub dock: Option<ModernDock>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anchor: Option<ModernAnchor>,
+    /// Merged into another panel's tabs (not retail): that panel's id. The group shows one at a time, at its place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
     /// An edge window let go away from the edges: it stands at x / y with its whole frame.
     pub float: bool,
     /// An edge window held by the top (1) or the bottom (2) edge, x its left; 0 the left or right edge by x's sign.
