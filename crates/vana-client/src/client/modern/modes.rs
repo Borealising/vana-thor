@@ -23,7 +23,10 @@ pub const MODES: [(Mode, &str); 3] =
     [(Mode::Exploration, "Exploration"), (Mode::Combat, "Combat"), (Mode::Management, "Management")];
 
 /// The panels a mode may hide (panel id, name). Windows the player opens are never hidden.
-pub const PANELS: [(&str, &str); 13] = [
+pub const PANELS: [(&str, &str); 16] = [
+    ("titlewin", "Menu title"),
+    ("helpwind", "Help bar"),
+    ("netstat", "Network"),
     ("status", "Status icons"),
     ("party", "Party"),
     ("alliance1", "Alliance 1"),

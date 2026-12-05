@@ -13,7 +13,10 @@ use crate::config::ModernModes;
 use egui::{Align2, Color32, FontId, Id, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
 /// The panels the editor shows when they are not open: id, name, size in points.
-pub const PANELS: [(&str, &str, [f32; 2]); 23] = [
+pub const PANELS: [(&str, &str, [f32; 2]); 26] = [
+    ("titlewin", "Menu Title", [200.0, 46.0]),
+    ("helpwind", "Help Bar", [900.0, 46.0]),
+    ("netstat", "Network", [168.0, 46.0]),
     ("chat", "Chat", [700.0, 220.0]),
     ("status", "Status Icons", [320.0, 60.0]),
     ("where", "Location", [300.0, 110.0]),
@@ -90,6 +93,9 @@ pub(super) fn name(id: &str) -> String {
 fn about(id: &str) -> Option<&'static str> {
     Some(match id {
         "chat" => "The chat log, and the line you type in.",
+        "titlewin" => "The name of the menu or window open now.",
+        "helpwind" => "What the menu row or the window under the cursor does.",
+        "netstat" => "Your connection to the server, and PlayOnline mail waiting.",
         "status" => "Your status effects and the time left on each.",
         "where" => "The zone, the time and day, your map grid, a compass and the weather.",
         "party" => "Your party: each member's HP, MP and TP.",
@@ -868,6 +874,8 @@ pub fn draw(
         .collect();
     let (pressed, mut changed, field) = toolbar(p, open, cfg, mode, &away, abouts);
     changed |= overlay(p, cfg, mods, &moded, abouts);
+    // The editor's window over the outlines and the links (its Show list over it).
+    p.ctx.move_to_top(egui::LayerId::new(Order::Foreground, Id::unique(("modern panel", "uiedit"))));
     only_list(p, field);
     (pressed, changed)
 }

@@ -205,7 +205,10 @@ Milestone 1:
   `modern_chat_hidden`, by name). Num+ skips hidden tabs. Tabs that don't fit before the settings button are left
   out, the open one always kept (those before it give way).
 - The top bar: retail's titlewin, helpwind (marquee, busy strip, "Help" legend) and netstat (meter, %, S / R) in
-  their places and by their fade rule (hudtop.rs fills a TopView), in the pack's frames on a layer that takes no input.
+  their places and by their fade rule (hudtop.rs fills a TopView). Each is a panel (Menu Title, Help Bar, Network;
+  2026-12-05, the user: the editor must not leave it out): placed, joined and shown per mode as any window, the help
+  line joined to the title and the network to it until moved; the editor shows them whatever the menus do. The
+  windows on the top edge stand under the boxes at the screen's top. The editor's own window stays over everything.
 - The chat window runs the retail log's rule (logwin::LogAnim, shared with the retail log) on its wrapped rows:
   a period per new row up to the lines its room holds, a row off every period down to the min lines, Escape, the
   chat line's two rows (the line in the bottom row, an empty row above it), the eased height, the slide-in, the full

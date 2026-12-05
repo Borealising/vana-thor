@@ -467,7 +467,6 @@ impl Modern {
         });
         *self.retail.borrow_mut() =
             w.retail_frames.iter().map(|r| Rect::from_min_size(pos2(r[0], r[1]), vec2(r[2], r[3]))).collect();
-        topbar::draw(self, ctx, &w.hud_top.view);
         pointers(self, ctx, w);
         let focus = focus_panel(w);
         let mode = modes::current(w, &self.engaged_at, focus);
@@ -530,6 +529,8 @@ impl Modern {
             fixed: Default::default(),
             edges: Default::default(),
         };
+        // The top bar first: the windows on the top edge stand under it.
+        topbar::draw(&mut p, &w.hud_top.view);
         // The chat window first: what sits on it places by this frame's height.
         self.chat_edge.set(None);
         chat::panel(&mut p, w);
@@ -927,6 +928,15 @@ fn default_place(id: &str) -> Place {
         "comment" => on("combat"),
         // The favourites strip over the chat window's right end.
         "favourites" => at(0.42, 0.66),
+        // The top bar's help line right of the title, the network right of it (topbar.rs places the title).
+        "helpwind" => Place {
+            anchor: Some(Anchor { to: "titlewin".into(), from: [0.0; 2], at: [1.0, 0.0], off: [4.0, 0.0] }),
+            ..Default::default()
+        },
+        "netstat" => Place {
+            anchor: Some(Anchor { to: "helpwind".into(), from: [0.0; 2], at: [1.0, 0.0], off: [4.0, 0.0] }),
+            ..Default::default()
+        },
         // The map's menu at the top right, as retail's map0; Markers and Change Map's list in its place.
         "map0" | "mapv3" | "maplist" | "mapscan" => at(-0.004, 0.1),
         // Wide Scan's list at retail's (16, 48).
@@ -1526,7 +1536,7 @@ impl<'a> Panels<'a> {
         let frame = if frame == "window_normal" && self.focus == Some(id) { "window_focused" } else { frame };
         // A panel at a fixed point may stand partly off screen (the Timers slid in).
         let shown = egui::Area::new(Id::unique(("modern panel", id)))
-            .order(Order::Middle)
+            .order(if id == "uiedit" { Order::Foreground } else { Order::Middle })
             .current_pos(pos)
             .movable(at.is_none() && !self.editing)
             .constrain(at.is_none() && !exact)

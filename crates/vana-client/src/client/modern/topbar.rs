@@ -1,9 +1,10 @@
-//! The modern top bar: retail's titlewin, helpwind and netstat in their places, run by their rules (client/hudtop.rs
-//! steps them and fills a TopView), drawn in the pack's frames on a layer that takes no input.
+//! The modern top bar: retail's titlewin, helpwind and netstat, run by their rules (client/hudtop.rs steps them and
+//! fills a TopView), each a panel as any other (placed, joined, shown per mode, in the layout editor): side by side
+//! along the screen's top in retail's places until moved, the help line joined to the title and the network to it.
 
 use super::super::hudtop::TopView;
-use super::{Modern, STRONG, paint};
-use egui::{Align2, Color32, Context, FontFamily, FontId, Id, LayerId, Order, Painter, Rect, pos2, vec2};
+use super::{Modern, Panels, STRONG};
+use egui::{Align2, Color32, Context, FontFamily, FontId, Painter, Rect, Sense, Ui, pos2, vec2};
 
 /// Edge margin, bar height, the side boxes' width and the gaps, in points (retail: 16, 30, 112, 2 px).
 const PAD: f32 = 16.0;
@@ -23,65 +24,73 @@ pub struct Marquee {
     last: Option<f64>,
 }
 
-pub fn draw(m: &Modern, ctx: &Context, v: &TopView) {
-    if !v.visible {
+pub(super) fn draw(p: &mut Panels, v: &TopView) {
+    let (m, ctx) = (p.m, p.ctx);
+    // The layout editor shows them whatever the menus do.
+    let editing = p.editing;
+    if !v.visible && !editing {
         m.top_bar.set(None);
         return;
     }
-    let p = ctx.layer_painter(LayerId::new(Order::Background, Id::unique("modern top bar")));
     let screen = ctx.content_rect();
-    // What the bar covers, for the windows on the top edge.
-    let (x0, x1) = (if v.title_up { PAD } else { PAD + SIDE + GAP }, if v.net_up { PAD } else { PAD + NET + GAP });
-    let span =
-        Rect::from_min_max(pos2(screen.min.x + x0, screen.min.y), pos2(screen.max.x - x1, screen.min.y + PAD + H));
-    m.top_bar.set((v.alpha > 0.0).then_some((span, v.alpha)));
-    let frame = |r: Rect| {
-        if v.alpha > 0.0 {
-            p.add(paint::faded(super::borders::window(m, "window_normal", r), v.alpha));
-        }
-    };
+    let (sw, sh) = (screen.width().max(1.0), screen.height().max(1.0));
+    p.retail.insert("titlewin".into(), super::Place { x: PAD / sw, y: PAD / sh, ..Default::default() });
+    let alpha = if editing { 1.0 } else { v.alpha };
+    let (title_up, net_up) = (v.title_up || editing, v.net_up || editing);
+    let mut drawn = Vec::new();
     // titlewin: the title, clipped to the box; the content is drawn whatever the fade.
-    if v.title_up {
-        let r = Rect::from_min_size(pos2(screen.min.x + PAD, screen.min.y + PAD), vec2(SIDE, H));
-        frame(r);
-        let font = FontId::new(m.theme.ui, FontFamily::Name(STRONG.into()));
-        p.with_clip_rect(r.shrink2(vec2(10.0, 0.0))).text(
-            pos2(r.min.x + 12.0, r.center().y),
-            Align2::LEFT_CENTER,
-            &v.title,
-            font,
-            m.theme.color("gold"),
-        );
+    if title_up {
+        drawn.extend(boxed(p, "titlewin", SIDE, alpha, |ui, r| {
+            let font = FontId::new(m.theme.ui, FontFamily::Name(STRONG.into()));
+            ui.painter().with_clip_rect(r.shrink2(vec2(10.0, 0.0))).text(
+                pos2(r.min.x + 12.0, r.center().y),
+                Align2::LEFT_CENTER,
+                &v.title,
+                font,
+                m.theme.color("gold"),
+            );
+        }));
     }
-    // helpwind between the two, its "Help" legend only while fully shown.
-    let r = Rect::from_min_max(
-        pos2(screen.min.x + PAD + SIDE + GAP, screen.min.y + PAD),
-        pos2(screen.max.x - PAD - NET - GAP, screen.min.y + PAD + H),
-    );
-    frame(r);
-    if v.shown {
-        legend(&p, m, r, "Help", true);
-    }
-    help(m, ctx, &p, r, v);
-    if v.net_up {
-        let r = Rect::from_min_size(pos2(screen.max.x - PAD - NET, screen.min.y + PAD), vec2(NET, H));
-        frame(r);
-        if v.alpha > 0.0 {
-            legend(&p, m, r, "Network", false);
+    // helpwind across the room between the two (retail's), its "Help" legend only while fully shown.
+    let left = PAD + if title_up { SIDE } else { 0.0 } + GAP;
+    let right = sw - PAD - if net_up { NET + GAP } else { 0.0 };
+    drawn.extend(boxed(p, "helpwind", (right - left).max(SIDE), alpha, |ui, r| {
+        if v.shown {
+            legend(ui.painter(), m, r, "Help", true);
         }
-        network(&p, m, r, v);
-        // Its tooltip (ours) where no window covers it.
-        if let Some(at) = ctx
-            .input(|i| i.pointer.hover_pos())
-            .filter(|at| r.contains(*at) && ctx.layer_id_at(*at).is_none_or(|l| l.order == Order::Background))
-        {
+        help(m, ctx, ui.painter(), r, v);
+    }));
+    if net_up {
+        drawn.extend(boxed(p, "netstat", NET, alpha, |ui, r| {
+            if alpha > 0.0 {
+                legend(ui.painter(), m, r, "Network", false);
+            }
+            network(ui.painter(), m, r, v);
             let body = format!(
                 "Connection {}%: it falls while the server sends nothing.\nS {} / R {}: bytes sent and received a second.",
                 v.pct, v.sent, v.recv
             );
-            m.tip_at(ctx, at, "Network", &body);
-        }
+            m.tip(ui, r, "Network", &body);
+        }));
     }
+    // What the boxes on the screen's top cover, for the windows on the top edge.
+    let span = drawn.into_iter().filter(|r| r.min.y <= screen.min.y + PAD + 1.0).reduce(|a, b| a.union(b));
+    m.top_bar
+        .set(span.filter(|_| alpha > 0.0).map(|r| (Rect::from_min_max(pos2(r.min.x, screen.min.y), r.max), alpha)));
+}
+
+/// One box `width` wide, H tall: its frame faded by `alpha`, `paint` given the frame's rect.
+fn boxed(p: &mut Panels, id: &str, width: f32, alpha: f32, paint: impl FnOnce(&Ui, Rect)) -> Option<Rect> {
+    let show = super::Show { size: vec2(width, 0.0), alpha, ..Default::default() };
+    p.show(id, show, |ui, room| {
+        let mg = super::MARGIN;
+        let (r, _) = ui.allocate_exact_size(vec2(room.x - mg.sum().x, H - mg.sum().y), Sense::hover());
+        let frame = Rect::from_min_max(
+            r.min - vec2(mg.left as f32, mg.top as f32),
+            r.max + vec2(mg.right as f32, mg.bottom as f32),
+        );
+        paint(ui, frame);
+    })
 }
 
 /// A small caption on a box's top border, at its right or left end (retail's "Help" and "Network" sprites).

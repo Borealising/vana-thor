@@ -496,7 +496,6 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
         mail: None,
         gm_reply: false,
     };
-    super::topbar::draw(m, ctx, &top);
     let (mut changed, mut chat_font) = (false, opts.chat_font);
     let mut p = Panels {
         m,
@@ -522,6 +521,7 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
         fixed: Default::default(),
         edges: Default::default(),
     };
+    super::topbar::draw(&mut p, &top);
     // The chat window first, as the layer draws it: the location panel sits on it.
     let wh = [0x80, 0x80, 0x80, 0x80];
     let lines = vec![
