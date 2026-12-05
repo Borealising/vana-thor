@@ -753,8 +753,9 @@ pub fn combo_list(
     let mut out = ComboOut::default();
     // Sized to the list: an area is otherwise held to egui's default 600 x 400 points, and a longer list's rows past
     // that were cut off inside its frame.
+    // A layer above the windows: raising one with it in the same frame keeps their old order.
     let area = egui::Area::new(id)
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Tooltip)
         .fixed_pos(frame.min - vec2(0.0, 3.0))
         .default_size(vec2(field.width(), h + 6.0))
         .constrain(false)
@@ -1041,6 +1042,32 @@ pub fn from_steps(hsv: [usize; 3]) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_lists_draw_over_raised_windows() {
+        use crate::client::egui_pass;
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let m = Modern::new(&ctx);
+        let (win, list) = (egui::Id::new("win"), egui::Id::new("list"));
+        let field = Rect::from_min_size(pos2(100.0, 100.0), vec2(200.0, 26.0));
+        let items = ["a".to_string(), "b".to_string()];
+        let order = || ctx.memory(|mm| mm.layer_ids().collect::<Vec<_>>());
+        // Open once, then closed while the window is raised each frame: the list's layer is left under it.
+        for open in [true, false, false, true, true] {
+            egui_pass(&ctx, egui::RawInput::default(), |ui| {
+                let c = ui.ctx();
+                let w = egui::Area::new(win).order(egui::Order::Foreground).show(c, |ui| ui.label("window"));
+                if open {
+                    combo_list(c, &m, list, field, &items, 0, false, FontId::proportional(14.0));
+                }
+                c.move_to_top(w.response.layer_id);
+            });
+        }
+        let o = order();
+        let at = |id| o.iter().position(|l| l.id == id).unwrap();
+        assert!(at(list) > at(win), "{o:?}");
+    }
 
     #[test]
     fn walks_stops_and_lists() {

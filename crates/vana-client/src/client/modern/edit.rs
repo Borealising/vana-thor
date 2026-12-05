@@ -545,7 +545,6 @@ fn only_list(p: &Panels, field: Rect) {
     let at = ONLY.iter().position(|o| o.0 == m.edit.borrow().only).unwrap_or(0);
     let id = Id::unique("modern edit only list");
     let out = kit::combo_list(p.ctx, m, id, field, &items, at, false, FontId::proportional(m.theme.small));
-    p.ctx.move_to_top(egui::LayerId::new(Order::Foreground, id));
     let mut e = m.edit.borrow_mut();
     if let Some(k) = out.picked {
         (e.only, e.only_open) = (ONLY[k].0, false);
@@ -874,7 +873,7 @@ pub fn draw(
         .collect();
     let (pressed, mut changed, field) = toolbar(p, open, cfg, mode, &away, abouts);
     changed |= overlay(p, cfg, mods, &moded, abouts);
-    // The editor's window over the outlines and the links (its Show list over it).
+    // The editor's window over the outlines and the links.
     p.ctx.move_to_top(egui::LayerId::new(Order::Foreground, Id::unique(("modern panel", "uiedit"))));
     only_list(p, field);
     (pressed, changed)
