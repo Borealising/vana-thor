@@ -24,6 +24,15 @@ pub fn nine(p: &Painter, m: &Modern, name: &str, r: Rect, scale: Scale, tint: Co
             return;
         }
     }
+    if m.theme.look.controls == Chrome::Retail && !m.art.overridden(name) {
+        let mut q = p.clone();
+        if tint != Color32::WHITE {
+            q.multiply_opacity(0.55);
+        }
+        if super::retail::control(&q, m, name, r) {
+            return;
+        }
+    }
     let Some(s) = m.art.sprite(name) else { return };
     let k = match scale {
         Scale::Fixed(k) => k,

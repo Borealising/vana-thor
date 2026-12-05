@@ -19,10 +19,13 @@ pub enum Style {
     Bevel,
     /// The cursor a neon gradient band with a glowing bar at its left (neon.rs).
     Neon,
+    /// Bare rows as the game's menus: the game's hand on the cursor's row (retail.rs).
+    Retail,
 }
 
 impl Style {
-    pub const ALL: [Style; 6] = [Style::Framed, Style::Hairline, Style::Soft, Style::Gilt, Style::Bevel, Style::Neon];
+    pub const ALL: [Style; 7] =
+        [Style::Framed, Style::Hairline, Style::Soft, Style::Gilt, Style::Bevel, Style::Neon, Style::Retail];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -32,6 +35,7 @@ impl Style {
             Style::Gilt => "gilt",
             Style::Bevel => "bevel",
             Style::Neon => "neon",
+            Style::Retail => "retail",
         }
     }
 
@@ -73,6 +77,17 @@ fn back(p: &Painter, m: &Modern, r: Rect, s: State, style: Style) {
     let (gold, focus, bronze) = (m.theme.color("gold"), m.theme.color("focus"), m.theme.color("bronze"));
     match style {
         Style::Neon => super::neon::row(p, m, r, s.on, s.hover, s.off),
+        Style::Retail => {
+            if s.on {
+                p.rect_filled(r, 0.0, Color32::from_white_alpha(10));
+                // The hand bobs as the game's does (20 frames a second over its six, FUN_1011c080's counter).
+                let frame = (m.now.get() * 20.0) as usize % 6;
+                let h = (r.height() * 0.95).clamp(18.0, 28.0);
+                super::retail::hand(p, m, pos2(r.min.x + 8.0, r.center().y), h, frame);
+            } else if s.hover {
+                p.rect_filled(r, 0.0, Color32::from_white_alpha(8));
+            }
+        }
         Style::Framed => {
             let sprite = match () {
                 _ if s.off => "controls/list_row_disabled",

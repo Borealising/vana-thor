@@ -47,9 +47,10 @@ pub const LABEL: &str = "label";
 pub const NAME: &str = "name";
 
 /// The built-in themes (assets/modern/themes); every other theme starts from Bronze.
-const BUILTIN: [(&str, &str); 2] = [
+const BUILTIN: [(&str, &str); 3] = [
     ("Bronze", include_str!("../../../assets/modern/themes/bronze.toml")),
     ("Neon", include_str!("../../../assets/modern/themes/neon.toml")),
+    ("Retro", include_str!("../../../assets/modern/themes/retro.toml")),
 ];
 const ROOT: &str = "Bronze";
 
@@ -105,6 +106,8 @@ pub enum Chrome {
     #[default]
     Pack,
     Neon,
+    /// The game's own window art (retail.rs).
+    Retail,
 }
 
 /// How a theme draws its chrome: frames, rows, controls and bars, the drawn styles' corner radius, glow (0 .. 2),
@@ -240,7 +243,11 @@ impl Theme {
         let f = resolve(name, 0, &mut files);
         let colors = f.palette.iter().filter_map(|(k, v)| Some((k.clone(), hex(v)?))).collect();
         let size = |k: &str, d: f32| f.sizes.get(k).copied().filter(|v| (6.0..=64.0).contains(v)).unwrap_or(d);
-        let chrome = |s: &Option<String>| if s.as_deref() == Some("neon") { Chrome::Neon } else { Chrome::Pack };
+        let chrome = |s: &Option<String>| match s.as_deref() {
+            Some("neon") => Chrome::Neon,
+            Some("retail") => Chrome::Retail,
+            _ => Chrome::Pack,
+        };
         let st = &f.style;
         let look = Look {
             frame: st.frame.as_deref().and_then(super::borders::Style::from_name).unwrap_or_default(),

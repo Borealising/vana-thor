@@ -3,10 +3,12 @@
 The modern UI's look is a theme: a TOML file naming colours, fonts, sizes and how the chrome is drawn. No Lua mod is
 needed. Pick one in Settings > Interface > Theme (config `modern_theme`).
 
-Two themes are built in (`crates/vana-client/assets/modern/themes`):
+Three themes are built in (`crates/vana-client/assets/modern/themes`):
 
 - **Bronze**: the production pack's bronze frames, charcoal and gold. Every other theme starts from it.
 - **Neon**: deep navy glass, cyan and violet edges, glowing gauges, open animations.
+- **Retro**: the game's own windows: the window style picked in Config (its background and frame), the menu hand on
+  the cursor's row, buttons and fields as small game frames.
 
 ## Making a theme
 
@@ -67,9 +69,9 @@ Text sizes in points: `ui` (body), `title`, `small`.
 
 | Key | Values |
 |---|---|
-| `frame` | Window frames: `pack`, `hairline`, `gilt`, `corners`, `shadow`, `neon` |
-| `rows` | Menu rows: `framed`, `hairline`, `soft`, `gilt`, `bevel`, `neon` |
-| `controls` | Buttons, fields, item slots, tabs: `pack` or `neon` |
+| `frame` | Window frames: `pack`, `hairline`, `gilt`, `corners`, `shadow`, `neon`, `retail` |
+| `rows` | Menu rows: `framed`, `hairline`, `soft`, `gilt`, `bevel`, `neon`, `retail` |
+| `controls` | Buttons, fields, item slots, tabs: `pack`, `neon` or `retail` |
 | `gauges` | HP / MP / TP and the other bars: `pack` or `neon` |
 | `radius` | Corner radius of the drawn styles (0 .. 24) |
 | `glow` | Glow strength (0 .. 2) |

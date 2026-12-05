@@ -1661,6 +1661,14 @@ impl GameUi {
         }
     }
 
+    /// The window style's number, its library (the frame's pieces), the hand's library and the images they draw from:
+    /// the modern layer's Retro chrome.
+    pub fn retro_art(
+        &self,
+    ) -> (usize, &SpriteLib, Option<&SpriteLib>, &std::collections::HashMap<String, crate::dat::ui::UiImage>) {
+        (self.style_index, &self.data.style, self.data.lobby.lib("anc     anc_s"), &self.data.lobby.images)
+    }
+
     /// Back to the lobby: the startup images return. Retail's lobby draws from its menu files, which no style
     /// touches; ours share one image table with the game's windows.
     pub fn reset_style(&mut self) {

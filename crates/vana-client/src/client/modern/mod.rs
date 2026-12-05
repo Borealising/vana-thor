@@ -41,6 +41,7 @@ mod neon;
 mod padwin;
 mod pupset;
 mod regioninfo;
+mod retail;
 pub use modwin::Click as ModClick;
 mod minor;
 mod modes;
@@ -133,6 +134,8 @@ pub struct Modern {
     /// How menu rows look (rows.rs), and window borders (borders.rs).
     row_style: std::cell::Cell<rows::Style>,
     border_style: std::cell::Cell<borders::Style>,
+    /// The game's window frame and hand for the Retro chrome (retail.rs), uploaded when a theme draws with them.
+    retro: std::cell::RefCell<Option<retail::Art>>,
     /// Textures made from game files and mods (icons, maps, mod images), with when each was last drawn (egui's
     /// time): one unseen for IMAGE_KEEP seconds goes (Modern::texture).
     images: std::cell::RefCell<std::collections::HashMap<String, (Option<egui::TextureHandle>, f64)>>,
@@ -246,6 +249,7 @@ impl Modern {
             opacity: std::cell::Cell::new(0.85),
             row_style: std::cell::Cell::new(look.rows),
             border_style: std::cell::Cell::new(look.frame),
+            retro: Default::default(),
             images: Default::default(),
             images_pruned: Default::default(),
             log_found: Default::default(),
@@ -332,6 +336,18 @@ impl Modern {
         self.opacity.set(o.clamp(0.1, 1.0));
     }
 
+    /// The game's art for a theme drawn with the Retro chrome, uploaded once per window style.
+    fn follow_retail(&self, ctx: &Context, gu: &GameUi) {
+        let l = self.theme.look;
+        let retro =
+            l.frame == borders::Style::Retail || l.rows == rows::Style::Retail || l.controls == theme::Chrome::Retail;
+        if !retro {
+            return;
+        }
+        let (style, lib, anc, images) = gu.retro_art();
+        retail::follow(ctx, &mut self.retro.borrow_mut(), style, lib, anc, images);
+    }
+
     /// A window background colour at the set opacity.
     pub(super) fn bg(&self, c: egui::Color32) -> egui::Color32 {
         c.gamma_multiply(self.opacity.get())
@@ -348,6 +364,7 @@ impl Modern {
         cfg: &mut crate::config::Config,
     ) -> bool {
         self.follow_theme(ctx, &cfg.modern_theme);
+        self.follow_retail(ctx, gu);
         self.now.set(ctx.input(|i| i.time));
         self.new_frame();
         let zoom = self.theme.zoom(window[1] as f32, cfg.modern_scale);

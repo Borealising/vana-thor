@@ -1,0 +1,29 @@
+# The game's own windows in the modern layout: the window style picked in Config (its frame and background), the
+# menu hand on the cursor's row, buttons and fields as small game frames.
+name = "Retro"
+base = "Bronze"
+
+[palette]
+charcoal = "#0e0b24"
+surface = "#1b1740"
+bronze = "#8a90b8"
+gold = "#ece4a8"
+focus = "#b8c2ff"
+text = "#ececec"
+muted = "#a3a8c2"
+accent = "#c6ccff"
+accent2 = "#8a90b8"
+glow = "#c6ccff"
+panel_top = "#29235e"
+panel_bottom = "#120f30"
+cursor_box = "#ece4a8"
+
+[style]
+frame = "retail"
+rows = "retail"
+controls = "retail"
+gauges = "pack"
+radius = 2.0
+glow = 0.0
+border = 1.0
+anim = 0.0

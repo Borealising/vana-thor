@@ -633,6 +633,7 @@ impl Modern {
     /// The select (or delete) screen: what the mouse did, for SelectUi::pointer.
     pub fn select_screen(&mut self, ctx: &Context, gu: &GameUi, window: [u32; 2], scale: u32, v: &View) -> Pointer {
         self.zoom_to(ctx, window, scale);
+        self.follow_retail(ctx, gu);
         let mut layout = Default::default();
         let (mut changed, mut font) = (false, 15.0);
         let mut p = Panels {
@@ -677,6 +678,7 @@ impl Modern {
         c: &Page,
     ) -> creator::Pointer {
         self.zoom_to(ctx, window, scale);
+        self.follow_retail(ctx, gu);
         let mut layout = Default::default();
         let (mut changed, mut font) = (false, 15.0);
         let focus = if c.ok.is_some() || c.confirm.is_some() { "creator prompt" } else { "creator" };
@@ -726,6 +728,7 @@ impl Modern {
         sw: f32,
     ) -> Out {
         self.zoom_to(ctx, window, scale);
+        self.follow_retail(ctx, gu);
         let mut layout = Default::default();
         let (mut changed, mut font) = (false, 15.0);
         let mut p = Panels {

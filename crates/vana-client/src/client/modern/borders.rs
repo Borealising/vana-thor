@@ -18,10 +18,13 @@ pub enum Style {
     Shadow,
     /// Glass with a vertical gradient, glowing accent edges and corner brackets (neon.rs).
     Neon,
+    /// The game's own window frame, the window style picked in Config (retail.rs).
+    Retail,
 }
 
 impl Style {
-    pub const ALL: [Style; 6] = [Style::Pack, Style::Hairline, Style::Gilt, Style::Corners, Style::Shadow, Style::Neon];
+    pub const ALL: [Style; 7] =
+        [Style::Pack, Style::Hairline, Style::Gilt, Style::Corners, Style::Shadow, Style::Neon, Style::Retail];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -31,6 +34,7 @@ impl Style {
             Style::Corners => "corners",
             Style::Shadow => "shadow",
             Style::Neon => "neon",
+            Style::Retail => "retail",
         }
     }
 
@@ -107,6 +111,10 @@ fn shapes(m: &Modern, frame: &str, body: Rect, round: CornerRadius, style: Style
     match style {
         Style::Pack => {}
         Style::Neon => v.push(super::neon::window(m, frame, body, round)),
+        Style::Retail => match super::retail::window(m, frame, body) {
+            Some(s) => v.push(s),
+            None => return shapes(m, frame, body, round, Style::Hairline),
+        },
         Style::Hairline => {
             v.push(Shape::Rect(RectShape::filled(body, round, fill(m, frame))));
             v.push(Shape::Rect(RectShape::stroke(
