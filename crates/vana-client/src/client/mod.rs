@@ -9600,6 +9600,7 @@ impl App {
             self.audio_tried = false;
         }
         if let Some(gu) = self.game_ui.as_mut() {
+            gu.skin_theme(&self.cfg.modern_theme);
             gu.modern_skin(self.cfg.modern_ui);
         }
         if let Phase::World(w) = &mut self.phase {
@@ -10524,6 +10525,7 @@ impl App {
             Task::GameUi(Ok(data)) => {
                 let mut gu = GameUi::new(data);
                 // The lobby's windows wear the modern frames when Modern is chosen (the default stays retail).
+                gu.skin_theme(&self.cfg.modern_theme);
                 gu.modern_skin(self.cfg.modern_ui);
                 self.game_ui = Some(gu);
             }
@@ -15957,6 +15959,11 @@ impl App {
         if let Phase::World(w) = &self.phase {
             w.lua.set_view(window, k);
         }
+        // Every modern window, from the login screen on, in the configured theme.
+        if self.cfg.modern_ui {
+            let m = self.modern.get_or_insert_with(|| modern::Modern::new(ctx));
+            m.follow_config_theme(ctx, &self.cfg.modern_theme, self.game_ui.as_ref());
+        }
         let screen_size = size;
         let ppp = ctx.pixels_per_point();
         if let Some(m) = &self.modern {
@@ -15998,7 +16005,7 @@ impl App {
         let mut lobby_apply = LobbyApply::default();
         // The game UI is the only UI: until its data loads nothing draws, and if it fails one plain error shows.
         if let Some(fr) = self.first_run.as_mut() {
-            match fr.ui(ctx) {
+            match fr.ui(ctx, self.modern.as_ref().filter(|_| self.cfg.modern_ui)) {
                 firstrun::Action::Quit => self.exit_requested = true,
                 firstrun::Action::Ready => {
                     // The folder may have been changed in the window: the config keeps it.
@@ -16033,12 +16040,23 @@ impl App {
         }
         if self.game_ui.is_none() {
             if self.game_ui_state == LoadState::Failed {
-                egui::Area::new(egui::Id::unique("error")).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(
-                    ctx,
-                    |ui| {
-                        ui.label(format!("The game data could not be loaded.\n{status}"));
-                    },
-                );
+                // With Modern on, in the theme's frame and colours.
+                let m = self.modern.as_ref().filter(|_| self.cfg.modern_ui);
+                let shown = egui::Area::new(egui::Id::unique("error"))
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        egui::Frame::new().inner_margin(if m.is_some() { 24.0 } else { 0.0 }).show(ui, |ui| {
+                            let text = format!("The game data could not be loaded.\n{status}");
+                            match m {
+                                Some(m) => ui.label(egui::RichText::new(text).color(m.plain_colour("text"))),
+                                None => ui.label(text),
+                            };
+                        });
+                    });
+                if let Some(m) = m {
+                    m.plain_backdrop(ctx);
+                    m.plain_frame(ctx, shown.response.rect);
+                }
             }
             return;
         }
@@ -17738,7 +17756,7 @@ impl App {
                 if let Some(gu) = self.game_ui.as_mut() {
                     self.ui_drawn = true;
                     gu.modern_scale = ctx.pixels_per_point() * self.ui_k.1;
-                    gu.set_style(world.game.get(0x12) as usize);
+                    gu.world_style(world.game.get(0x12) as usize);
                     window_closes(world, &input.events);
                     self.hud_blockers = world_hud(
                         gu,

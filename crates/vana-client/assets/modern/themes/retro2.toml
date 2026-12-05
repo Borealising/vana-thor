@@ -1,0 +1,6 @@
+# Retro over the game's window style 2: brushed steel grey.
+name = "Retro 2 Steel"
+base = "Retro 1 Blue"
+
+[style]
+window = 2

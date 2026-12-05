@@ -1,0 +1,6 @@
+# Retro over the game's window style 3: darker lined blue.
+name = "Retro 3 Dusk"
+base = "Retro 1 Blue"
+
+[style]
+window = 3

@@ -1,0 +1,6 @@
+# Retro over the game's window style 5: faint smoked glass.
+name = "Retro 5 Smoke"
+base = "Retro 1 Blue"
+
+[style]
+window = 5

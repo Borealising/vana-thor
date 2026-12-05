@@ -1,6 +1,6 @@
-# The game's own windows in the modern layout: the window style picked in Config (its frame and background), the
-# menu hand on the cursor's row, buttons and fields as small game frames.
-name = "Retro"
+# The game's own windows in the modern layout: window style 1 (its frame and background), the menu hand on the
+# cursor's row, buttons and fields as small game frames. Retro 2 .. 8 are the same over the other window styles.
+name = "Retro 1 Blue"
 base = "Bronze"
 
 [palette]
@@ -27,3 +27,5 @@ radius = 2.0
 glow = 0.0
 border = 1.0
 anim = 0.0
+# The game's window style (1 .. 8, as the classic UI's Config numbers them).
+window = 1

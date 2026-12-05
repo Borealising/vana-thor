@@ -1,5 +1,6 @@
-//! The Retro theme's chrome (ours): the game's own window frame (the window style picked in Config, the style library
-//! FUN_1022a290 draws) and menu hand (anc_s) drawn in the modern layer, for frames, buttons and menu rows.
+//! The Retro themes' chrome (ours): one of the game's eight window styles (the theme's `window`, never the classic
+//! UI's Config choice; the style library FUN_1022a290 draws) and the menu hand (anc_s) drawn in the modern layer, for
+//! frames, buttons and menu rows.
 
 use super::Modern;
 use crate::dat::ui::{Cell, SpriteLib, UiImage};
@@ -17,15 +18,17 @@ pub struct Art {
     hand: Vec<Vec<Cell>>,
 }
 
-/// Uploads the art of window style `style` (`lib`, its pieces; `anc`, the hand) when it is not what `art` holds.
-pub fn follow(
-    ctx: &egui::Context,
-    art: &mut Option<Art>,
-    style: usize,
-    lib: &SpriteLib,
-    anc: Option<&SpriteLib>,
-    images: &HashMap<String, UiImage>,
-) {
+/// The art one window style draws from: its library and images, and the hand's.
+pub struct Source<'a> {
+    pub lib: &'a SpriteLib,
+    pub images: &'a HashMap<String, UiImage>,
+    pub anc: Option<&'a SpriteLib>,
+    pub anc_images: &'a HashMap<String, UiImage>,
+}
+
+/// Uploads the art of window style `style` when it is not what `art` holds.
+pub fn follow(ctx: &egui::Context, art: &mut Option<Art>, style: usize, src: Source) {
+    let Source { lib, images, anc, anc_images } = src;
     if art.as_ref().is_some_and(|a| a.style == style) {
         return;
     }
@@ -33,7 +36,8 @@ pub fn follow(
         (0..10).map(|k| lib.sprites.get(k).and_then(|s| s.cells.first()).cloned()).collect();
     let hand: Vec<Vec<Cell>> = anc.map(|l| l.sprites.iter().map(|s| s.cells.clone()).collect()).unwrap_or_default();
     let mut textures = HashMap::new();
-    for c in pieces.iter().flatten().chain(hand.iter().flatten()) {
+    let cells = pieces.iter().flatten().map(|c| (c, images)).chain(hand.iter().flatten().map(|c| (c, anc_images)));
+    for (c, images) in cells {
         if textures.contains_key(&c.texture) {
             continue;
         }

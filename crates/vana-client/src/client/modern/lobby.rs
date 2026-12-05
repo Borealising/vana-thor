@@ -141,8 +141,20 @@ impl Modern {
             let lit = v.focus == at && !v.busy;
             let side = size * 1.1;
             let bx = egui::Rect::from_min_size(pos2(cr.min.x, cr.center().y - side / 2.0), vec2(side, side));
-            if let Some(s) = self.art.sprite(if onv { "controls/checkbox_on" } else { "controls/checkbox_off" }) {
-                p.add(paint::image(&s, bx.min, side, if v.busy { Color32::from_gray(120) } else { Color32::WHITE }));
+            let sprite = if onv { "controls/checkbox_on" } else { "controls/checkbox_off" };
+            let tint = if v.busy { Color32::from_gray(120) } else { Color32::WHITE };
+            // The pack's box art, or the theme's field with a tick.
+            if self.theme.look.controls == super::theme::Chrome::Pack || self.art.overridden(sprite) {
+                if let Some(s) = self.art.sprite(sprite) {
+                    p.add(paint::image(&s, bx.min, side, tint));
+                }
+            } else {
+                super::chrome::nine(&p, self, "controls/input_normal", bx, super::chrome::Scale::Fit(side), tint);
+                if onv {
+                    let (c, k) = (self.theme.color("gold"), side / 16.0);
+                    let tick = [pos2(4.0, 8.5), pos2(7.0, 11.5), pos2(12.5, 5.0)].map(|q| bx.min + q.to_vec2() * k);
+                    p.line(tick.to_vec(), egui::Stroke::new(2.0 * k.max(0.8), c));
+                }
             }
             p.text(
                 pos2(bx.max.x + 6.0, bx.center().y),
@@ -512,7 +524,9 @@ impl Modern {
             egui::Rect::from_min_max(pos2(screen.min.x - 24.0, cy - h / 2.0), pos2(screen.max.x + 24.0, cy + h / 2.0));
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("modern help bar")));
         p.add(super::borders::window(self, "window_normal", r));
-        let c = super::chat::colour(colour);
+        // Retail's white or yellow line as the theme's text or gold.
+        let rc = super::chat::colour(colour);
+        let c = self.theme.color(if rc.r() == rc.g() && rc.g() == rc.b() { "text" } else { "gold" });
         p.text(pos2(screen.center().x, cy + 1.0), Align2::CENTER_CENTER, text, FontId::proportional(size), c);
         p.text(
             pos2(ver.0 / (k * ui_k.0), r.min.y - 3.0),

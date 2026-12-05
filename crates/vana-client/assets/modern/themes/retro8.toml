@@ -1,0 +1,6 @@
+# Retro over the game's window style 8: teal swirls.
+name = "Retro 8 Teal"
+base = "Retro 1 Blue"
+
+[style]
+window = 8

@@ -39,9 +39,11 @@ mod modmgr;
 mod modwin;
 mod neon;
 mod padwin;
+mod plain;
 mod pupset;
 mod regioninfo;
 mod retail;
+mod skin;
 pub use modwin::Click as ModClick;
 mod minor;
 mod modes;
@@ -90,10 +92,12 @@ pub use lists::key as magic_key;
 pub use macros::key as macro_key;
 pub use modmgr::{ModMgr, events as mods_events, open as open_mods, takes_keys as mods_takes_keys};
 pub use padwin::{events as pad_events, takes_keys as pad_takes_keys};
+pub use retail::Source as RetroSource;
+pub use skin::{Skin, of as skin_of};
 pub use status::key as status_key;
 pub use storage::key as storage_key;
 use theme::{Art, LABEL, NAME, STRONG};
-pub use theme::{Theme, frame_image, names as theme_names, sprite_pixels};
+pub use theme::{Theme, names as theme_names, sprite_pixels};
 
 pub use crate::config::{ModernAnchor as Anchor, ModernLayout as Layout, ModernPlace as Place};
 use std::collections::HashMap;
@@ -336,6 +340,46 @@ impl Modern {
         self.opacity.set(o.clamp(0.1, 1.0));
     }
 
+    /// egui's own widgets (scroll bars, the few plain labels) in the theme's colours, set once per theme.
+    fn style_egui(&mut self, ctx: &Context) {
+        // egui's text (tooltips, the few labels without a size) a little larger than its defaults.
+        if !self.styled {
+            let (bronze, gold, track) =
+                (self.theme.color("bronze"), self.theme.color("gold"), self.theme.color("charcoal"));
+            ctx.all_styles_mut(|s| {
+                use egui::TextStyle as T;
+                for (t, size) in [(T::Body, 14.5), (T::Button, 14.5), (T::Small, 12.5), (T::Monospace, 14.0)] {
+                    if let Some(f) = s.text_styles.get_mut(&t) {
+                        f.size = size;
+                    }
+                }
+                // Scroll bars always shown where a list is longer than its room (egui's float hidden until hovered),
+                // in the pack's colours.
+                s.spacing.scroll = egui::style::ScrollStyle {
+                    bar_width: 8.0,
+                    handle_min_length: 24.0,
+                    foreground_color: false,
+                    ..egui::style::ScrollStyle::solid()
+                };
+                s.visuals.widgets.inactive.bg_fill = bronze;
+                s.visuals.widgets.hovered.bg_fill = gold;
+                s.visuals.widgets.active.bg_fill = gold;
+                s.visuals.extreme_bg_color = track;
+            });
+            self.styled = true;
+        }
+    }
+
+    /// The configured theme, egui's style by it and its game art, outside the world too: every lobby window follows
+    /// it (the world's frame follows it again in `ui`).
+    pub fn follow_config_theme(&mut self, ctx: &Context, want: &str, gu: Option<&GameUi>) {
+        self.follow_theme(ctx, want);
+        self.style_egui(ctx);
+        if let Some(gu) = gu {
+            self.follow_retail(ctx, gu);
+        }
+    }
+
     /// The game's art for a theme drawn with the Retro chrome, uploaded once per window style.
     fn follow_retail(&self, ctx: &Context, gu: &GameUi) {
         let l = self.theme.look;
@@ -344,8 +388,9 @@ impl Modern {
         if !retro {
             return;
         }
-        let (style, lib, anc, images) = gu.retro_art();
-        retail::follow(ctx, &mut self.retro.borrow_mut(), style, lib, anc, images);
+        if let Some(src) = gu.retro_art(l.window) {
+            retail::follow(ctx, &mut self.retro.borrow_mut(), l.window, src);
+        }
     }
 
     /// A window background colour at the set opacity.
@@ -400,32 +445,7 @@ impl Modern {
             // egui's widget colours come from the palette.
             self.styled = false;
         }
-        // egui's text (tooltips, the few labels without a size) a little larger than its defaults.
-        if !self.styled {
-            let (bronze, gold, track) =
-                (self.theme.color("bronze"), self.theme.color("gold"), self.theme.color("charcoal"));
-            ctx.all_styles_mut(|s| {
-                use egui::TextStyle as T;
-                for (t, size) in [(T::Body, 14.5), (T::Button, 14.5), (T::Small, 12.5), (T::Monospace, 14.0)] {
-                    if let Some(f) = s.text_styles.get_mut(&t) {
-                        f.size = size;
-                    }
-                }
-                // Scroll bars always shown where a list is longer than its room (egui's float hidden until hovered),
-                // in the pack's colours.
-                s.spacing.scroll = egui::style::ScrollStyle {
-                    bar_width: 8.0,
-                    handle_min_length: 24.0,
-                    foreground_color: false,
-                    ..egui::style::ScrollStyle::solid()
-                };
-                s.visuals.widgets.inactive.bg_fill = bronze;
-                s.visuals.widgets.hovered.bg_fill = gold;
-                s.visuals.widgets.active.bg_fill = gold;
-                s.visuals.extreme_bg_color = track;
-            });
-            self.styled = true;
-        }
+        self.style_egui(ctx);
         // The game's keys are not egui's: Tab (targeting) must not walk egui's focus onto a widget for Enter or Space
         // (talking, a door) to press it (a chat tab switched by itself). Nothing here keeps the keyboard focus.
         ctx.memory_mut(|mem| {

@@ -160,8 +160,8 @@ impl FirstRun {
         });
     }
 
-    /// The window (egui: no game art exists yet).
-    pub fn ui(&mut self, ctx: &egui::Context) -> Action {
+    /// The window (egui: no game art exists yet), in the modern theme when `m` is given (Modern on).
+    pub fn ui(&mut self, ctx: &egui::Context, m: Option<&super::modern::Modern>) -> Action {
         let mut action = Action::None;
         let stage = match &*self.stage.lock().unwrap() {
             Stage::Ask => 0,
@@ -196,23 +196,37 @@ impl FirstRun {
             Stage::Failed(e) => e.clone(),
             _ => String::new(),
         };
-        let gold = egui::Color32::from_rgb(0xe8, 0xc8, 0x80);
+        let gold = m.map_or(egui::Color32::from_rgb(0xe8, 0xc8, 0x80), |m| m.plain_colour("gold"));
+        let alert = m.map_or(egui::Color32::from_rgb(0xe0, 0x80, 0x70), |m| m.plain_colour("alert"));
         let screen = ctx.content_rect();
-        ctx.layer_painter(egui::LayerId::background()).rect_filled(
-            screen,
-            0.0,
-            egui::Color32::from_rgb(0x12, 0x14, 0x22),
-        );
-        egui::Area::new(egui::Id::unique("first run")).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        match m {
+            Some(m) => m.plain_backdrop(ctx),
+            None => {
+                ctx.layer_painter(egui::LayerId::background()).rect_filled(
+                    screen,
+                    0.0,
+                    egui::Color32::from_rgb(0x12, 0x14, 0x22),
+                );
+            }
+        }
+        // The theme draws the frame under it (plain_frame); without one, egui's.
+        let frame = match m {
+            Some(_) => egui::Frame::new(),
+            None => egui::Frame::new()
+                .fill(egui::Color32::from_rgb(0x1e, 0x22, 0x3a))
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0x6a, 0x70, 0xa8))),
+        };
+        let shown = egui::Area::new(egui::Id::unique("first run")).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             {
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(0x1e, 0x22, 0x3a))
-                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0x6a, 0x70, 0xa8)))
+                frame
                     .corner_radius(6.0)
                     .inner_margin(32.0)
                     .show(ui, |ui| {
                         ui.set_max_width(620.0);
                         ui.style_mut().spacing.button_padding = egui::vec2(14.0, 8.0);
+                        if let Some(m) = m {
+                            ui.visuals_mut().override_text_color = Some(m.plain_colour("text"));
+                        }
                         ui.vertical(|ui| {
                             ui.label(egui::RichText::new("FINAL FANTASY XI game files").size(30.0).color(gold));
                             ui.add_space(10.0);
@@ -227,23 +241,23 @@ impl FirstRun {
                                     ui.add_space(6.0);
                                     let picking = self.picking.is_some();
                                     ui.horizontal(|ui| {
-                                        if ui.add_enabled(!picking, egui::Button::new(egui::RichText::new("Change install folder...").size(15.0))).clicked() {
+                                        if button(ui, m, "Change install folder...", 15.0, !picking) {
                                             self.pick(Pick::Install);
                                         }
-                                        if ui.add_enabled(!picking, egui::Button::new(egui::RichText::new("Use existing game files...").size(15.0))).clicked() {
+                                        if button(ui, m, "Use existing game files...", 15.0, !picking) {
                                             self.pick(Pick::Existing);
                                         }
                                     });
                                     if !self.note.is_empty() {
-                                        ui.label(egui::RichText::new(&self.note).color(egui::Color32::from_rgb(0xe0, 0x80, 0x70)));
+                                        ui.label(egui::RichText::new(&self.note).color(alert));
                                     }
                                     ui.add_space(16.0);
                                     ui.horizontal(|ui| {
-                                        if ui.add_enabled(!picking, egui::Button::new(egui::RichText::new("Download and install").size(19.0))).clicked() {
+                                        if button(ui, m, "Download and install", 19.0, !picking) {
                                             self.start();
                                             action = Action::Begin(self.game_dir.clone());
                                         }
-                                        if ui.button(egui::RichText::new("Quit").size(19.0)).clicked() {
+                                        if button(ui, m, "Quit", 19.0, true) {
                                             action = Action::Quit;
                                         }
                                     });
@@ -259,13 +273,13 @@ impl FirstRun {
                                         ui.label(egui::RichText::new("The game files are installed and up to date.").size(17.0));
                                     }
                                     ui.add_space(12.0);
-                                    ui.checkbox(&mut self.menu, egui::RichText::new("Add vana-client to the application menu").size(16.0));
-                                    ui.checkbox(&mut self.shortcut, egui::RichText::new("Add a shortcut to the desktop").size(16.0));
+                                    check(ui, m, &mut self.menu, "Add vana-client to the application menu", 16.0);
+                                    check(ui, m, &mut self.shortcut, "Add a shortcut to the desktop", 16.0);
                                     if !self.note.is_empty() {
                                         ui.label(egui::RichText::new(&self.note).weak());
                                     }
                                     ui.add_space(16.0);
-                                    if ui.button(egui::RichText::new("Continue").size(19.0)).clicked() {
+                                    if button(ui, m, "Continue", 19.0, true) {
                                         let r = super::desktop::install(self.menu).and_then(|()| if self.shortcut { super::desktop::desktop_shortcut() } else { Ok(()) });
                                         match r {
                                             Ok(()) => action = Action::Ready,
@@ -278,7 +292,12 @@ impl FirstRun {
                                     let (done, total) = (p.done.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed));
                                     ui.label(egui::RichText::new(p.phase.lock().unwrap().clone()).size(19.0));
                                     ui.add_space(8.0);
-                                    ui.add(egui::ProgressBar::new(p.fraction()).desired_width(620.0).fill(egui::Color32::from_rgb(0x9a, 0x7a, 0x40)));
+                                    match m {
+                                        Some(m) => m.plain_bar(ui, p.fraction(), 620.0),
+                                        None => {
+                                            ui.add(egui::ProgressBar::new(p.fraction()).desired_width(620.0).fill(egui::Color32::from_rgb(0x9a, 0x7a, 0x40)));
+                                        }
+                                    }
                                     if total > 0 {
                                         ui.label(format!("{:.2} of {:.2} GB", done as f64 / 1e9, total as f64 / 1e9));
                                     }
@@ -294,10 +313,10 @@ impl FirstRun {
                                     ui.label(egui::RichText::new(&failed).weak());
                                     ui.add_space(16.0);
                                     ui.horizontal(|ui| {
-                                        if ui.button(egui::RichText::new("Try again").size(19.0)).clicked() {
+                                        if button(ui, m, "Try again", 19.0, true) {
                                             self.start();
                                         }
-                                        if ui.button(egui::RichText::new("Quit").size(19.0)).clicked() {
+                                        if button(ui, m, "Quit", 19.0, true) {
                                             action = Action::Quit;
                                         }
                                     });
@@ -307,6 +326,9 @@ impl FirstRun {
                     });
             }
         });
+        if let Some(m) = m {
+            m.plain_frame(ctx, shown.response.rect);
+        }
         action
     }
 }
@@ -380,5 +402,23 @@ mod tests {
         std::fs::write(game.join(MARKER), b"").unwrap();
         assert!(existing(&ffxi).is_err());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+/// A button: the theme's with Modern on, else egui's at `size`.
+fn button(ui: &mut egui::Ui, m: Option<&super::modern::Modern>, label: &str, size: f32, enabled: bool) -> bool {
+    match m {
+        Some(m) => m.plain_button(ui, label, enabled),
+        None => ui.add_enabled(enabled, egui::Button::new(egui::RichText::new(label).size(size))).clicked(),
+    }
+}
+
+/// A tick box: the theme's with Modern on, else egui's at `size`.
+fn check(ui: &mut egui::Ui, m: Option<&super::modern::Modern>, on: &mut bool, label: &str, size: f32) {
+    match m {
+        Some(m) => m.plain_check(ui, on, label),
+        None => {
+            ui.checkbox(on, egui::RichText::new(label).size(size));
+        }
     }
 }

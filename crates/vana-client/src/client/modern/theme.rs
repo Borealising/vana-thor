@@ -47,10 +47,17 @@ pub const LABEL: &str = "label";
 pub const NAME: &str = "name";
 
 /// The built-in themes (assets/modern/themes); every other theme starts from Bronze.
-const BUILTIN: [(&str, &str); 3] = [
+const BUILTIN: [(&str, &str); 10] = [
     ("Bronze", include_str!("../../../assets/modern/themes/bronze.toml")),
     ("Neon", include_str!("../../../assets/modern/themes/neon.toml")),
-    ("Retro", include_str!("../../../assets/modern/themes/retro.toml")),
+    ("Retro 1 Blue", include_str!("../../../assets/modern/themes/retro1.toml")),
+    ("Retro 2 Steel", include_str!("../../../assets/modern/themes/retro2.toml")),
+    ("Retro 3 Dusk", include_str!("../../../assets/modern/themes/retro3.toml")),
+    ("Retro 4 Slate", include_str!("../../../assets/modern/themes/retro4.toml")),
+    ("Retro 5 Smoke", include_str!("../../../assets/modern/themes/retro5.toml")),
+    ("Retro 6 Navy", include_str!("../../../assets/modern/themes/retro6.toml")),
+    ("Retro 7 Sand", include_str!("../../../assets/modern/themes/retro7.toml")),
+    ("Retro 8 Teal", include_str!("../../../assets/modern/themes/retro8.toml")),
 ];
 const ROOT: &str = "Bronze";
 
@@ -77,6 +84,7 @@ struct StyleFile {
     glow: Option<f32>,
     border: Option<f32>,
     anim: Option<f32>,
+    window: Option<u8>,
 }
 
 impl ThemeFile {
@@ -96,6 +104,7 @@ impl ThemeFile {
         o.glow = s.glow.or(o.glow);
         o.border = s.border.or(o.border);
         o.anim = s.anim.or(o.anim);
+        o.window = s.window.or(o.window);
         out
     }
 }
@@ -122,6 +131,8 @@ pub struct Look {
     pub glow: f32,
     pub border: f32,
     pub anim: f32,
+    /// The game's window style the `retail` chrome draws (0 .. 7: the Config's 1 .. 8).
+    pub window: usize,
 }
 
 pub struct Theme {
@@ -258,6 +269,7 @@ impl Theme {
             glow: st.glow.unwrap_or(0.0).clamp(0.0, 2.0),
             border: st.border.unwrap_or(1.0).clamp(0.0, 4.0),
             anim: st.anim.unwrap_or(0.0).clamp(0.0, 4.0),
+            window: st.window.unwrap_or(1).clamp(1, 8) as usize - 1,
         };
         let name = names().into_iter().find(|n| n.eq_ignore_ascii_case(name)).unwrap_or_else(|| ROOT.to_string());
         Self {

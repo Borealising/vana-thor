@@ -3,12 +3,17 @@
 The modern UI's look is a theme: a TOML file naming colours, fonts, sizes and how the chrome is drawn. No Lua mod is
 needed. Pick one in Settings > Interface > Theme (config `modern_theme`).
 
-Three themes are built in (`crates/vana-client/assets/modern/themes`):
+Ten themes are built in (`crates/vana-client/assets/modern/themes`):
 
 - **Bronze**: the production pack's bronze frames, charcoal and gold. Every other theme starts from it.
 - **Neon**: deep navy glass, cyan and violet edges, glowing gauges, open animations.
-- **Retro**: the game's own windows: the window style picked in Config (its background and frame), the menu hand on
-  the cursor's row, buttons and fields as small game frames.
+- **Retro 1 Blue .. Retro 8 Teal**: the game's own windows, one theme per game window style (1 Blue, 2 Steel, 3 Dusk,
+  4 Slate, 5 Smoke, 6 Navy, 7 Sand, 8 Teal): its background and frame, the menu hand on the cursor's row, buttons and
+  fields as small game frames. The classic UI's window setting (Config) never changes them, and they never change it.
+
+Every window the modern UI shows follows the theme, from the first-run window and the login screen on: the lobby's
+windows, pop-ups, and the game-drawn windows the modern UI still shows (their frame is the theme's: its drawn style, or
+the Retro themes' own window style).
 
 ## Making a theme
 
@@ -77,6 +82,7 @@ Text sizes in points: `ui` (body), `title`, `small`.
 | `glow` | Glow strength (0 .. 2) |
 | `border` | Border width (0 .. 4) |
 | `anim` | Open animations and the neon light: 0 off, 1 normal, 2 twice as fast |
+| `window` | The game window style the `retail` chrome draws: 1 .. 8 |
 
 ### `[sprites]`
 
