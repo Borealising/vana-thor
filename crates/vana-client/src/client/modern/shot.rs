@@ -704,6 +704,12 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
     if opts.titles {
         titles_sample(&mut p);
     }
+    if opts.top_edge {
+        p.layout.insert("regime".into(), super::Place { x: 0.3, edge: 1, ..Default::default() });
+        p.layout.insert("widescan".into(), super::Place { x: 0.55, edge: 1, ..Default::default() });
+        super::extras::edge_sample(&mut p, "regime", "Training", false);
+        super::extras::edge_sample(&mut p, "widescan", "Wide Scan", true);
+    }
     if opts.list {
         list_sample(&mut p);
     }
@@ -850,6 +856,8 @@ pub struct Opts {
     pub alliance: bool,
     /// Title rows with long notes.
     pub titles: bool,
+    /// Edge windows on the top edge under the top bar.
+    pub top_edge: bool,
 }
 
 pub fn shot(width: u32, height: u32, scale: u32, backdrop: Option<&Path>, out: &Path, opts: &Opts) -> Result<()> {

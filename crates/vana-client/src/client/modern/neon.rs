@@ -137,28 +137,32 @@ fn round(rad: f32) -> CornerRadius {
     CornerRadius::same(rad.clamp(0.0, 255.0) as u8)
 }
 
-/// Short bright brackets at the top left and bottom right corners.
-fn brackets(v: &mut Vec<Shape>, r: Rect, rad: f32, c: Color32) {
-    let (l, s) = (14.0 + rad, Stroke::new(1.5, c));
-    let r = r.shrink(0.75);
-    v.push(Shape::line(
-        vec![
-            pos2(r.min.x, r.min.y + l),
-            pos2(r.min.x, r.min.y + rad),
-            pos2(r.min.x + rad, r.min.y),
-            pos2(r.min.x + l, r.min.y),
-        ],
-        s,
-    ));
-    v.push(Shape::line(
-        vec![
-            pos2(r.max.x, r.max.y - l),
-            pos2(r.max.x, r.max.y - rad),
-            pos2(r.max.x - rad, r.max.y),
-            pos2(r.max.x - l, r.max.y),
-        ],
-        s,
-    ));
+/// Short bright brackets at the top left and bottom right corners, on the frame's outline (round with it, inside its
+/// edge). A square corner of a frame with round ones (the side an edge window is held by) has none.
+fn brackets(v: &mut Vec<Shape>, r: Rect, rc: CornerRadius, c: Color32) {
+    let w = 1.5;
+    let r = r.shrink(w / 2.0);
+    let all_square = rc.nw == 0 && rc.ne == 0 && rc.sw == 0 && rc.se == 0;
+    // A corner at `p` with its edges running along `a` and `b` (unit vectors into the frame), radius `rad`.
+    let corner = |p: Pos2, a: egui::Vec2, b: egui::Vec2, rad: f32| {
+        let rad = (rad - w / 2.0).max(0.0);
+        let l = 14.0 + rad;
+        let mut pts = vec![p + b * l];
+        // The quarter circle from the edge along `b` round to the edge along `a`.
+        let centre = p + (a + b) * rad;
+        for k in 0..=8 {
+            let t = k as f32 / 8.0 * std::f32::consts::FRAC_PI_2;
+            pts.push(centre - a * rad * t.cos() - b * rad * t.sin());
+        }
+        pts.push(p + a * l);
+        Shape::line(pts, Stroke::new(w, c))
+    };
+    if rc.nw > 0 || all_square {
+        v.push(corner(r.min, vec2(1.0, 0.0), vec2(0.0, 1.0), rc.nw as f32));
+    }
+    if rc.se > 0 || all_square {
+        v.push(corner(r.max, vec2(-1.0, 0.0), vec2(0.0, -1.0), rc.se as f32));
+    }
 }
 
 /// The frame's edge colour and how strongly it glows, by the pack's frame name.
@@ -221,7 +225,7 @@ pub fn window(m: &Modern, frame: &str, body: Rect, rc: CornerRadius) -> Shape {
         fa.gamma_multiply(0.5),
     ));
     if frame != "window_tooltip" {
-        brackets(&mut v, body, rad, fa.gamma_multiply(0.9));
+        brackets(&mut v, body, rc, fa.gamma_multiply(0.9));
     }
     Shape::Vec(v)
 }

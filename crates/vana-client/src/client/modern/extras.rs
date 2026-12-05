@@ -493,7 +493,7 @@ fn side_of(place: &super::Place, screen: Rect, width: f32) -> Side {
 /// The top edge for a window across `x0..x1`: under the top bar where it shows, moving with its fade.
 fn top_edge(m: &super::Modern, screen: Rect, x0: f32, x1: f32) -> f32 {
     match m.top_bar.get() {
-        Some((bar, a)) if x1 > bar.min.x && x0 < bar.max.x => screen.min.y + (bar.max.y + 4.0 - screen.min.y) * a,
+        Some((bar, a)) if x1 > bar.min.x && x0 < bar.max.x => screen.min.y + (bar.max.y - screen.min.y) * a,
         _ => screen.min.y,
     }
 }
@@ -657,8 +657,9 @@ fn edge_window_up(
         // by last frame's height, so it may grow up the whole screen (it rises next frame) rather than scroll.
         let room = if side == Side::Bottom { screen.height() } else { screen.max.y - y };
         ui.set_max_height(room.max(ui.min_rect().height()));
-        // Under the top bar the open top's border stays hidden above the window.
-        let bg = ui.painter().with_clip_rect(Rect::from_min_max(pos2(screen.min.x, y), screen.max)).add(Shape::Noop);
+        // The held side's border runs past the edge, hidden (under the top bar too): drawn clipped at the window.
+        let held = ui.painter().with_clip_rect(Rect::from_min_max(pos2(screen.min.x, y), screen.max));
+        let bg = held.add(Shape::Noop);
         // The background moves it: sensed under the contents (last frame's size), so they keep their clicks.
         let drag = ui.interact(Rect::from_min_size(pos2(x, y), vec2(width, h)), id.with("drag"), Sense::drag());
         moved = EdgeDrag::of(&drag);
@@ -676,7 +677,7 @@ fn edge_window_up(
             moved = Some(g);
         }
         let r = inner.response.rect;
-        ui.painter().set(bg, edge_frame_shape(r, side, true, m, true, 16));
+        held.set(bg, edge_frame_shape(r, side, true, m, true, 16));
         if resize {
             sized = size_grip(ui, m, r, side, id);
         }
@@ -780,6 +781,19 @@ pub(super) fn edge_hold(m: &super::Modern, place: &super::Place, r: Rect, screen
         Side::Bottom => (2, r.min.x / sw),
     };
     Some(super::Place { float: false, edge, x, y: along, anchor: None, tab: None, ..place.clone() })
+}
+
+/// An edge window with a heading and two lines, open or folded (modern-shot --top-edge).
+pub(super) fn edge_sample(p: &mut Panels, key: &str, title: &str, folded: bool) {
+    let m = p.m;
+    edge_window(p, key, WIDTH, true, folded, title, |ui, side, _, body| {
+        let t = flyout_header(ui, m, "Garlaige Citadel", side).clicked();
+        if body {
+            ui.label("Siege Bat 3/4");
+            ui.label("Borer Beetle 2/2");
+        }
+        t
+    });
 }
 
 /// The smallest an edge window is sized to.

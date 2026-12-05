@@ -704,6 +704,9 @@ enum Cmd {
         /// Title rows with long notes: the Commands window on long target names, a target with a long name.
         #[arg(long)]
         titles: bool,
+        /// Edge windows held by the top edge under the top bar: one open, one folded.
+        #[arg(long)]
+        top_edge: bool,
     },
     /// Disassemble a zone's event scripts (event DAT), with dialogue text inlined.
     EventDump {
@@ -1553,6 +1556,7 @@ fn main() -> Result<()> {
             favs,
             modes,
             titles,
+            top_edge,
             settings,
             gm,
             controller,
@@ -1580,6 +1584,7 @@ fn main() -> Result<()> {
                     favs,
                     modes,
                     titles,
+                    top_edge,
                     settings,
                     gm,
                     controller,
