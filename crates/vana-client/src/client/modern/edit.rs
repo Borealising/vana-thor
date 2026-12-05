@@ -318,11 +318,13 @@ fn place_at(p: &Panels, id: &str, min: Pos2, size: Vec2) -> super::Place {
     pl
 }
 
-/// Panel `id` merged into `host`'s tabs, its own members with it: the places that change. A host held by a screen edge
-/// stands free where it is (a tab group is never held by an edge).
+/// Panel `id` merged into `host`'s tabs, its members with it: the places that change.
 fn merge_into(p: &Panels, id: &str, host: &str) -> Vec<(String, super::Place)> {
     let mut out = Vec::new();
+    // A host held by a screen edge stays there while the group is all edge windows; else it stands free first.
+    let all_edge = p.edge_capable(host) && p.members(id).iter().all(|k| p.m.drawers.borrow().contains(k));
     if p.edges.contains(host)
+        && !all_edge
         && let Some(t) = p.this.get(host)
     {
         let mut hp = place_at(p, host, t.min, t.size());
@@ -767,7 +769,7 @@ fn overlay(
                 let mut pl = place_at(p, id, shown_at.min, r.size());
                 pl.anchor = Some(a);
                 moves.push((id.clone(), pl));
-            } else if m.drawers.borrow().contains(id.as_str())
+            } else if p.edge_capable(id)
                 && let Some(pl) = super::extras::edge_hold(m, &p.place(id), shown_at, s)
             {
                 // A window that may be held by a screen edge, let go by one, is held there.

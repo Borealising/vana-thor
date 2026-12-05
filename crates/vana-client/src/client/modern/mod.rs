@@ -1416,6 +1416,13 @@ impl<'a> Panels<'a> {
         self.members(host).into_iter().filter(on).collect()
     }
 
+    /// Whether `id` (alone, or a tab group's host) may be held by a screen edge: it and every member on screen are edge
+    /// windows.
+    fn edge_capable(&self, id: &str) -> bool {
+        let d = self.m.drawers.borrow();
+        d.contains(id) && self.present(id).iter().all(|k| d.contains(k))
+    }
+
     /// The member of `host`'s group shown: the one with the keys, else the tab picked, else the first open.
     fn active_tab(&self, host: &str) -> Option<String> {
         let present = self.present(host);
@@ -1503,6 +1510,15 @@ impl<'a> Panels<'a> {
             Some(pos2(side(p.x, screen.max.x, own.x), side(p.y, screen.max.y, own.y)))
         });
         let mut pos = at.unwrap_or_else(|| self.resolve(key, &place, h));
+        // A tab group of edge windows held by a screen edge stands on it as one of them.
+        let held = (host.is_some() && at.is_none() && !place.float && place.anchor.is_none() && self.edge_capable(key))
+            .then(|| {
+                let size = vec2(m.rects.borrow().get(key).map_or(room.x, |r| r.width()), h);
+                let (side, at) = extras::held_at(m, &place, screen, size);
+                pos = at;
+                self.edges.insert(key.to_string());
+                (side, size)
+            });
         // The command window steps right of a retail window it would hide (they draw under every panel): the item
         // pickers a page opens at the top left (Set Bazaar's prices, the hand-over).
         if id == "window" && at.is_none() {
@@ -1530,7 +1546,16 @@ impl<'a> Panels<'a> {
             let w = if o.resizable { room.x } else { m.rects.borrow().get(id).map_or(o.size.x, |r| r.width()) };
             pos = on_screen(Rect::from_min_size(pos, vec2(w, h)), screen);
         }
-        let margin = if o.resizable { ROOM_MARGIN } else { MARGIN };
+        let margin = match held {
+            // Room under the contents for the size grip.
+            Some((side, _)) if o.resizable => {
+                egui::Margin { top: ROOM_MARGIN.top, bottom: ROOM_MARGIN.bottom, ..extras::held_margin(side) }
+            }
+            Some((side, _)) => extras::held_margin(side),
+            None if o.resizable => ROOM_MARGIN,
+            None => MARGIN,
+        };
+        let mut held_drag = None;
         let (title, frame, alpha, fold) = (o.title, o.frame, o.alpha, o.fold.clamp(0.0, 1.0));
         // The panel with the keys in the focused frame.
         let frame = if frame == "window_normal" && self.focus == Some(id) { "window_focused" } else { frame };
@@ -1538,8 +1563,8 @@ impl<'a> Panels<'a> {
         let shown = egui::Area::new(Id::unique(("modern panel", id)))
             .order(if id == "uiedit" { Order::Foreground } else { Order::Middle })
             .current_pos(pos)
-            .movable(at.is_none() && !self.editing)
-            .constrain(at.is_none() && !exact)
+            .movable(at.is_none() && !self.editing && held.is_none())
+            .constrain(at.is_none() && !exact && held.is_none())
             .show(ctx, |ui| {
                 ui.multiply_opacity(vis);
                 // An area offers its contents only last frame's size: room to the screen's bottom, or a page grown taller
@@ -1555,7 +1580,23 @@ impl<'a> Panels<'a> {
                         pos2(f32::INFINITY, f32::INFINITY),
                     )));
                 }
-                let bg = ui.painter().add(Shape::Noop);
+                // Held by an edge: its border on the held side runs past the screen, clipped there (and under the top bar).
+                let back = match held {
+                    Some(_) => ui.painter().with_clip_rect(Rect::from_min_max(pos2(screen.min.x, pos.y), screen.max)),
+                    None => ui.painter().clone(),
+                };
+                let bg = back.add(Shape::Noop);
+                // Held, the background moves it along its edge or off it (sensed under the contents, last frame's size).
+                if let Some((_, size)) = held {
+                    let d =
+                        ui.interact(Rect::from_min_size(pos, size), Id::unique(("modern held", key)), Sense::drag());
+                    held_drag = extras::EdgeDrag::of(&d);
+                    if d.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    } else if d.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                }
                 if o.cap > 0.0 {
                     let keep = ui.spacing().item_spacing.y;
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -1591,7 +1632,11 @@ impl<'a> Panels<'a> {
                 });
                 let r = inner.response.rect;
                 let showing = Rect::from_min_max(pos2(r.min.x, r.max.y - r.height() * fold), r.max);
-                ui.painter().set(bg, paint::faded(borders::window(m, frame, showing), alpha));
+                let shape = match held {
+                    Some((side, _)) => extras::edge_frame_shape(showing, side, true, m, true, 16),
+                    None => borders::window(m, frame, showing),
+                };
+                back.set(bg, paint::faded(shape, alpha));
                 if !o.resizable {
                     return None;
                 }
@@ -1643,7 +1688,12 @@ impl<'a> Panels<'a> {
         // A panel placed by its bottom (on another, on the screen's bottom, or risen to fit) is placed by last frame's
         // height, so the frame its contents grow or shrink (the item info moving to a longer or shorter item) it stood
         // that much too low or too high, then jumped. It moves now by the height it was drawn at.
-        if at.is_none() && !exact && m.dragging.borrow().as_deref() != Some(id) && (r.height() - h).abs() > 0.5 {
+        if at.is_none()
+            && !exact
+            && held.is_none()
+            && m.dragging.borrow().as_deref() != Some(id)
+            && (r.height() - h).abs() > 0.5
+        {
             let top = |h: f32| {
                 let y = self.resolve(key, &place, h).y;
                 if o.height.is_none() && !BOTTOM.contains(&key) && h > 0.0 {
@@ -1679,6 +1729,12 @@ impl<'a> Panels<'a> {
         if at.is_some() {
             return Some(showing);
         }
+        if let Some(d) = held_drag
+            && !self.editing
+        {
+            extras::edge_drag(self, key, showing, 16, d);
+            place = self.place(key);
+        }
         let mut changed = false;
         let bottom = BOTTOM.contains(&key);
         let (sw, sh) = (screen.width().max(1.0), screen.height().max(1.0));
@@ -1707,10 +1763,9 @@ impl<'a> Panels<'a> {
         }
         if shown.response.drag_stopped() && m.dragging.borrow().as_deref() == Some(id) {
             *m.dragging.borrow_mut() = None;
-            // A window that may be held by a screen edge, let go by one, is held there.
-            if root == id
-                && host.is_none()
-                && m.drawers.borrow().contains(id)
+            // A window that may be held by a screen edge (a tab group of them too), let go by one, is held there.
+            if root == key
+                && self.edge_capable(key)
                 && let Some(pl) = extras::edge_hold(m, &place, r, screen)
             {
                 place = pl;
@@ -2532,7 +2587,7 @@ mod panel_tests {
         egui_pass(&ctx, egui::RawInput::default(), |_| {});
         let m = Modern::new(&ctx);
         let mut layout = Layout::new();
-        layout.insert("timers_recasts".into(), Place { x: 0.0, y: 0.2, ..Default::default() });
+        layout.insert("timers_recasts".into(), Place { x: 0.05, y: 0.2, float: true, ..Default::default() });
         layout.insert("timers_buffs".into(), Place { x: 0.0, y: 0.6, ..Default::default() });
         layout.insert("cast".into(), Place { x: 0.5, y: 0.5, ..Default::default() });
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
@@ -2644,19 +2699,42 @@ mod panel_tests {
         let moved = rects["timers_recasts"].min - rc.min;
         assert!((moved - vec2(150.0, 60.0)).length() < 12.0, "{moved:?}");
         assert!(((rects["cast"].min - cast.min) - moved).length() < 1.0, "{:?} {cast:?}", rects["cast"]);
-        // Dragged to the left edge the group stays free (a tab group is never held by an edge); taken out of it the buffs
-        // do, let go there.
+        // Dragged to the left edge the group of edge windows is held there as one, on its frame; pulled off, free again.
         let rc = rects["timers_recasts"];
         let grab = pos2(rc.center().x, rc.max.y - 20.0);
-        drag(&mut layout, false, grab, grab - vec2(rc.min.x + 30.0, 0.0));
-        assert!(layout.get("timers_recasts").is_some_and(|p| p.float));
+        let rects = drag(&mut layout, false, grab, grab - vec2(rc.min.x + 30.0, 0.0));
+        assert!(
+            layout.get("timers_recasts").is_some_and(|p| !p.float && p.x == 0.0),
+            "{:?}",
+            layout.get("timers_recasts")
+        );
+        let rc = rects["timers_recasts"];
+        assert_eq!(rc.min.x, 0.0);
+        let tabs: Vec<String> = m.tab_rects.borrow().iter().map(|t| t.1.clone()).collect();
+        assert_eq!(tabs, ["timers_recasts", "timers_buffs"]);
+        // Along the edge it slides; off it, it stands free where it is let go.
+        let grab = pos2(rc.center().x, rc.max.y - 20.0);
+        let rects = drag(&mut layout, false, grab, grab + vec2(0.0, 40.0));
+        assert!((rects["timers_recasts"].min.y - rc.min.y - 40.0).abs() < 2.0, "{:?} {rc:?}", rects["timers_recasts"]);
+        assert_eq!(rects["timers_recasts"].min.x, 0.0);
+        drag(&mut layout, false, grab + vec2(0.0, 40.0), grab + vec2(300.0, 40.0));
+        assert!(layout.get("timers_recasts").is_some_and(|p| p.float), "{:?}", layout.get("timers_recasts"));
         let b = layout.get_mut("timers_buffs").unwrap();
         (b.tab, b.float, b.x, b.y) = (None, true, 0.3, 0.5);
         let rects = drag(&mut layout, false, pos2(-100.0, -100.0), pos2(-100.0, -100.0));
         let bf = rects["timers_buffs"];
         let grab = pos2(bf.center().x, bf.max.y - 20.0);
-        drag(&mut layout, false, grab, grab - vec2(bf.min.x + 30.0, 0.0));
+        let rects = drag(&mut layout, false, grab, grab - vec2(bf.min.x + 30.0, 0.0));
         assert!(layout.get("timers_buffs").is_some_and(|p| !p.float && p.x == 0.0), "{:?}", layout.get("timers_buffs"));
+        // In the editor the recasts dropped on the held buffs' title: a tab of theirs, and the buffs stay held.
+        let rects = drag(&mut layout, true, pos2(-100.0, -100.0), pos2(-100.0, -100.0));
+        let (rc, bf) = (rects["timers_recasts"], rects["timers_buffs"]);
+        // (Pressed left of the editor's window.)
+        drag(&mut layout, true, pos2(rc.min.x + 20.0, rc.center().y), pos2(bf.center().x, bf.min.y + 10.0));
+        assert_eq!(layout.get("timers_recasts").and_then(|p| p.tab.clone()).as_deref(), Some("timers_buffs"));
+        assert!(layout.get("timers_buffs").is_some_and(|p| !p.float && p.x == 0.0), "{:?}", layout.get("timers_buffs"));
+        let rects = drag(&mut layout, false, pos2(-100.0, -100.0), pos2(-100.0, -100.0));
+        assert_eq!(rects["timers_buffs"].min.x, 0.0, "{rects:?}");
     }
 
     /// Outside the world (the select screen) a window of a theme with open animations opens all the way: its clock moves

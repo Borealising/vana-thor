@@ -776,8 +776,10 @@ does.
   other (extras.rs as_panel: the panel frame, its heading, folded to the heading alone; in a tab group the tab is its
   heading and it never folds), joined and tabbed as they
   are, and let go by a screen edge it is held there again. Windows join to edge windows, and an edge window dropped on
-  a title band becomes a tab (a host held by an edge first stands free: a tab group is never held by an edge). The
-  Timers' recasts, buffs and debuffs can be one window with three tabs. A mod's tab is named by its window's title. A
+  a title band becomes a tab. A tab group of edge windows (every member on screen one) is held by a screen edge as one
+  of them (Panels::show: the edge window's place, margins and open frame; a drag slides it along the edge or pulls it
+  off; it never folds); a group with any other window in it stands free (a held host it is merged into stands free
+  first). The Timers' recasts, buffs and debuffs can be one window with three tabs. A mod's tab is named by its window's title. A
   mod's window not open shows as an outline, as a built-in one does (not popups, prompts or windows standing in for a
   built-in panel).
 - The toolbar's Show list (All modes by default, or Exploration, Combat, Management) narrows the editor to what that

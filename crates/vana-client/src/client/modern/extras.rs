@@ -642,13 +642,7 @@ fn edge_window_up(
         p.this.insert(key.to_string(), Rect::from_min_size(pos2(x, y), vec2(width, h)));
         return false;
     }
-    // The held side's margin 12, the inner side's 18 (its jewel).
-    let margin = match side {
-        Side::Left => egui::Margin { left: 12, right: 18, top: 12, bottom: 14 },
-        Side::Right => egui::Margin { left: 18, right: 12, top: 12, bottom: 14 },
-        Side::Top => egui::Margin { left: 16, right: 16, top: 12, bottom: 18 },
-        Side::Bottom => egui::Margin { left: 16, right: 16, top: 18, bottom: 12 },
-    };
+    let margin = held_margin(side);
     let mut moved: Option<EdgeDrag> = None;
     let mut sized: Option<Vec2> = None;
     let shown = egui::Area::new(id).order(egui::Order::Middle).fixed_pos(pos2(x, y)).constrain(false).show(ctx, |ui| {
@@ -711,8 +705,33 @@ fn edge_window_up(
     toggle
 }
 
+/// The margin of a window held by `side`: 12 on the held side, 18 on the inner one (its jewel).
+pub(super) fn held_margin(side: Side) -> egui::Margin {
+    match side {
+        Side::Left => egui::Margin { left: 12, right: 18, top: 12, bottom: 14 },
+        Side::Right => egui::Margin { left: 18, right: 12, top: 12, bottom: 14 },
+        Side::Top => egui::Margin { left: 16, right: 16, top: 12, bottom: 18 },
+        Side::Bottom => egui::Margin { left: 16, right: 16, top: 18, bottom: 12 },
+    }
+}
+
+/// The side and top left of a window `size` big held by the screen edge `place` names (a tab group of edge windows).
+pub(super) fn held_at(m: &super::Modern, place: &super::Place, screen: Rect, size: Vec2) -> (Side, Pos2) {
+    let side = side_of(place, screen, size.x);
+    let top = (screen.height() * place.y).clamp(screen.min.y, (screen.max.y - size.y).max(screen.min.y));
+    let ax = (screen.width() * place.x).max(screen.min.x).min(screen.max.x - size.x);
+    let at = match side {
+        Side::Left => pos2(screen.min.x, top),
+        Side::Right => pos2(screen.max.x - size.x, top),
+        Side::Top => pos2(ax, top_edge(m, screen, ax, ax + size.x)),
+        Side::Bottom => pos2(ax, (screen.max.y - size.y).max(screen.min.y)),
+    };
+    (side, at)
+}
+
 /// An edge window standing free, held to another window or in a tab group: a panel as any other (its heading, and its
-/// body unless folded), so it joins, tabs and moves as they do. Let go by a screen edge it is held there again.
+/// body unless folded), so it joins, tabs and moves as they do. Let go by a screen edge it is held there again; a tab
+/// group of edge windows too, as one (Panels::show).
 #[allow(clippy::too_many_arguments)]
 fn as_panel(
     p: &mut Panels,
@@ -854,7 +873,7 @@ impl EdgeDrag {
         Self { at, stopped }
     }
 
-    fn of(resp: &egui::Response) -> Option<EdgeDrag> {
+    pub(super) fn of(resp: &egui::Response) -> Option<EdgeDrag> {
         let stopped = resp.drag_stopped();
         if !(resp.dragged() || stopped) {
             return None;

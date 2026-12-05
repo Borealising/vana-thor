@@ -709,6 +709,13 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
         p.layout.insert("widescan".into(), super::Place { x: 0.55, edge: 1, ..Default::default() });
         super::extras::edge_sample(&mut p, "regime", "Training", false);
         super::extras::edge_sample(&mut p, "widescan", "Wide Scan", true);
+        // Tab groups of edge windows held by the left and the right edges.
+        for (host, tab, x) in [("timers_recasts", "timers_buffs", 0.0), ("minimap", "timers_debuffs", -0.001)] {
+            p.layout.insert(host.into(), super::Place { x, y: 0.3, ..Default::default() });
+            p.layout.insert(tab.into(), super::Place { tab: Some(host.into()), ..Default::default() });
+            super::extras::edge_sample(&mut p, host, host, false);
+            super::extras::edge_sample(&mut p, tab, tab, false);
+        }
     }
     if opts.list {
         list_sample(&mut p);
@@ -856,7 +863,7 @@ pub struct Opts {
     pub alliance: bool,
     /// Title rows with long notes.
     pub titles: bool,
-    /// Edge windows on the top edge under the top bar.
+    /// Edge windows on the top edge under the top bar, and tab groups of them held by the side edges.
     pub top_edge: bool,
 }
 

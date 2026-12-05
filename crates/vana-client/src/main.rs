@@ -704,7 +704,8 @@ enum Cmd {
         /// Title rows with long notes: the Commands window on long target names, a target with a long name.
         #[arg(long)]
         titles: bool,
-        /// Edge windows held by the top edge under the top bar: one open, one folded.
+        /// Edge windows held by the top edge under the top bar (one open, one folded), and tab groups of them held by
+        /// the left and the right edges.
         #[arg(long)]
         top_edge: bool,
     },
