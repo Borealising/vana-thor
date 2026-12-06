@@ -762,7 +762,8 @@ does.
   a dimmed screen, those not open as labelled outlines. A drag moves a panel alone; let go with an edge by another
   panel's opposite edge (start, middle or end aligned, 18 px reach) it is joined there and the link drawn; on another
   panel's title band it becomes a tab. Alt+drag moves a group; a right click parts a panel, or takes a tab out (the
-  host's tab parts the group). Grid, closed windows on or off, Reset Layout. `modern-shot --edit`.
+  host's tab parts the group). Grid, closed windows on or off, Reset Layout. `modern-shot --edit`. The editor's own
+  window opens under the top bar, stays over everything (its open lists over it) and moves by a drag on it.
 - The editor shows what the UI modes hide, and each element the modes may hide has mode buttons by its label
   (Explore, Combat, Manage: lit where it shows; Pin), the same toggles as /uimodes (2026-12-05, the user: the editor's
   selectors are to replace /uimodes); the toolbar has Mode Fades and Reset Modes and lists, with their buttons, what

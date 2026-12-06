@@ -1563,7 +1563,8 @@ impl<'a> Panels<'a> {
         let shown = egui::Area::new(Id::unique(("modern panel", id)))
             .order(if id == "uiedit" { Order::Foreground } else { Order::Middle })
             .current_pos(pos)
-            .movable(at.is_none() && !self.editing && held.is_none())
+            // The editor's window moves under the editor too (where it is kept: edit.rs toolbar).
+            .movable((at.is_none() && !self.editing && held.is_none()) || id == "uiedit")
             .constrain(at.is_none() && !exact && held.is_none())
             .show(ctx, |ui| {
                 ui.multiply_opacity(vis);
@@ -1725,6 +1726,9 @@ impl<'a> Panels<'a> {
         }
         if let Some(fh) = o.full {
             self.rooms.insert(id.to_string(), zoom * Rect::from_min_max(pos2(r.min.x, r.max.y - fh), r.max));
+        }
+        if id == "uiedit" && shown.response.dragged() {
+            m.edit.borrow_mut().at = Some(shown.response.rect.min);
         }
         if at.is_some() {
             return Some(showing);
@@ -2222,6 +2226,114 @@ mod panel_tests {
     }
 
     /// The layout editor joins a panel let go by another's edge, and outside it a drag on the joined panel moves both.
+    #[test]
+    fn top_bar_lower_down_and_the_editor_window() {
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        // The bar's first box saved a little lower than its default.
+        layout.insert("titlewin".into(), Place { x: 0.01, y: 34.0 / 900.0, ..Default::default() });
+        layout.insert("regime".into(), Place { x: 0.3, edge: 1, ..Default::default() });
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let view = crate::client::hudtop::TopView {
+            visible: true,
+            alpha: 1.0,
+            shown: true,
+            title_up: true,
+            net_up: true,
+            ..Default::default()
+        };
+        let frame = |layout: &mut Layout, editing: bool, t: f64, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+            let mut out = HashMap::new();
+            egui_pass(&ctx, raw, |ui| {
+                m.new_frame();
+                let (mut changed, mut chat_font) = (false, 14.0);
+                let mut p = Panels {
+                    m: &m,
+                    ctx: ui.ctx(),
+                    gu: None,
+                    layout,
+                    vis: Default::default(),
+                    changed: &mut changed,
+                    chat_font: &mut chat_font,
+                    battle_in_all: &mut true,
+                    condense: &mut true,
+                    chat_hidden: &mut Vec::new(),
+                    folded: &mut Default::default(),
+                    scan_kinds: &mut 7,
+                    this: Default::default(),
+                    rooms: Default::default(),
+                    retail: Default::default(),
+                    focus: None,
+                    hidden: Vec::new(),
+                    placed: Default::default(),
+                    opacity: Default::default(),
+                    editing,
+                    fixed: Default::default(),
+                    edges: Default::default(),
+                };
+                topbar::draw(&mut p, &view);
+                extras::edge_sample(&mut p, "regime", "Training", true);
+                if editing {
+                    m.edit.borrow_mut().hide_closed = true;
+                    edit::draw(
+                        &mut p,
+                        &mut true,
+                        &mut Default::default(),
+                        super::modes::Mode::Exploration,
+                        &[],
+                        &[],
+                        &[],
+                    );
+                }
+                out = p.this.clone();
+                *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+            });
+            out
+        };
+        let mut t = 0.0;
+        let mut rects = HashMap::new();
+        for _ in 0..4 {
+            t += 0.5;
+            rects = frame(&mut layout, false, t, vec![]);
+        }
+        // The folded top-edge tab hangs under the bar where the bar is.
+        let (bar, tab) = (rects["helpwind"], rects["regime"]);
+        assert!(bar.min.y > 30.0, "{bar:?}");
+        assert!((tab.min.y - bar.max.y).abs() < 1.0, "{tab:?} under {bar:?}");
+        // The editor's window opens under the bar, and a drag on its text moves it.
+        for _ in 0..3 {
+            t += 0.1;
+            rects = frame(&mut layout, true, t, vec![]);
+        }
+        let (bar, ed) = (rects["helpwind"], rects["uiedit"]);
+        assert!(ed.min.y >= bar.max.y, "{ed:?} under {bar:?}");
+        let mv = |p: Pos2| egui::Event::PointerMoved(p);
+        let button = |p: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let from = ed.min + vec2(120.0, 60.0);
+        let mut evs = vec![vec![mv(from), button(from, true)]];
+        for k in 1..=8 {
+            evs.push(vec![mv(from + vec2(-50.0, 200.0) * (k as f32 / 8.0))]);
+        }
+        evs.push(vec![button(from + vec2(-50.0, 200.0), false)]);
+        for _ in 0..3 {
+            evs.push(vec![]);
+        }
+        for e in evs {
+            t += 0.05;
+            rects = frame(&mut layout, true, t, e);
+        }
+        let moved = rects["uiedit"].min - ed.min;
+        assert!((moved - vec2(-50.0, 200.0)).length() < 2.0, "{moved:?}");
+    }
+
     #[test]
     fn editor_joins_and_groups_move() {
         let ctx = egui::Context::default();

@@ -73,8 +73,8 @@ pub(super) fn draw(p: &mut Panels, v: &TopView) {
             m.tip(ui, r, "Network", &body);
         }));
     }
-    // What the boxes on the screen's top cover, for the windows on the top edge.
-    let span = drawn.into_iter().filter(|r| r.min.y <= screen.min.y + PAD + 1.0).reduce(|a, b| a.union(b));
+    // What the boxes at the screen's top (within a box's height of it) cover, for the windows on the top edge.
+    let span = drawn.into_iter().filter(|r| r.min.y <= screen.min.y + H).reduce(|a, b| a.union(b));
     m.top_bar
         .set(span.filter(|_| alpha > 0.0).map(|r| (Rect::from_min_max(pos2(r.min.x, screen.min.y), r.max), alpha)));
 }

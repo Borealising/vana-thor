@@ -62,6 +62,8 @@ pub struct State {
     pub(super) only: Option<Mode>,
     /// The Show list is open.
     only_open: bool,
+    /// Where the editor's window was dragged to (None: under the top bar).
+    pub(super) at: Option<Pos2>,
 }
 
 struct Drag {
@@ -432,7 +434,11 @@ fn toolbar(
     let m = p.m;
     let s = p.ctx.content_rect();
     let width = 900.0;
-    let at = pos2(s.center().x - width / 2.0, s.min.y + 54.0);
+    // Under the top bar (always shown in the editor) until dragged.
+    let under = m.top_bar.get().map_or(s.min.y + 54.0, |(bar, _)| bar.max.y + 8.0);
+    let at = m.edit.borrow().at.unwrap_or(pos2(s.center().x - width / 2.0, under));
+    let h = m.rects.borrow().get("uiedit").map_or(0.0, |r| r.height());
+    let at = pos2(at.x.clamp(s.min.x, (s.max.x - width).max(s.min.x)), at.y.clamp(s.min.y, (s.max.y - h).max(s.min.y)));
     let (grid, hide, only) = {
         let e = m.edit.borrow();
         (e.grid, e.hide_closed, e.only)
@@ -443,6 +449,8 @@ fn toolbar(
     let note = format!("mode now: {}", MODES[mode as usize].1);
     let title = Title { icon: None, text: "Edit Layout", note: Some(&note), name: false };
     p.panel_at("uiedit", Some(title), width, at, |ui| {
+        // A drag on its text moves the window, never selects the text.
+        ui.style_mut().interaction.selectable_labels = false;
         ui.label(
             egui::RichText::new(
                 "Drag a window to move it. Drop its edge by another window's edge to join them; joined windows move \
