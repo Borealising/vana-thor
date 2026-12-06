@@ -1049,7 +1049,7 @@ mod tests {
         let ctx = egui::Context::default();
         egui_pass(&ctx, egui::RawInput::default(), |_| {});
         let m = Modern::new(&ctx);
-        let (win, list) = (egui::Id::new("win"), egui::Id::new("list"));
+        let (win, list) = (egui::Id::unique("win"), egui::Id::unique("list"));
         let field = Rect::from_min_size(pos2(100.0, 100.0), vec2(200.0, 26.0));
         let items = ["a".to_string(), "b".to_string()];
         let order = || ctx.memory(|mm| mm.layer_ids().collect::<Vec<_>>());

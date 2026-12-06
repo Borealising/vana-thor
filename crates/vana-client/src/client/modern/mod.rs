@@ -2836,7 +2836,7 @@ mod panel_tests {
         let rects = drag(&mut layout, false, pos2(-100.0, -100.0), pos2(-100.0, -100.0));
         let bf = rects["timers_buffs"];
         let grab = pos2(bf.center().x, bf.max.y - 20.0);
-        let rects = drag(&mut layout, false, grab, grab - vec2(bf.min.x + 30.0, 0.0));
+        drag(&mut layout, false, grab, grab - vec2(bf.min.x + 30.0, 0.0));
         assert!(layout.get("timers_buffs").is_some_and(|p| !p.float && p.x == 0.0), "{:?}", layout.get("timers_buffs"));
         // In the editor the recasts dropped on the held buffs' title: a tab of theirs, and the buffs stay held.
         let rects = drag(&mut layout, true, pos2(-100.0, -100.0), pos2(-100.0, -100.0));
