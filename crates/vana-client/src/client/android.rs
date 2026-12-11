@@ -26,8 +26,8 @@ pub(crate) fn is_system_back(event: &KeyEvent) -> bool {
 
 /// World-phase Back: toggle the software keyboard; true when the event should not fall through.
 pub(crate) fn system_back_world(world: &mut super::World) -> bool {
-    // A server menu drawn over the sheet takes Back. Otherwise the sheet closes, and that
-    // Back must not fall through into the software keyboard.
+    // The More sheet takes Back, and a server menu drawn over the sheet takes it first.
+    // With the sheet closed, Back falls through to the software keyboard and the chat line.
     if super::thor::system_back(world) {
         return true;
     }

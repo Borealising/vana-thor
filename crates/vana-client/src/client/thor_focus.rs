@@ -1002,15 +1002,11 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         push(&mut out, Wid::NavClose, sheet.close);
         return out;
     }
-    // The stick's targets stop at the bar, so it can move down onto the pill. Drawing still
-    // uses the full panel on a scrolling page; these rects are only what the pad focuses.
     let (pins, pin_n) = thor_logic::visible_pins(&page.nav_pins, page.nav_n, shown);
     let bar = thor_logic::nav_geom(layout, &pins, pin_n, page.nav_shrunk, page.tab);
-    let mut layout = *layout;
-    let top = bar.pill[1];
-    layout.body[3] = (top - layout.body[1]).max(layout.target).min(layout.body[3]);
     if page.help {
-        let card = thor_logic::help_frame(layout.body, layout.target, page.help_rows.max(1));
+        let help_layout = thor_logic::help_page(layout, bar.occlude);
+        let card = thor_logic::help_frame(help_layout.body, help_layout.target, page.help_rows.max(1));
         let bh = layout.target.min(card[3]).max(1.0);
         let bw = bh.min(card[2]);
         let close_h = (bh * 0.85).min((card[3] - 4.0).max(1.0));
@@ -1023,39 +1019,52 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
                 push(&mut out, Wid::Page(1), [next_x, by, bw, close_h]);
             }
         }
-        push_nav(&mut out, &layout, page, &pins, pin_n);
+        push_nav(&mut out, &help_layout, page, &pins, pin_n);
         return out;
     }
+    // The same rectangle `draw` uses, shrunk or expanded. Page targets then stop at the pill
+    // so the stick can step onto it; a row that draws under the pill is not a focus stop.
+    let page_layout = thor_logic::page_for(layout, page.tab, bar.occlude);
     match page.tab {
-        0 => map_widgets(&mut out, &layout),
-        1 => gear_widgets(&mut out, &layout, page),
-        2 => party_widgets(&mut out, &layout, page),
-        3 => item_widgets(&mut out, &layout, page),
-        4 => key_widgets(&mut out, &layout, page),
-        5 => wiki_widgets(&mut out, &layout, page),
-        thor_logic::CHAT_TAB => chat_widgets(&mut out, &layout, page),
-        thor_logic::GM_TAB => gm_widgets(&mut out, &layout, page),
-        thor_logic::CAMPS_TAB => camp_widgets(&mut out, &layout, page, spots),
-        thor_logic::TIME_TAB => push(&mut out, Wid::List, layout.body),
-        thor_logic::PROGRESS_TAB => push(&mut out, Wid::List, layout.body),
+        0 => map_widgets(&mut out, &page_layout),
+        1 => gear_widgets(&mut out, &page_layout, page),
+        2 => party_widgets(&mut out, &page_layout, page),
+        3 => item_widgets(&mut out, &page_layout, page),
+        4 => key_widgets(&mut out, &page_layout, page),
+        5 => wiki_widgets(&mut out, &page_layout, page),
+        thor_logic::CHAT_TAB => chat_widgets(&mut out, &page_layout, page),
+        thor_logic::GM_TAB => gm_widgets(&mut out, &page_layout, page),
+        thor_logic::CAMPS_TAB => camp_widgets(&mut out, &page_layout, page, spots),
+        thor_logic::TIME_TAB => push(&mut out, Wid::List, page_layout.body),
+        thor_logic::PROGRESS_TAB => push(&mut out, Wid::List, page_layout.body),
         thor_logic::TREASURE_TAB => {
-            let (list, buttons) = super::thor_loot::bar(layout.body, layout.target, layout.gap);
+            let (list, buttons) = super::thor_loot::bar(page_layout.body, page_layout.target, page_layout.gap);
             push(&mut out, Wid::List, list);
             for (i, r) in buttons.iter().enumerate() {
                 push(&mut out, Wid::Loot(i as u8), *r);
             }
         }
         thor_logic::BESTIARY_TAB => {
-            let (list, buttons) = super::thor_bestiary::bar(layout.body, layout.target, layout.gap);
+            let (list, buttons) = super::thor_bestiary::bar(page_layout.body, page_layout.target, page_layout.gap);
             push(&mut out, Wid::List, list);
             for (i, r) in buttons.iter().enumerate() {
                 push(&mut out, Wid::Beast(i as u8), *r);
             }
         }
-        thor_logic::CROSSBAR_TAB => push(&mut out, Wid::List, layout.body),
+        thor_logic::CROSSBAR_TAB => push(&mut out, Wid::List, page_layout.body),
         _ => {}
     }
-    push_nav(&mut out, &layout, page, &pins, pin_n);
+    let stop = bar.pill[1];
+    for w in &mut out {
+        let bottom = w.rect[1] + w.rect[3];
+        if w.rect[1] >= stop {
+            w.rect[3] = 0.0;
+        } else if bottom > stop {
+            w.rect[3] = stop - w.rect[1];
+        }
+    }
+    out.retain(|w| w.rect[2] > 1.0 && w.rect[3] > 1.0);
+    push_nav(&mut out, &page_layout, page, &pins, pin_n);
     out
 }
 

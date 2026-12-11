@@ -20493,11 +20493,8 @@ impl App {
             // Buttons held across leaving the companion are not new downs until they are released.
             let b = thor_focus::mods_see(b, on);
             #[cfg(target_os = "android")]
-            let b = if !pad_away && thor::blocks_pad_cancel() {
-                b.into_iter().filter(|n| *n != 0).collect()
-            } else {
-                b
-            };
+            let b =
+                if !pad_away && thor::blocks_pad_cancel() { b.into_iter().filter(|n| *n != 0).collect() } else { b };
             let a = thor_focus::mods_axes(a, on, axis_dead);
             match phase {
                 Phase::World(w) => lua::input::pad_filter(w, &b, a, on),
@@ -20506,6 +20503,7 @@ impl App {
         };
         #[cfg(windows)]
         self.gamepad.set_window(&gfx.window);
+        #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
         let mut pad = self.gamepad.poll(&self.cfg, gfx.window.has_focus(), ctx, dt, &mut to_mods);
         // FUN_10007ae0: the frame's rumble, from the world only (the creator's foley tracks carry none).
         let sum = if let Phase::World(w) = &self.phase { rumble_sum(w) } else { 0 };
@@ -20528,6 +20526,7 @@ impl App {
                 if select == 0 { gamepad::bit(16) } else { select },
             )
         };
+        #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
         let mut routed = thor_focus::route(
             &pad.buttons,
             pad.di,
@@ -20569,6 +20568,8 @@ impl App {
                     if mask & gamepad::bit(gamepad::slot::CANCEL) != 0 {
                         pad.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Escape, .. }));
                     }
+                    // The mapped cancel slot, the same strip as the pad word. Sticks stay.
+                    pad.slots[1] = None;
                 }
             }
         }

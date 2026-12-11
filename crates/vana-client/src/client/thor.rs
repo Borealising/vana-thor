@@ -163,13 +163,7 @@ impl Shared {
     }
 }
 
-/// Closes the More sheet. True when it was open, so Android Back does not open the keyboard.
-#[cfg(target_os = "android")]
-pub(super) fn close_nav_sheet() -> bool {
-    shared().model.close_nav_sheet()
-}
-
-/// Back: a server menu first, then the More sheet.
+/// Back closes the More sheet. With the sheet closed, Back belongs to the game.
 #[cfg(target_os = "android")]
 pub(super) fn system_back(world: &mut super::World) -> bool {
     shared().model.system_back(Some(world))
@@ -181,7 +175,7 @@ pub(super) fn sync_menu(world: &super::World) {
     shared().model.sync_menu(world);
 }
 
-/// True while B should stay with the sheet or a server menu.
+/// True while B should stay with the sheet, including the rest of the press that closed it.
 #[cfg(target_os = "android")]
 pub(super) fn blocks_pad_cancel() -> bool {
     shared().model.blocks_pad_cancel()

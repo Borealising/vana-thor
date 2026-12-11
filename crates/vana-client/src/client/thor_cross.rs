@@ -97,7 +97,8 @@ pub fn dim(recast_secs: f32, mp_cost: u32, mp: u32, tp_need: u32, tp: u32, can: 
 
 /// "12" or "1:05", the way Hotbars prints a recast.
 pub fn recast_text(secs: u32) -> String {
-    if secs >= 60 { format!("{}:{:02}", secs / 60, secs % 60) } else { secs.to_string() } }
+    if secs >= 60 { format!("{}:{:02}", secs / 60, secs % 60) } else { secs.to_string() }
+}
 
 /// Main job abbreviation and the sub key (`"-"` with no sub). None until the main job is known.
 pub fn job_pair(main: u8, sub: u8) -> Option<(&'static str, &'static str)> {
@@ -110,16 +111,19 @@ pub fn job_pair(main: u8, sub: u8) -> Option<(&'static str, &'static str)> {
 pub fn action_line(cmd: &str, name: &str, target: &str) -> String {
     let name: String = name.chars().filter(|c| *c != '"' && *c != '\n' && *c != '\r').take(48).collect();
     let target: String = target.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
-    if target.is_empty() {
-        format!("/{cmd} \"{name}\"")
-    } else {
-        format!("/{cmd} \"{name}\" <{target}>")
-    }
+    if target.is_empty() { format!("/{cmd} \"{name}\"") } else { format!("/{cmd} \"{name}\" <{target}>") }
 }
 
 /// Enemy (bit 0x20) aims at the target. A spell that can hit the caster and not an enemy aims at self.
 pub fn aim(targets: u16) -> &'static str {
-    if targets & 0x20 != 0 { "t" } else if targets & 0x01 != 0 { "me" } else { "t" } }
+    if targets & 0x20 != 0 {
+        "t"
+    } else if targets & 0x01 != 0 {
+        "me"
+    } else {
+        "t"
+    }
+}
 
 /// What a slot stores. A library pick keeps the reference the mod already uses.
 #[derive(Clone, Debug, PartialEq)]
@@ -172,14 +176,7 @@ pub struct Book {
 
 impl Book {
     fn empty() -> Self {
-        Self {
-            slots: empty_slots(),
-            library: Vec::new(),
-            missing: true,
-            bad: None,
-            rev: 0,
-            mode: String::new(),
-        }
+        Self { slots: empty_slots(), library: Vec::new(), missing: true, bad: None, rev: 0, mode: String::new() }
     }
 }
 
@@ -216,10 +213,7 @@ pub fn book_of(v: &serde_json::Value) -> Book {
             if id.is_empty() || name.is_empty() {
                 continue;
             }
-            book.library.push(LibRow {
-                id: id.chars().take(16).collect(),
-                name: name.chars().take(48).collect(),
-            });
+            book.library.push(LibRow { id: id.chars().take(16).collect(), name: name.chars().take(48).collect() });
         }
     }
     book
@@ -243,7 +237,8 @@ fn slot_of(cell: &serde_json::Value) -> Slot {
                 .collect()
         })
         .unwrap_or_default();
-    let name = if name.is_empty() { lines.first().cloned().unwrap_or_default() } else { name.chars().take(80).collect() };
+    let name =
+        if name.is_empty() { lines.first().cloned().unwrap_or_default() } else { name.chars().take(80).collect() };
     Slot { name, lines, face: Face::default() }
 }
 
@@ -344,7 +339,8 @@ pub fn first_command(lines: &[String]) -> Option<(&'static str, String)> {
     for line in lines {
         let trimmed = line.trim();
         let lower = trimmed.to_ascii_lowercase();
-        let Some((kind, skip)) = KINDS.iter().find_map(|(pre, kind)| lower.starts_with(pre).then_some((*kind, pre.len())))
+        let Some((kind, skip)) =
+            KINDS.iter().find_map(|(pre, kind)| lower.starts_with(pre).then_some((*kind, pre.len())))
         else {
             continue;
         };
@@ -415,8 +411,9 @@ pub struct Head {
 
 /// The three layers. When a cell would be under 32 units tall the board uses a fixed size and scrolls.
 /// `scroll` past the end is pulled back, so a stale picker scroll cannot push every cell off the page.
+/// `pad` is empty space after the last layer, so those cells can scroll clear of the bar.
 /// Cells and titles that miss `body` are left out; a cell that only partly meets it is clipped to `body`.
-pub fn board(body: [f32; 4], scroll: f32) -> (Vec<Cell>, Vec<Head>, f32) {
+pub fn board(body: [f32; 4], scroll: f32, pad: f32) -> (Vec<Cell>, Vec<Head>, f32) {
     let gap = 3.0_f32;
     let head = 16.0_f32;
     let margin = 4.0_f32;
@@ -429,7 +426,8 @@ pub fn board(body: [f32; 4], scroll: f32) -> (Vec<Cell>, Vec<Head>, f32) {
     let row_w = diamond * 2.0 + gap;
     let row_h = head + diamond;
     let total = margin + 3.0 * row_h + 2.0 * gap;
-    let max = (total - body[3]).max(0.0);
+    // `pad` is the bar. The last cells can scroll clear of it, and no further when they already sit above it.
+    let max = (total + pad.max(0.0) - body[3]).max(0.0);
     let scroll = scroll.clamp(0.0, max);
     let spots: [(f32, f32); 4] = [(1.0, 0.0), (2.0, 1.0), (1.0, 2.0), (0.0, 1.0)];
     let mut cells = Vec::with_capacity(24);
@@ -661,7 +659,7 @@ mod tests {
     #[test]
     fn the_diamonds_stay_inside_and_do_not_overlap() {
         let body = [0.0, 40.0, 420.0, 520.0];
-        let (cells, heads, max) = board(body, 0.0);
+        let (cells, heads, max) = board(body, 0.0, 0.0);
         assert_eq!(cells.len(), 24);
         assert_eq!(max, 0.0);
         assert_eq!(heads.len(), 3);
@@ -672,25 +670,27 @@ mod tests {
             assert!(a[1] + a[3] <= body[1] + body[3] + 0.1);
             for b in cells.iter().skip(i + 1) {
                 let c = b.rect;
-                let overlap = a[0] < c[0] + c[2] - 0.4 && c[0] < a[0] + a[2] - 0.4 && a[1] < c[1] + c[3] - 0.4
+                let overlap = a[0] < c[0] + c[2] - 0.4
+                    && c[0] < a[0] + a[2] - 0.4
+                    && a[1] < c[1] + c[3] - 0.4
                     && c[1] < a[1] + a[3] - 0.4;
                 assert!(!overlap, "{a:?} {c:?}");
             }
         }
-        let (short, _, max) = board([0.0, 0.0, 200.0, 70.0], 0.0);
+        let (short, _, max) = board([0.0, 0.0, 200.0, 70.0], 0.0, 0.0);
         assert!(short.len() < 24 && short.len() > 0);
         assert!(max > 0.0);
-        let (scrolled, _, _) = board([0.0, 0.0, 200.0, 70.0], max + 400.0);
+        let (scrolled, _, _) = board([0.0, 0.0, 200.0, 70.0], max + 400.0, 0.0);
         assert!(!scrolled.is_empty(), "a scroll past the end still shows the last cells");
         for cell in &scrolled {
             assert!(cell.rect[1] >= -0.1 && cell.rect[1] + cell.rect[3] <= 70.1);
         }
         // Tall enough to shrink cells under 32, wide enough that the scroll size stays tappable.
-        let (mid, mid_heads, mid_max) = board([0.0, 0.0, 420.0, 260.0], 0.0);
+        let (mid, mid_heads, mid_max) = board([0.0, 0.0, 420.0, 260.0], 0.0, 0.0);
         assert!(mid_max > 0.0);
         assert!(mid.iter().all(|c| c.rect[2] >= 32.0 && c.rect[3] >= 32.0));
         let layer0 = mid_heads.iter().find(|h| h.layer == 0).copied();
-        let (moved, moved_heads, _) = board([0.0, 0.0, 420.0, 260.0], 20.0);
+        let (moved, moved_heads, _) = board([0.0, 0.0, 420.0, 260.0], 20.0, 0.0);
         if let (Some(a), Some(b)) = (layer0, moved_heads.iter().find(|h| h.layer == 0)) {
             assert!((a.x - b.x).abs() < 0.1, "the layer title stays on the layer, not on the next cell");
         }
@@ -709,18 +709,15 @@ mod tests {
         assert_eq!(job_pair(3, 4), Some(("WHM", "BLM")));
         assert_eq!(job_pair(0, 1), None);
         assert_eq!(job_pair(1, 0), Some(("WAR", "-")));
-        let face = bind_face(
-            &["/ma \"Cure\" <t>".into()],
-            |n| (n == "Cure").then_some((1, 8)),
-            |_, _| None,
-            |_| None,
-        );
+        let face = bind_face(&["/ma \"Cure\" <t>".into()], |n| (n == "Cure").then_some((1, 8)), |_, _| None, |_| None);
         assert_eq!(face.spell, Some(1));
         assert_eq!(face.mp, 8);
         let ws = bind_face(
             &["/ws \"Raging Axe\" <t>".into()],
             |_| None,
-            |n, _| (n == "Raging Axe").then_some(AbilFacts { id: 0x20, timer: Some(40), weaponskill: true, pet: false }),
+            |n, _| {
+                (n == "Raging Axe").then_some(AbilFacts { id: 0x20, timer: Some(40), weaponskill: true, pet: false })
+            },
             |_| None,
         );
         assert_eq!(ws.tp_need, 1000);

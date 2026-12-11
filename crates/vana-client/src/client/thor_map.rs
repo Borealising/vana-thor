@@ -127,15 +127,10 @@ const NUMBERS: [&str; 32] = [
 
 /// Column letters along the top of `area`, row numbers down the left. A label is kept when its cell centre
 /// is inside the area (8 px in, so a glyph is not cut in half) and on the 512-pixel picture. Pan and zoom
-/// move the centres with the picture. `show` is false in a room or without ground, where the game draws no grid.
-pub fn place_axes(
-    region: &Region,
-    xf: &Xform,
-    area: [f32; 4],
-    show: bool,
-    avoid: [f32; 4],
-    out: &mut Vec<AxisLabel>,
-) {
+/// move the centres with the picture. Letters that meet `avoid` drop below it. Row numbers that meet it
+/// stay on the left edge and drop below it too, rather than sliding out beside a wide control stack.
+/// `show` is false in a room or without ground, where the game draws no grid.
+pub fn place_axes(region: &Region, xf: &Xform, area: [f32; 4], show: bool, avoid: [f32; 4], out: &mut Vec<AxisLabel>) {
     out.clear();
     if !show {
         return;
@@ -160,6 +155,7 @@ pub fn place_axes(
         }
         out.push(AxisLabel { text: LETTERS[n as usize], at: [at[0], ly], cell: (n, 0), column: true });
     }
+    let mut below = ay1 + 1.0;
     for n in 0..16 {
         let mpy = region.oy as i32 + 16 + n * 32 + 16;
         if !on_sheet(region.oy as i32, mpy) {
@@ -169,11 +165,15 @@ pub fn place_axes(
         if at[1] < top || at[1] > bottom {
             continue;
         }
-        let mut lx = area[0] + 1.0;
-        if blocked && at[1] >= ay0 - 4.0 && at[1] <= ay1 + 4.0 {
-            lx = lx.max(ax1 + 1.0);
+        let lx = area[0] + 1.0;
+        let mut ly = at[1];
+        // A number that would sit on the controls stays on the left edge and drops below them.
+        // Moving it out to the right of a wide stack puts it in the middle of the map.
+        if blocked && at[1] >= ay0 - 4.0 && at[1] <= ay1 + 4.0 && lx >= ax0 - 4.0 && lx <= ax1 + 4.0 {
+            ly = below;
+            below += 16.0;
         }
-        out.push(AxisLabel { text: NUMBERS[n as usize], at: [lx, at[1]], cell: (0, n), column: false });
+        out.push(AxisLabel { text: NUMBERS[n as usize], at: [lx, ly], cell: (0, n), column: false });
     }
 }
 
@@ -1533,6 +1533,22 @@ mod tests {
         }
         place_axes(&r, &xf, area, false, [0.0; 4], &mut labels);
         assert!(labels.is_empty(), "a room draws no axes");
+    }
+
+    #[test]
+    fn row_numbers_stay_on_the_left_when_the_controls_are_wide() {
+        let r = jugner();
+        let area = [0.0, 0.0, 480.0, 360.0];
+        let xf = xform(&r, area, 512.0, [0.0, 0.0], (0.0, 0.0));
+        let avoid = [0.0, 0.0, 400.0, 80.0];
+        let mut labels = Vec::new();
+        place_axes(&r, &xf, area, true, avoid, &mut labels);
+        let rows: Vec<_> = labels.iter().filter(|l| !l.column).collect();
+        assert!(!rows.is_empty());
+        for l in rows {
+            assert!(l.at[0] < 20.0, "row {} stays on the left, at {}", l.text, l.at[0]);
+            assert!(l.at[1] >= 80.0, "row {} sits below the controls, at {}", l.text, l.at[1]);
+        }
     }
 
     #[test]

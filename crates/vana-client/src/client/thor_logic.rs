@@ -317,13 +317,12 @@ pub fn tab_visible(id: u8, shown: Shown) -> bool {
     tab_shown(id, shown)
 }
 
-/// Keyboard, wiki, gear, chat and the pages with a bottom strip keep that edge above the bar.
-/// Party, items, time and progress use the full panel and pad their scroll instead.
+/// Keyboard, wiki, gear, chat, treasure, bestiary, GM and Camps keep a fixed bottom edge above the bar.
+/// Party, items, time, progress and the crossbar use the full panel and pad their scroll instead.
+/// GM and Camps are in this list because their status line is that edge: the list is the region
+/// above it, so the list cannot also run under the pill without covering the status.
 pub fn reserves_bar(tab: u8) -> bool {
-    matches!(
-        tab,
-        1 | 4 | 5 | CHAT_TAB | GM_TAB | CAMPS_TAB | TREASURE_TAB | BESTIARY_TAB | CROSSBAR_TAB
-    )
+    matches!(tab, 1 | 4 | 5 | CHAT_TAB | GM_TAB | CAMPS_TAB | TREASURE_TAB | BESTIARY_TAB)
 }
 
 /// The rectangle a page lays out in. Map and the scrolling lists keep the full panel.
@@ -337,17 +336,32 @@ pub fn page_body(layout: &ScreenLayout, tab: u8, pad: f32) -> ScreenLayout {
     page
 }
 
-/// Scroll padding so the last row can sit clear of the bar. Zero on the map and on a page that
-/// already reserved the bar (`page_body`).
-pub fn scroll_pad(tab: u8, shrunk: bool, occlude: f32, button_h: f32) -> f32 {
-    if tab == 0 || reserves_bar(tab) {
-        0.0
-    } else if shrunk {
-        button_h
-    } else {
-        occlude
-    }
+/// The rectangle `draw` lays a page out in. `occlude` is the bar's top to the panel bottom,
+/// shrunk or expanded, so the margin under a shrunk button counts.
+pub fn page_for(layout: &ScreenLayout, tab: u8, occlude: f32) -> ScreenLayout {
+    let pad = if tab == 0 { 0.0 } else { occlude.max(0.0) };
+    page_body(layout, tab, pad)
 }
+
+/// The help card's page: the panel, stopped at the top of the bar.
+pub fn help_page(layout: &ScreenLayout, occlude: f32) -> ScreenLayout {
+    let mut page = *layout;
+    let floor = layout.target.min(page.body[3]).max(1.0);
+    page.body[3] = (page.body[3] - occlude.max(0.0)).max(floor).min(page.body[3]);
+    page
+}
+
+/// `body` with `pad` taken off the bottom, so a fixed footer sits on the bar's top edge.
+pub fn above_bar(body: [f32; 4], pad: f32) -> [f32; 4] {
+    [body[0], body[1], body[2], (body[3] - pad.max(0.0)).max(1.0)]
+}
+
+/// Scroll padding so the last row can sit clear of the bar, including the margin above a shrunk
+/// button. Zero on the map and on a page that already reserved the bar (`page_body`).
+pub fn scroll_pad(tab: u8, occlude: f32) -> f32 {
+    if tab == 0 || reserves_bar(tab) { 0.0 } else { occlude.max(0.0) }
+}
+
 /// Map, Chat, Party, Progress, Crossbar.
 pub const DEFAULT_NAV_PINS: [u8; 5] = [0, CHAT_TAB, 2, PROGRESS_TAB, CROSSBAR_TAB];
 
@@ -416,6 +430,7 @@ pub struct NavGeom {
     /// From the top of the control to the bottom of the panel. An expanded list pads its scroll by this.
     pub occlude: f32,
     /// Label scale. 1 when the labels fit; down to [`LABEL_SCALE_FLOOR`] when the panel is narrow.
+    /// It does not go below that floor. A slot that is still too narrow clips the label.
     pub label_scale: f32,
 }
 
@@ -482,7 +497,7 @@ pub fn nav_geom(layout: &ScreenLayout, pins: &[u8], pin_n: u8, shrunk: bool, act
     if natural > max_w && pins_sum > 1.0 {
         let room = (max_w - fixed).max(n as f32 * 8.0);
         let k = (room / pins_sum).min(1.0);
-        scale = (scale * k).max(0.35);
+        // The glyphs stay at the floor. A slot that is still too narrow clips them.
         for i in 0..n {
             slots[i] *= k;
         }
@@ -557,7 +572,12 @@ pub fn nav_sheet(layout: &ScreenLayout, ids: &[u8], n: u8) -> SheetGeom {
     let close_s = (title_h - gap).min(h).max(8.0);
     // Inside the top corner radius, so Close is on the shell rather than on the page.
     let close_x = (x + panel_w - SHEET_RADIUS - close_s).max(x + SHEET_RADIUS);
-    let close = [close_x, y + gap * 0.5, close_s.min((x + panel_w - SHEET_RADIUS - close_x).max(8.0)), (title_h - gap).max(8.0)];
+    let close = [
+        close_x,
+        y + gap * 0.5,
+        close_s.min((x + panel_w - SHEET_RADIUS - close_x).max(8.0)),
+        (title_h - gap).max(8.0),
+    ];
     let mut cells = [(0u8, [0.0f32; 4]); 14];
     let grid_y = y + title_h + gap * 0.5;
     for i in 0..n {
@@ -1744,18 +1764,14 @@ pub fn party_step(width: f32) -> f32 {
     if width >= 280.0 { 20.0 } else { 36.0 }
 }
 
-/// How far the member list scrolls. The target line stays put; members move under it.
-pub fn party_max_scroll(body: [f32; 4], members: usize) -> f32 {
-    party_max_scroll_pad(body, members, 0.0)
-}
-
-/// `pad` is empty space after the last member, so that row can scroll clear of the bar.
+/// How far the member list scrolls. `pad` is empty space after the last member, so that row can
+/// scroll clear of the bar. The target line stays put; members move under it.
 pub fn party_max_scroll_pad(body: [f32; 4], members: usize, pad: f32) -> f32 {
     let content = 18.0 + members as f32 * party_step(body[2]);
     (content + pad - body[3]).max(0.0)
 }
 
-/// Y of member `i` before the page clip. `scroll` is already clamped to `party_max_scroll`.
+/// Y of member `i` before the page clip. `scroll` is already clamped to `party_max_scroll_pad`.
 pub fn party_member_y(body: [f32; 4], index: usize, scroll: f32) -> f32 {
     body[1] + 18.0 + index as f32 * party_step(body[2]) - scroll.max(0.0)
 }
@@ -2607,7 +2623,7 @@ mod tests {
                         }
                         2 => {
                             let n = 6;
-                            let max = party_max_scroll(l.body, n);
+                            let max = party_max_scroll_pad(l.body, n, 0.0);
                             let step = party_step(l.body[2]);
                             for i in 0..n {
                                 let align = (party_member_y(l.body, i, 0.0) - (l.body[1] + 18.0)).clamp(0.0, max);
@@ -3601,5 +3617,41 @@ mod tests {
         let dim = [8.0, 8.0];
         assert_eq!(nav_hit(&bar, Some(&sheet), dim), Some(NavHit::Close), "a tap on the dim closes the sheet");
         assert!(nav_hit(&bar, Some(&sheet), on_pin).is_some(), "the sheet covers the bar");
+    }
+
+    #[test]
+    fn nav_scale_stops_at_the_label_floor() {
+        let layout = screen_layout([320, 480], 3.0);
+        let pins = [1u8, 4, 5, TREASURE_TAB, CROSSBAR_TAB];
+        let bar = nav_geom(&layout, &pins, 5, false, 1);
+        assert!(bar.label_scale + 1e-3 >= LABEL_SCALE_FLOOR, "scale {}", bar.label_scale);
+        let shrunk = nav_geom(&layout, &pins, 5, true, CROSSBAR_TAB);
+        assert!(shrunk.label_scale + 1e-3 >= LABEL_SCALE_FLOOR, "shrunk {}", shrunk.label_scale);
+    }
+
+    #[test]
+    fn a_footer_does_not_meet_the_shrunk_button() {
+        let layout = screen_layout([1240, 1080], 2.0);
+        let bar = nav_geom(&layout, &DEFAULT_NAV_PINS, 5, true, 4);
+        assert!(bar.occlude > bar.pill[3] + 1.0, "the occlude includes the margin under the button");
+        let page = page_for(&layout, 4, bar.occlude);
+        let keys = keys_layout(&page, page.body, false, false, 2);
+        let enter = keys.keys.iter().find(|(id, _)| *id == KeyId::Enter).map(|(_, r)| *r).expect("enter");
+        assert!(rect_meet(enter, bar.pill).is_none(), "enter {enter:?} meets the button {:?}", bar.pill);
+        let help = help_page(&layout, bar.occlude);
+        let card = help_frame(help.body, help.target, 8);
+        assert!(rect_meet(card, bar.pill).is_none(), "help card {card:?}");
+        let note_y = bar.pill[1] - 20.0;
+        let strip = [0.0, note_y - 2.0, layout.size[0] as f32, 20.0];
+        assert!(rect_meet(strip, bar.pill).is_none(), "map note {strip:?}");
+        let pad = scroll_pad(2, bar.occlude);
+        assert!((pad - bar.occlude).abs() < 0.01, "a shrunk list pads to the button's top, not its height");
+        assert!(pad > bar.pill[3] + 1.0);
+        let board = page_for(&layout, CROSSBAR_TAB, bar.occlude);
+        assert!((board.body[3] - layout.body[3]).abs() < 0.01, "the crossbar uses the full panel");
+        let foot = above_bar(board.body, bar.occlude);
+        let (_, back) = crate::client::thor_cross::split_list(foot, layout.target, layout.gap);
+        assert!(back[1] + back[3] <= bar.pill[1] + 0.6, "the picker Back stays above the button {back:?}");
+        assert!(reserves_bar(GM_TAB) && reserves_bar(CAMPS_TAB));
     }
 }

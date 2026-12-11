@@ -802,6 +802,9 @@ pub struct Model {
     cancel_was: bool,
     /// This B press already closed the sheet or answered a server menu. Held B stays out of the game.
     cancel_eaten: bool,
+    /// A map press that started in the bottom edge band of a shrunk bar. Pan waits until the
+    /// gesture is a swipe, or it has gone sideways or down.
+    edge_hold: bool,
     /// How many times this frame's slot pass has reclaimed. Tests check it stays at one per pass.
     #[cfg(test)]
     reclaim_n: u32,
@@ -1167,6 +1170,7 @@ impl Model {
             nav_clear: 0.0,
             cancel_was: false,
             cancel_eaten: false,
+            edge_hold: false,
             #[cfg(test)]
             reclaim_n: 0,
             #[cfg(test)]
@@ -1745,14 +1749,7 @@ impl Model {
         if is_primary {
             self.finger = thor_logic::to_layout(pos, screen, layout);
         }
-        if is_primary
-            && click
-            && self.pinch.is_none()
-            && self.nav_shrunk
-            && !self.nav_sheet
-            && !self.server_menu
-            && !self.inking()
-        {
+        if is_primary && click && self.pinch.is_none() {
             let origin = self.contacts.get(&id).map(|c| c.origin).unwrap_or(pos);
             let from = thor_logic::to_layout(origin, screen, layout);
             let here = thor_logic::to_layout(pos, screen, layout);
@@ -1760,14 +1757,26 @@ impl Model {
             let edge = thor_logic::nav_edge(lh);
             let up = from[1] - here[1];
             let sideways = (here[0] - from[0]).abs();
-            if from[1] >= lh - edge && up > edge * 0.45 && up > sideways * 1.2 {
+            let in_band = from[1] >= lh - edge;
+            let candidate = self.nav_shrunk && !self.nav_sheet && !self.server_menu && !self.inking();
+            if candidate && in_band && up > edge * 0.45 && up > sideways * 1.2 {
                 self.nav_shrunk = false;
                 self.nav_dirty = true;
                 self.hits_stale = true;
                 self.long_sent = true;
                 // The rest of this gesture is the bar's, not a pan or a stroke.
                 self.press = Some(Kind::NavGrab);
+                self.edge_hold = false;
                 return;
+            }
+            // Small moves in the band must not pan the map before the gesture is decided.
+            if self.edge_hold {
+                let sideways_or_down = up < 0.0 || sideways > up.max(0.0) * 1.2;
+                if !candidate || !in_band || (moved && sideways_or_down) {
+                    self.edge_hold = false;
+                } else {
+                    return;
+                }
             }
         }
         if is_primary && click && self.pinch.is_none() && moved {
@@ -1826,7 +1835,7 @@ impl Model {
             self.chip_drift = true;
         }
         let drawing = was_primary && self.inking();
-        if was_primary && click && self.pinch.is_none() && moved {
+        if was_primary && click && self.pinch.is_none() && moved && !self.edge_hold {
             if drawing {
                 self.stroke_to(thor_logic::to_layout(pos, screen, layout));
             } else {
@@ -1850,6 +1859,7 @@ impl Model {
             if click && self.pinch.is_none() {
                 self.release_primary(pos, moved, now, w, span, layout, screen, cfg);
             }
+            self.edge_hold = false;
             self.primary = None;
             self.down_at = None;
             self.long_armed = false;
@@ -1873,6 +1883,7 @@ impl Model {
 
     fn clear_pointer(&mut self) {
         self.press = None;
+        self.edge_hold = false;
         self.swiping = false;
         self.clear_trail();
         self.contacts.clear();
@@ -1953,6 +1964,13 @@ impl Model {
         self.finger = p;
         // Inventory is here, so an item row is the slot and not an empty press.
         self.press = self.resolve(p, screen, w);
+        let lh = layout[1] as f32;
+        self.edge_hold = self.tab == 0
+            && self.nav_shrunk
+            && !self.nav_sheet
+            && !self.server_menu
+            && !self.inking()
+            && p[1] >= lh - thor_logic::nav_edge(lh);
         self.swipe_ptr = id;
         self.arm_swipe(p, now);
         self.chip_cmd = match self.press {
@@ -2844,8 +2862,12 @@ impl Model {
         true
     }
 
-    /// Back while a server menu covers the sheet goes to that menu. Otherwise it closes the sheet.
+    /// Back closes the More sheet. A server menu drawn over the sheet takes it. With the sheet
+    /// closed, Back belongs to the game (the software keyboard, the chat line, an event).
     pub(super) fn system_back(&mut self, w: Option<&mut super::World>) -> bool {
+        if !self.nav_sheet {
+            return false;
+        }
         if w.is_some() {
             self.note_server_menu(w.as_deref());
         }
@@ -2856,9 +2878,9 @@ impl Model {
         self.close_nav_sheet()
     }
 
-    /// The sheet or a server menu has B, so the mods do not see it either.
+    /// The sheet has B, and so does the rest of the press that closed it. A server menu does not.
     pub(super) fn blocks_pad_cancel(&self) -> bool {
-        self.nav_sheet || self.server_menu
+        self.nav_sheet || self.cancel_eaten
     }
 
     /// The frame's menu, before the pad is polled, so B can be kept from the mods.
@@ -2867,13 +2889,13 @@ impl Model {
     }
 
     /// B while the pad is with the game. True when this frame's B must not reach the game.
+    /// Only the More sheet takes it. A server menu takes it when that menu is drawn over the sheet.
     pub(super) fn eat_cancel(&mut self, down: bool, w: Option<&mut super::World>) -> bool {
         if w.is_some() {
             self.note_server_menu(w.as_deref());
         }
         let edge = down && !self.cancel_was;
-        let blocking = self.server_menu || self.nav_sheet;
-        if edge && self.server_menu {
+        if edge && self.nav_sheet && self.server_menu {
             self.menu_key(w, egui::Key::Escape);
             self.cancel_eaten = true;
         } else if edge && self.nav_sheet {
@@ -2884,16 +2906,14 @@ impl Model {
         if !down {
             self.cancel_eaten = false;
         }
-        let eat = down && (blocking || self.cancel_eaten);
+        let eat = down && (self.nav_sheet || self.cancel_eaten);
         self.cancel_was = down;
         eat
     }
 
-    /// Top of the strip where a map note sits: the bar's top, or the shrunk button's top.
+    /// Top of the strip where a map note sits: the bar's top, margin included when the bar is shrunk.
     fn bar_note_y(&self, layout: &thor_logic::ScreenLayout) -> f32 {
-        let bar = self.current_nav(layout);
-        let top = if bar.shrunk { layout.size[1] as f32 - bar.pill[3] } else { bar.pill[1] };
-        top - 20.0
+        self.current_nav(layout).pill[1] - 20.0
     }
 
     fn nav_note_up(&self) -> bool {
@@ -2908,14 +2928,7 @@ impl Model {
     /// The page rectangle `draw` uses, so a stale hit lands on the same row.
     fn view_for(&self, layout: &thor_logic::ScreenLayout) -> thor_logic::ScreenLayout {
         let bar = self.current_nav(layout);
-        let pad = if self.tab == 0 {
-            0.0
-        } else if bar.shrunk {
-            bar.pill[3]
-        } else {
-            bar.occlude
-        };
-        thor_logic::page_body(layout, self.tab, pad)
+        thor_logic::page_for(layout, self.tab, bar.occlude)
     }
 
     /// The bar or the sheet under this point, ahead of whatever page is drawn there.
@@ -4343,7 +4356,7 @@ impl Model {
         // control lays that control out above the bar, and grows when the bar is shrunk.
         let bar = self.current_nav(layout);
         let page = self.view_for(layout);
-        self.nav_clear = thor_logic::scroll_pad(self.tab, bar.shrunk, bar.occlude, bar.pill[3]);
+        self.nav_clear = thor_logic::scroll_pad(self.tab, bar.occlude);
         let page = &page;
         match self.tab {
             0 => self.map_page(gu, w, layout, span, map),
@@ -4371,9 +4384,7 @@ impl Model {
         if !layout.menu {
             self.menu_open = false;
         }
-        let mut help_layout = *layout;
-        let help_pad = if bar.shrunk { bar.pill[3] } else { bar.occlude };
-        help_layout.body[3] = (help_layout.body[3] - help_pad).max(layout.target.min(help_layout.body[3]).max(1.0));
+        let help_layout = thor_logic::help_page(layout, bar.occlude);
         self.help_window(gu, w, &help_layout);
         if self.nav_sheet {
             self.draw_sheet(gu, layout);
@@ -5266,7 +5277,8 @@ impl Model {
             && job_known
             && self.cross_edit == 0
             && (!self.cross_installed || !self.cross_fork || !self.cross_loaded || !self.cross_on || !self.cross_pad);
-        if setup && top + layout.target <= body[1] + body[3] {
+        let above = body[1] + (body[3] - self.nav_clear).max(1.0);
+        if setup && top + layout.target <= above {
             let label = if self.cross_rx.is_some() {
                 "Installing…"
             } else if !self.cross_installed {
@@ -5314,7 +5326,7 @@ impl Model {
             }
             cy += row_h + layout.gap;
         }
-        self.page_max = (cy - body[3]).max(0.0);
+        self.page_max = (cy + self.nav_clear - body[3]).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.page_max);
     }
 
@@ -5325,6 +5337,8 @@ impl Model {
         layout: &thor_logic::ScreenLayout,
         body: [f32; 4],
     ) {
+        // Back is a fixed footer. The slot list above it scrolls; Back itself stays above the bar.
+        let body = thor_logic::above_bar(body, self.nav_clear);
         let (list, back) = super::thor_cross::split_list(body, layout.target, layout.gap);
         self.hits.push((list, Kind::List));
         gu.parts().0.set_clip(Some(list));
@@ -5369,7 +5383,7 @@ impl Model {
             let ptr = world as *const super::World;
             super::thor_cross::Side::from_index(world.lua.hotbar_held(ptr).wrapping_sub(1))
         });
-        let (cells, heads, max) = super::thor_cross::board(body, self.scroll);
+        let (cells, heads, max) = super::thor_cross::board(body, self.scroll, self.nav_clear);
         gu.parts().0.set_clip(Some(body));
         for head in heads {
             let label = super::thor_cross::SIDE_NAME[head.layer as usize];
@@ -6126,7 +6140,8 @@ impl Model {
         }
     }
 
-    /// The floating bar. Labels are static strings. Nothing here allocates.
+    /// The floating bar. Labels are static strings. Widths use the glyph model, so the measure
+    /// does not allocate.
     fn draw_bar(&mut self, gu: &mut GameUi, bar: &thor_logic::NavGeom) {
         if bar.shrunk {
             paint_nav_shell(gu, bar.pill);
@@ -6152,7 +6167,16 @@ impl Model {
                 );
             }
             let y = r[1] + (r[3] - 16.0) * 0.5;
-            self.bar_label(gu, thor_logic::tab_name(*id), r[0] + r[2] * 0.5, y, 1, if on { YELLOW } else { WHITE }, bar, r[2] - 8.0);
+            self.bar_label(
+                gu,
+                thor_logic::tab_name(*id),
+                r[0] + r[2] * 0.5,
+                y,
+                1,
+                if on { YELLOW } else { WHITE },
+                bar,
+                r[2] - 8.0,
+            );
             self.hits.push((*r, Kind::Tab(*id)));
         }
         paint_grid(gu, bar.more);
@@ -6180,9 +6204,19 @@ impl Model {
         bar: &thor_logic::NavGeom,
         room: f32,
     ) {
-        let tw = gu.text_width(label).max(1.0);
-        let fit = if tw > room { (room / tw).clamp(thor_logic::LABEL_SCALE_FLOOR, 1.0) } else { 1.0 };
-        gu.companion_text_scaled(label, x, y, align, ink, bar.label_scale * fit);
+        // The slot is already sized at `label_scale`. Scaling by the fit again would square it.
+        // A slot that is still narrower than the floor clips the glyphs instead.
+        let scale = bar.label_scale.clamp(thor_logic::LABEL_SCALE_FLOOR, 1.0);
+        let glyphs = thor_logic::label_width(label) * scale;
+        let clip = glyphs > room + 0.5;
+        if clip {
+            let rect = if align == 1 { [x - room * 0.5, y - 1.0, room, 18.0] } else { [x, y - 1.0, room, 18.0] };
+            gu.clip(Some(rect));
+        }
+        gu.companion_text_scaled(label, x, y, align, ink, scale);
+        if clip {
+            gu.clip(None);
+        }
     }
 
     fn draw_sheet(&mut self, gu: &mut GameUi, layout: &thor_logic::ScreenLayout) {
@@ -6207,7 +6241,13 @@ impl Model {
                 paint_pill(gu, *r, [0.78, 0.66, 0.38, 0.22]);
             }
             let y = r[1] + (r[3] - 16.0) * 0.5;
-            let ink = if !live { GREY } else if on { YELLOW } else { WHITE };
+            let ink = if !live {
+                GREY
+            } else if on {
+                YELLOW
+            } else {
+                WHITE
+            };
             gu.companion_text(thor_logic::tab_name(*id), r[0] + r[2] * 0.5, y, 1, ink);
             if pinned.contains(id) {
                 let s = (r[3] * 0.12).max(3.0);
@@ -7426,7 +7466,14 @@ impl Model {
         gu.companion_text_ink(&self.grid_text, at[0], at[1], 0, super::thor_map::MAP_INK);
     }
 
-    fn zoom_controls(&mut self, gu: &mut GameUi, placed: &thor_logic::MapLayout, span: f32, show_label: bool, note_y: f32) {
+    fn zoom_controls(
+        &mut self,
+        gu: &mut GameUi,
+        placed: &thor_logic::MapLayout,
+        span: f32,
+        show_label: bool,
+        note_y: f32,
+    ) {
         // Retail zoom is a factor of the whole map (fit = ×1, closest = ×4), not a raw pixel span.
         self.chip_hit(gu, placed.zoom[0], "−", Kind::Zoom(-1), false);
         self.chip_hit(gu, placed.zoom[1], "+", Kind::Zoom(1), false);
@@ -8849,11 +8896,12 @@ impl Model {
         }
         if in_rect(p, split.list) {
             // A list change in this batch (a filter key, the zone button) rebuilds before the hit.
-            // A plain tap keeps the rows that were painted, so a player walking in cannot retarget it.
+            // An empty fresh list is a real empty: the tap must not land on a row that was painted.
             if self.hits_stale && !matches!(self.press, Some(Kind::GmRow(_))) {
                 let fresh = self.pick_choices(w);
-                // A catalog or a world that is not here yet must not wipe the rows that were painted.
-                if !fresh.is_empty() || self.pick_rows.is_empty() {
+                if fresh.is_empty() {
+                    self.pick_rows.clear();
+                } else {
                     self.pick_rows = fresh;
                 }
             }
@@ -13354,15 +13402,7 @@ mod tests {
         let mut cfg = crate::config::Config::default();
         let mut span = 1.0;
         let t0 = std::time::Instant::now();
-        m.apply_at(
-            None,
-            &mut cfg,
-            &[Touch::Down { id: 0, pos: at, tool: 1 }],
-            sl.size,
-            screen,
-            &mut span,
-            t0,
-        );
+        m.apply_at(None, &mut cfg, &[Touch::Down { id: 0, pos: at, tool: 1 }], sl.size, screen, &mut span, t0);
         assert!(matches!(m.press, Some(Kind::SheetTab(1))), "the finger is on the gear cell");
         m.apply_at(
             None,
@@ -13395,22 +13435,42 @@ mod tests {
         m.map_pan = [0.0, 0.0];
         let edge = thor_logic::nav_edge(layout[1] as f32);
         let y0 = layout[1] as f32 - 4.0;
-        let y1 = y0 - edge;
         let mut cfg = crate::config::Config::default();
         let mut span = 1.0;
-        m.apply(
-            None,
-            &mut cfg,
-            &[
-                Touch::Down { id: 0, pos: [200.0, y0], tool: 1 },
-                Touch::Move { id: 0, pos: [200.0, y1] },
-            ],
-            layout,
-            layout,
-            &mut span,
-        );
+        let step = |m: &mut Model, y: f32, cfg: &mut crate::config::Config, span: &mut f32| {
+            m.apply(None, cfg, &[Touch::Move { id: 0, pos: [200.0, y] }], layout, layout, span);
+        };
+        m.apply(None, &mut cfg, &[Touch::Down { id: 0, pos: [200.0, y0], tool: 1 }], layout, layout, &mut span);
+        assert!(m.nav_shrunk);
+        assert_eq!(m.map_pan, [0.0, 0.0]);
+        // Several small moves. One of them is past the slide slop and short of the swipe threshold:
+        // that one used to pan the map before the bar opened.
+        for frac in [0.2_f32, 0.35, 0.44] {
+            step(&mut m, y0 - edge * frac, &mut cfg, &mut span);
+            assert!(m.nav_shrunk, "not yet a swipe at {frac}");
+            assert_eq!(m.map_pan, [0.0, 0.0], "held pan at {frac}");
+        }
+        step(&mut m, y0 - edge * 0.7, &mut cfg, &mut span);
         assert!(!m.nav_shrunk, "the swipe opens the bar");
         assert_eq!(m.map_pan, [0.0, 0.0], "the same gesture does not pan");
+    }
+
+    #[test]
+    fn a_downward_drag_from_the_bottom_edge_still_pans_the_map() {
+        let layout = [400u32, 400];
+        let mut m = Model::new();
+        m.tab = 0;
+        m.nav_shrunk = true;
+        m.map_pan = [0.0, 0.0];
+        let y0 = layout[1] as f32 - 4.0;
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        m.apply(None, &mut cfg, &[Touch::Down { id: 0, pos: [200.0, y0], tool: 1 }], layout, layout, &mut span);
+        m.apply(None, &mut cfg, &[Touch::Move { id: 0, pos: [200.0, y0 + 6.0] }], layout, layout, &mut span);
+        assert_eq!(m.map_pan, [0.0, 0.0], "inside the slop is still undecided");
+        m.apply(None, &mut cfg, &[Touch::Move { id: 0, pos: [200.0, y0 + 20.0] }], layout, layout, &mut span);
+        assert!(m.nav_shrunk, "down is not the opening swipe");
+        assert!(m.map_pan[1].abs() > 1.0, "once it is a drag, the map pans");
     }
 
     #[test]
@@ -13450,19 +13510,26 @@ mod tests {
         let sl = thor_logic::screen_for(screen, density, m.shown());
         let page = m.view_for(&sl);
         let split = thor_logic::picker_split(page.body, page.target, page.gap, false);
-        let p = [split.list[0] + 8.0, split.list[1] + page.target.min(split.list[3]) * 0.25];
-        let hit = m.fresh_hit(p, screen, None);
-        assert!(matches!(hit, Some(Kind::GmRow(0))), "the painted row at {p:?}");
         let full = thor_logic::picker_split(sl.body, sl.target, sl.gap, false);
-        let shifted = [full.list[0] + 8.0, (full.list[1] + page.target + sl.target).min(full.list[1] + full.list[3] - 1.0)];
+        // Back sits higher once the page stops above the bar. Row 0 does not, so the old test passed
+        // on a layout that ignored the bar.
+        assert!(split.back[1] + 1.0 < full.back[1], "the footer moves with the page");
+        let p = [split.back[0] + 4.0, split.back[1] + split.back[3] * 0.5];
+        let hit = m.fresh_hit(p, screen, None);
+        assert!(matches!(hit, Some(Kind::GmBack)), "the footer on the page above the bar");
         m.hits_stale = true;
+        let low = [full.back[0] + 4.0, full.back[1] + full.back[3] * 0.5];
+        let miss = m.fresh_hit(low, screen, None);
+        assert!(!matches!(miss, Some(Kind::GmBack)), "the full-panel footer is not this page");
         m.pick_rows.push(PickChoice {
             label: "A".into(),
             nm: false,
             act: PickAct::Name { bring: false, name: "A".into() },
         });
-        let miss = m.fresh_hit(shifted, screen, None);
-        assert!(!matches!(miss, Some(Kind::GmRow(0))), "below the painted row");
+        m.hits_stale = true;
+        let row = [split.list[0] + 8.0, split.list[1] + 4.0];
+        let none = m.fresh_hit(row, screen, None);
+        assert!(!matches!(none, Some(Kind::GmRow(_))), "an empty fresh list is not the painted row");
     }
 
     #[test]
@@ -13480,6 +13547,20 @@ mod tests {
         m.server_menu = false;
         assert!(m.system_back(None));
         assert!(!m.nav_sheet);
+        m.server_menu = true;
+        m.cancel_was = false;
+        m.cancel_eaten = false;
+        assert!(!m.eat_cancel(true, None), "B reaches the game when the sheet is closed");
+        assert!(!m.blocks_pad_cancel());
+        assert!(!m.system_back(None), "Back reaches the old path when the sheet is closed");
+        m.nav_sheet = true;
+        m.server_menu = false;
+        m.cancel_was = false;
+        assert!(m.eat_cancel(true, None), "B closes the sheet");
+        assert!(!m.nav_sheet);
+        assert!(m.blocks_pad_cancel(), "mods do not see a fresh B while it is still held");
+        assert!(!m.eat_cancel(false, None), "the release is not a press to strip");
+        assert!(!m.blocks_pad_cancel());
     }
 
     #[test]
