@@ -39,6 +39,12 @@ impl Combo {
 pub enum Wid {
     Tab(u8),
     Menu,
+    /// The floating bar's More button.
+    NavMore,
+    /// Shrink, or the corner button that expands the bar.
+    NavShrink,
+    /// The More sheet's close button.
+    NavClose,
     Zoom(u8),
     Filter(u8),
     /// The Map tab's Auto Wide Scan button.
@@ -149,6 +155,8 @@ pub enum Cmd {
     Scroll(f32, f32),
     /// L1 / R1 on a chat channel. All's L1 and Battle's R1 are `Tab`, so the shoulders can leave Chat.
     Channel(i8),
+    /// R3, while Select is not held. Folds or opens the floating bar.
+    Fold,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -223,6 +231,12 @@ pub struct FocusIn {
     pub prompt: usize,
     /// Scroll of that menu, in layout px.
     pub prompt_scroll: f32,
+    /// Pinned tabs on the floating bar, and how many of `nav_pins` count.
+    pub nav_pins: [u8; 5],
+    pub nav_n: u8,
+    pub nav_shrunk: bool,
+    /// The More sheet covers the page.
+    pub nav_sheet: bool,
 }
 
 impl Default for FocusIn {
@@ -267,6 +281,10 @@ impl Default for FocusIn {
             picker_rows: 0,
             prompt: 0,
             prompt_scroll: 0.0,
+            nav_pins: thor_logic::DEFAULT_NAV_PINS,
+            nav_n: 5,
+            nav_shrunk: false,
+            nav_sheet: false,
         }
     }
 }
@@ -704,6 +722,10 @@ pub fn commands(
     if edge(3) {
         out.push(Cmd::Activate);
     }
+    // R3 folds the bar. Select+R3 is the chord that leaves the companion, so R3 with Select held is not this.
+    if edge(13) && !down(15) {
+        out.push(Cmd::Fold);
+    }
     if tab == 4 {
         if edge(1) {
             out.push(Cmd::Backspace);
@@ -949,28 +971,27 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         push(&mut out, Wid::PromptBack, split.back);
         return out;
     }
-    let frame = thor_logic::bars_shown(
-        layout,
-        thor_logic::Shown {
-            gm: page.gm_tab,
-            time: page.time_tab,
-            progress: page.progress_tab,
-            treasure: page.treasure_tab,
-            bestiary: page.bestiary_tab,
-        },
-    );
-    if let Some(r) = frame.menu_button {
-        push(&mut out, Wid::Menu, r);
-    }
-    if page.menu_open && layout.menu {
-        for (id, r) in frame.visible_menu(page.menu_scroll) {
-            push(&mut out, Wid::Tab(id), r);
+    let shown = thor_logic::Shown {
+        gm: page.gm_tab,
+        time: page.time_tab,
+        progress: page.progress_tab,
+        treasure: page.treasure_tab,
+        bestiary: page.bestiary_tab,
+    };
+    if page.nav_sheet {
+        let (ids, n) = thor_logic::sheet_ids(shown);
+        let sheet = thor_logic::nav_sheet(layout, &ids, n);
+        for (id, r) in sheet.cells.iter().take(sheet.n as usize) {
+            push(&mut out, Wid::Tab(*id), *r);
         }
+        push(&mut out, Wid::NavClose, sheet.close);
         return out;
     }
-    for (id, r) in &frame.tabs {
-        push(&mut out, Wid::Tab(*id), *r);
-    }
+    // Page controls stop at the bar, so the stick can move down onto it.
+    let mut layout = *layout;
+    let (pins, pin_n) = thor_logic::visible_pins(&page.nav_pins, page.nav_n, shown);
+    let bar = thor_logic::nav_geom(&layout, &pins, pin_n, page.nav_shrunk, 4);
+    layout.body[3] = (bar.pill[1] - layout.body[1]).max(layout.target).min(layout.body[3]);
     if page.help {
         let card = thor_logic::help_frame(layout.body, layout.target, page.help_rows.max(1));
         let bh = layout.target.min(card[3]).max(1.0);
@@ -985,18 +1006,19 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
                 push(&mut out, Wid::Page(1), [next_x, by, bw, close_h]);
             }
         }
+        push_nav(&mut out, &layout, page, shown, &pins, pin_n);
         return out;
     }
     match page.tab {
-        0 => map_widgets(&mut out, layout),
-        1 => gear_widgets(&mut out, layout, page),
-        2 => party_widgets(&mut out, layout, page),
-        3 => item_widgets(&mut out, layout, page),
-        4 => key_widgets(&mut out, layout, page),
-        5 => wiki_widgets(&mut out, layout, page),
-        thor_logic::CHAT_TAB => chat_widgets(&mut out, layout, page),
-        thor_logic::GM_TAB => gm_widgets(&mut out, layout, page),
-        thor_logic::CAMPS_TAB => camp_widgets(&mut out, layout, page, spots),
+        0 => map_widgets(&mut out, &layout),
+        1 => gear_widgets(&mut out, &layout, page),
+        2 => party_widgets(&mut out, &layout, page),
+        3 => item_widgets(&mut out, &layout, page),
+        4 => key_widgets(&mut out, &layout, page),
+        5 => wiki_widgets(&mut out, &layout, page),
+        thor_logic::CHAT_TAB => chat_widgets(&mut out, &layout, page),
+        thor_logic::GM_TAB => gm_widgets(&mut out, &layout, page),
+        thor_logic::CAMPS_TAB => camp_widgets(&mut out, &layout, page, spots),
         thor_logic::TIME_TAB => push(&mut out, Wid::List, layout.body),
         thor_logic::PROGRESS_TAB => push(&mut out, Wid::List, layout.body),
         thor_logic::TREASURE_TAB => {
@@ -1016,7 +1038,32 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         thor_logic::CROSSBAR_TAB => push(&mut out, Wid::List, layout.body),
         _ => {}
     }
+    push_nav(&mut out, &layout, page, shown, &pins, pin_n);
     out
+}
+
+fn push_nav(
+    out: &mut Vec<Widget>,
+    layout: &ScreenLayout,
+    page: &FocusIn,
+    shown: thor_logic::Shown,
+    pins: &[u8],
+    pin_n: u8,
+) {
+    let _ = shown;
+    let chars = thor_logic::tab_name(page.tab).chars().count().min(12) as u8;
+    // The bar is placed on the full panel. `layout` here may already be the shortened page.
+    let full = ScreenLayout { body: [0.0, 0.0, layout.size[0] as f32, layout.size[1] as f32], ..*layout };
+    let bar = thor_logic::nav_geom(&full, pins, pin_n, page.nav_shrunk, chars);
+    if bar.shrunk {
+        push(out, Wid::NavShrink, bar.pill);
+        return;
+    }
+    for (id, r) in bar.pins.iter().take(bar.pin_n as usize) {
+        push(out, Wid::Tab(*id), *r);
+    }
+    push(out, Wid::NavMore, bar.more);
+    push(out, Wid::NavShrink, bar.shrink);
 }
 
 fn gm_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
@@ -1048,7 +1095,10 @@ fn camp_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn, sp
 }
 
 fn map_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout) {
-    let m = thor_logic::map_layout(layout);
+    // Controls are placed on the full panel. `layout` may already stop at the bar, and that
+    // shorter body would shrink the chips away from where they are painted.
+    let full = ScreenLayout { body: [0.0, 0.0, layout.size[0] as f32, layout.size[1] as f32], ..*layout };
+    let m = thor_logic::map_layout(&full);
     push(out, Wid::Zoom(0), m.zoom[0]);
     push(out, Wid::Zoom(1), m.zoom[1]);
     for (i, r) in m.filters.iter().enumerate() {
@@ -1063,7 +1113,12 @@ fn map_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout) {
         push(out, Wid::MapClear, m.clear);
     }
     push(out, Wid::AutoScan, m.scan);
-    push(out, Wid::Map, m.map);
+    let stack = m.names[1].max(m.scan[1]) + m.names[3];
+    let top = stack + layout.gap;
+    let bot = layout.body[1] + layout.body[3];
+    if bot > top + 8.0 {
+        push(out, Wid::Map, [m.map[0], top, m.map[2], bot - top]);
+    }
 }
 
 fn gear_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
@@ -1295,7 +1350,11 @@ mod tests {
         for density in [2.0_f32, 2.5, 3.0] {
             for px in sizes() {
                 let layout = thor_logic::screen_layout(px, density);
-                let list = thor_logic::items_layout(&layout, 1).list;
+                // The list stops at the bar, the same body `widgets` gives the item page.
+                let mut laid = layout;
+                let bar = thor_logic::nav_geom(&layout, &thor_logic::DEFAULT_NAV_PINS, 5, false, 4);
+                laid.body[3] = (bar.pill[1] - laid.body[1]).max(layout.target).min(laid.body[3]);
+                let list = thor_logic::items_layout(&laid, 1).list;
                 let row_h = layout.target;
                 if list[3] < row_h * 0.5 {
                     continue;
@@ -1362,12 +1421,11 @@ mod tests {
                         assert_moves_forward(&ws, &format!("chat {px:?} d={density}"));
                     }
                 }
-                if layout.menu {
-                    let page = FocusIn { menu_open: true, ..FocusIn::default() };
-                    let ws = widgets(&layout, &page);
-                    assert!(ws.len() > 1, "menu rows {px:?} d={density}");
-                    assert!(connected(&ws), "menu graph {px:?} d={density}");
-                }
+                let sheet = FocusIn { nav_sheet: true, ..FocusIn::default() };
+                let ws = widgets(&layout, &sheet);
+                assert!(ws.len() > 1, "sheet cells {px:?} d={density}");
+                assert!(connected(&ws), "sheet graph {px:?} d={density}");
+                assert!(ws.iter().any(|w| w.id == Wid::NavClose));
             }
         }
     }
@@ -1444,24 +1502,23 @@ mod tests {
         assert!(!layout.menu);
         let ws = widgets(&layout, &FocusIn::default());
         let at = |id: Wid| ws.iter().position(|w| w.id == id).unwrap();
-        assert_eq!(ws[step(&ws, at(Wid::Tab(0)), Dir::Right).unwrap()].id, Wid::Tab(1));
-        assert_eq!(ws[step(&ws, at(Wid::Tab(1)), Dir::Left).unwrap()].id, Wid::Tab(0));
-        assert!(step(&ws, at(Wid::Tab(3)), Dir::Right).is_none(), "the last top tab does not wrap");
-        assert_eq!(ws[step(&ws, at(Wid::Tab(4)), Dir::Right).unwrap()].id, Wid::Tab(7));
-        assert_eq!(ws[step(&ws, at(Wid::Tab(7)), Dir::Right).unwrap()].id, Wid::Tab(5));
-        assert_eq!(ws[step(&ws, at(Wid::Tab(5)), Dir::Right).unwrap()].id, Wid::Tab(6));
-        #[cfg(feature = "dev-tools")]
-        {
-            assert_eq!(ws[step(&ws, at(Wid::Tab(6)), Dir::Right).unwrap()].id, Wid::Tab(8));
-            assert_eq!(ws[step(&ws, at(Wid::Tab(8)), Dir::Right).unwrap()].id, Wid::Tab(9));
-        }
-        #[cfg(not(feature = "dev-tools"))]
-        assert_eq!(ws[step(&ws, at(Wid::Tab(6)), Dir::Right).unwrap()].id, Wid::Tab(9));
-        assert_eq!(ws[step(&ws, at(Wid::Tab(9)), Dir::Right).unwrap()].id, Wid::Tab(10));
-        assert_eq!(ws[step(&ws, at(Wid::Tab(10)), Dir::Right).unwrap()].id, Wid::Tab(11));
-        assert_eq!(ws[step(&ws, at(Wid::Tab(11)), Dir::Right).unwrap()].id, Wid::Tab(12));
-        assert_eq!(ws[step(&ws, at(Wid::Tab(12)), Dir::Right).unwrap()].id, Wid::Tab(13));
-        assert!(step(&ws, at(Wid::Tab(13)), Dir::Right).is_none(), "the last bottom tab does not wrap");
+        // Default pins: Map, Chat, Party, Progress, Crossbar, then More and shrink.
+        assert_eq!(ws[step(&ws, at(Wid::Tab(0)), Dir::Right).unwrap()].id, Wid::Tab(thor_logic::CHAT_TAB));
+        assert_eq!(ws[step(&ws, at(Wid::Tab(thor_logic::CHAT_TAB)), Dir::Right).unwrap()].id, Wid::Tab(2));
+        assert_eq!(ws[step(&ws, at(Wid::Tab(2)), Dir::Right).unwrap()].id, Wid::Tab(thor_logic::PROGRESS_TAB));
+        assert_eq!(
+            ws[step(&ws, at(Wid::Tab(thor_logic::PROGRESS_TAB)), Dir::Right).unwrap()].id,
+            Wid::Tab(thor_logic::CROSSBAR_TAB)
+        );
+        assert_eq!(ws[step(&ws, at(Wid::Tab(thor_logic::CROSSBAR_TAB)), Dir::Right).unwrap()].id, Wid::NavMore);
+        assert_eq!(ws[step(&ws, at(Wid::NavMore), Dir::Right).unwrap()].id, Wid::NavShrink);
+        assert_eq!(ws[step(&ws, at(Wid::NavShrink), Dir::Left).unwrap()].id, Wid::NavMore);
+        let l1 = commands(&[8], &[], [0.0; 6], &mut Hold::fresh(), 0, 0, false, 16);
+        assert!(l1.iter().any(|c| *c == Cmd::Tab(-1)), "L1 still steps tabs, pinned or not");
+        let fold = commands(&[13], &[], [0.0; 6], &mut Hold::fresh(), 0, 0, false, 16);
+        assert!(fold.iter().any(|c| *c == Cmd::Fold), "R3 folds the bar");
+        let chord = commands(&[13, 15], &[], [0.0; 6], &mut Hold::fresh(), 0, 0, false, 16);
+        assert!(!chord.iter().any(|c| *c == Cmd::Fold), "Select+R3 stays the focus chord");
     }
 
     #[test]
