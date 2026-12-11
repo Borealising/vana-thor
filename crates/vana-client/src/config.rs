@@ -388,6 +388,11 @@ pub struct RestModel {
     pub period: f32,
 }
 
+/// Map, Chat, Party, Progress, Crossbar. Used when a config has no pin row yet.
+fn default_nav_pins() -> Vec<u8> {
+    vec![0, 7, 2, 10, 13]
+}
+
 /// serde default for options that stay on when an older config has no field for them.
 fn default_on() -> bool {
     true
@@ -677,6 +682,13 @@ pub struct Config {
     /// vana-thor: the one-time Android frame-limit change (300 -> 60) has run. A limit picked after it stays.
     #[serde(default)]
     pub thor_fps_migrated: bool,
+    /// Tabs pinned on the companion's floating bar, at most five. Missing key: Map, Chat, Party, Progress, Crossbar.
+    /// An empty list is a bar with only More and the shrink button.
+    #[serde(default = "default_nav_pins")]
+    pub thor_nav_pins: Vec<u8>,
+    /// The floating bar is folded to the corner button.
+    #[serde(default)]
+    pub thor_nav_shrunk: bool,
     /// Companion keyboard: `/` commands the owner pinned, newest first.
     /// An empty row that is not marked ready is filled with the built-in set once.
     /// Saved pins stay in front; missing defaults are appended after them.
@@ -1236,6 +1248,8 @@ impl Default for Config {
             thor_bestiary_tab: true,
             thor_crossbar_top: true,
             thor_fps_migrated: true,
+            thor_nav_pins: default_nav_pins(),
+            thor_nav_shrunk: false,
             thor_pins: Vec::new(),
             thor_pins_ready: false,
             thor_quick_prior: false,
@@ -2067,6 +2081,24 @@ mod tests {
         assert!(on.thor_gm_tab);
         let back: Config = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
         assert!(back.thor_gm_tab);
+    }
+
+    /// A config from before the floating bar loads the five default pins, expanded. An empty row stays empty.
+    #[test]
+    fn nav_pins_default_when_missing_and_round_trip() {
+        assert_eq!(Config::default().thor_nav_pins, vec![0, 7, 2, 10, 13]);
+        assert!(!Config::default().thor_nav_shrunk);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.thor_nav_pins, vec![0, 7, 2, 10, 13]);
+        assert!(!old.thor_nav_shrunk);
+        let saved: Config = serde_json::from_str(r#"{"thor_nav_pins":[0,1],"thor_nav_shrunk":true}"#).unwrap();
+        assert_eq!(saved.thor_nav_pins, vec![0, 1]);
+        assert!(saved.thor_nav_shrunk);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(back.thor_nav_pins, vec![0, 1]);
+        assert!(back.thor_nav_shrunk);
+        let empty: Config = serde_json::from_str(r#"{"thor_nav_pins":[]}"#).unwrap();
+        assert!(empty.thor_nav_pins.is_empty());
     }
 
     /// The Time tab is on unless the setting says off, including a config saved before the field existed.

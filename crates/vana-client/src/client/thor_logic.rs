@@ -131,8 +131,8 @@ pub enum KeyId {
 }
 
 /// Layout for one second-display size. Coordinates are layout units; `scale` is device pixels per unit.
-/// Tabs frame the panel (top and bottom). A side rail is allowed only on a wide landscape panel.
-/// A panel too small for two thumb-high bars falls back to one Menu button.
+/// The page is the whole panel. Navigation is a floating bar drawn over it.
+/// A side rail is allowed only on a wide landscape panel.
 #[derive(Clone, Copy, Debug)]
 pub struct ScreenLayout {
     /// Device pixels per layout unit. The layout test checks `scale * target` against 7 mm.
@@ -145,13 +145,13 @@ pub struct ScreenLayout {
     pub gap: f32,
     /// Preferred key width, about 8 mm, still at least `target` when the row has room.
     pub key: f32,
-    /// Top bar, full width, one target tall.
+    /// Unused. The old top tab row. Height 0: the page is the whole panel.
     #[allow(dead_code)]
     pub top: [f32; 4],
-    /// Bottom bar. Height 0 in the menu fallback (there is no second bar).
+    /// Unused. The old bottom tab row. Height 0.
     #[allow(dead_code)]
     pub bottom: [f32; 4],
-    /// Middle rectangle between the bars. Pages fill this.
+    /// The whole panel. Pages fill this. The floating bar is drawn over the bottom edge.
     pub body: [f32; 4],
     /// Height of the top bar.
     #[allow(dead_code)]
@@ -160,7 +160,7 @@ pub struct ScreenLayout {
     pub portrait: bool,
     /// A side rail fits: landscape, not the menu fallback, and wide enough for a rail plus content.
     pub rails: bool,
-    /// One Menu button. The tabs are columns inside `body` (scrolled if they still will not fit).
+    /// Always false. The old menu fallback is the More sheet on the floating bar.
     pub menu: bool,
 }
 
@@ -171,9 +171,10 @@ pub fn screen_layout(px: [u32; 2], density: f32) -> ScreenLayout {
     screen_for(px, density, Shown { gm: true, time: true, progress: true, treasure: true, bestiary: true })
 }
 
-/// [`screen_layout`] for the tabs that are actually in the row. The menu fallback's width check
-/// uses that count, so hiding GM, Time and Progress can keep the tab bar.
+/// [`screen_layout`] for one panel. `shown` no longer changes the page rectangle: every tab lives
+/// in the More sheet, and the page is always the whole panel.
 pub fn screen_for(px: [u32; 2], density: f32, shown: Shown) -> ScreenLayout {
+    let _ = shown;
     let density = if density.is_finite() && density >= 0.5 { density } else { 1.0 };
     let (pw, ph) = (px[0].max(1) as f32, px[1].max(1) as f32);
     let text_px = mm_to_px(TEXT_MM, density).max(12.0);
@@ -183,20 +184,13 @@ pub fn screen_for(px: [u32; 2], density: f32, shown: Shown) -> ScreenLayout {
     let size = [(pw / scale).round().max(1.0) as u32, (ph / scale).round().max(1.0) as u32];
     let (lw, lh) = (size[0] as f32, size[1] as f32);
     let portrait = ph > pw + 1.0;
-    // Two bars of `target` leave a page only when the panel is at least four targets tall, and the
-    // tabs of the fuller bar that are actually showing are each at least a target wide. Otherwise
-    // one Menu button, and the list fits in the page.
-    let per_bar = TOP_TABS.len().max(bottom_shown(shown).len()) as f32;
-    let menu = lh < target * 4.0 || lw < target * per_bar;
-    let top = [0.0, 0.0, lw, target];
-    let (bottom, body) = if menu {
-        ([0.0, lh, lw, 0.0], [0.0, target, lw, (lh - target).max(1.0)])
-    } else {
-        ([0.0, lh - target, lw, target], [0.0, target, lw, (lh - target * 2.0).max(1.0)])
-    };
+    let menu = false;
+    let top = [0.0, 0.0, lw, 0.0];
+    let bottom = [0.0, lh, lw, 0.0];
+    let body = [0.0, 0.0, lw, lh.max(1.0)];
     let gap = (5.0 / scale).clamp(4.0 / scale, 6.0 / scale);
     let key = (mm_to_px(8.0, density) / scale).max(target);
-    let rails = !portrait && !menu && lw >= target * 10.0;
+    let rails = !portrait && lw >= target * 10.0;
     ScreenLayout { scale, size, target, gap, key, top, bottom, body, tab_h: target, portrait, rails, menu }
 }
 
@@ -314,8 +308,11 @@ pub fn bars_shown(layout: &ScreenLayout, shown: Shown) -> Bars {
 }
 
 /// Map controls and the rectangle the map picture fills.
+#[derive(Clone, Copy, Debug)]
 pub struct MapLayout {
     pub zoom: [[f32; 4]; 2],
+    /// The zoom factor, a light chip beside − and +. Not a button.
+    pub level: [f32; 4],
     pub filters: [[f32; 4]; 4],
     /// Names on or off, beside the filters.
     pub names: [f32; 4],
@@ -331,77 +328,316 @@ pub struct MapLayout {
 
 pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
     let t = layout.target;
-    let g = layout.gap;
+    let g = layout.gap.max(2.0);
     let body = layout.body;
-    let rail_w = t * 2.0 + g;
-    // Zoom, two filter rows, Names and Pins, Draw and Clear, then Wide Scan.
-    let controls_h = t + g + 5.0 * (t + g);
-    if layout.rails && body[2] >= rail_w + t * 4.0 && body[3] >= controls_h {
-        let rail = [body[0], body[1], rail_w, body[3]];
-        let zoom = [[rail[0], rail[1], t, t], [rail[0] + t + g, rail[1], t, t]];
-        let mut filters = [[0.0; 4]; 4];
-        for i in 0..4 {
-            let col = i % 2;
-            let row = i / 2;
-            filters[i] = [rail[0] + col as f32 * (t + g), rail[1] + t + g + row as f32 * (t + g), t, t];
-        }
-        let names = [rail[0], rail[1] + 3.0 * (t + g), t, t];
-        let pins = [rail[0] + t + g, rail[1] + 3.0 * (t + g), t, t];
-        let draw = [rail[0], rail[1] + 4.0 * (t + g), t, t];
-        let clear = [rail[0] + t + g, rail[1] + 4.0 * (t + g), t, t];
-        let scan = [rail[0], rail[1] + 5.0 * (t + g), rail_w, t];
-        let map = [body[0] + rail_w, body[1], (body[2] - rail_w).max(1.0), body[3]];
-        return MapLayout { zoom, filters, names, pins, draw, clear, scan, map };
-    }
-    let mut zoom = [[body[0], body[1], t, t], [body[0] + t + g, body[1], t, t]];
+    // The picture is the whole page. Controls float at the top-left and do not take a column.
+    let map = body;
+    let m = g.max(4.0);
+    let avail = (body[2] - m * 2.0).max(t);
+    let room = (body[3] - m * 2.0).max(t);
+    // Four rows: zoom, filters, scan, then Names / Pins / Draw / Clear. Shrink only when the panel is short.
+    let cell = ((room - 3.0 * g) / 4.0).clamp(8.0, t);
+    let x0 = body[0] + m;
+    let mut y = body[1] + m;
+    let zoom = [[x0, y, cell, cell], [x0 + cell + g, y, cell, cell]];
+    let level_x = x0 + 2.0 * (cell + g);
+    let level_w = (cell * 2.2).min((x0 + avail - level_x).max(cell * 0.8));
+    let level = [level_x, y, level_w, cell];
+    y += cell + g;
+    let chip_w = ((avail - 3.0 * g) / 4.0).clamp(cell, cell * 1.8);
     let mut filters = [[0.0; 4]; 4];
-    let mut x = body[0] + (t + g) * 2.0 + t;
-    let mut y = body[1];
-    let mut rows = 1u32;
     for i in 0..4 {
-        if x + t > body[0] + body[2] && x > body[0] {
-            x = body[0];
-            y += t + g;
-            rows += 1;
+        filters[i] = [x0 + i as f32 * (chip_w + g), y, chip_w, cell];
+    }
+    y += cell + g;
+    let scan = [x0, y, (cell * 2.6).min(avail), cell];
+    y += cell + g;
+    let names = [x0, y, cell, cell];
+    let pins = [x0 + cell + g, y, cell, cell];
+    let draw_x = x0 + 2.0 * (cell + g);
+    let clear_x = x0 + 3.0 * (cell + g);
+    let fits = |x: f32| x + cell <= body[0] + body[2] + 0.6;
+    let draw = if fits(draw_x) { [draw_x, y, cell, cell] } else { [0.0; 4] };
+    let clear = if fits(clear_x) { [clear_x, y, cell, cell] } else { [0.0; 4] };
+    MapLayout { zoom, level, filters, names, pins, draw, clear, scan, map }
+}
+
+/// How many tabs the floating bar holds. A sixth pin is refused.
+pub const NAV_PIN_MAX: usize = 5;
+/// Map, Chat, Party, Progress, Crossbar.
+pub const DEFAULT_NAV_PINS: [u8; 5] = [0, CHAT_TAB, 2, PROGRESS_TAB, CROSSBAR_TAB];
+
+/// Shown when a sixth pin is refused.
+pub const NAV_PIN_FULL: &str = "Five tabs are pinned";
+
+/// The companion's name for a tab. Camps is blank outside a dev build, and that tab is not listed.
+pub fn tab_name(id: u8) -> &'static str {
+    match id {
+        0 => "Map",
+        1 => "Gear",
+        2 => "Party",
+        3 => "Items",
+        4 => "Keyboard",
+        5 => "Wiki",
+        GM_TAB => "GM",
+        CHAT_TAB => "Chat",
+        CAMPS_TAB => {
+            #[cfg(feature = "dev-tools")]
+            {
+                "Camps"
+            }
+            #[cfg(not(feature = "dev-tools"))]
+            {
+                ""
+            }
         }
-        filters[i] = [x, y, t, t];
-        x += t + g;
+        TIME_TAB => "Time",
+        PROGRESS_TAB => "Progress",
+        TREASURE_TAB => "Treasure",
+        BESTIARY_TAB => "Bestiary",
+        CROSSBAR_TAB => "Crossbar",
+        _ => "",
     }
-    if x + t > body[0] + body[2] && x > body[0] {
-        x = body[0];
-        y += t + g;
-        rows += 1;
+}
+
+/// `14 px` at 1240×1080, in layout units, scaled with the panel. The same factor scales the 48 px floor.
+pub fn nav_factor(layout: &ScreenLayout) -> f32 {
+    let lw = layout.size[0] as f32;
+    let lh = layout.size[1] as f32;
+    (lw / 1240.0).min(lh / 1080.0).clamp(0.2, 4.0)
+}
+
+fn nav_metrics(layout: &ScreenLayout) -> (f32, f32) {
+    let f = nav_factor(layout);
+    let margin = 14.0 * f;
+    let h = layout.target.max(48.0 * f);
+    (margin, h)
+}
+
+/// How tall a swipe from the bottom edge has to be before a shrunk bar opens. Layout units.
+pub fn nav_edge(layout_h: f32) -> f32 {
+    (layout_h * (48.0 + 14.0) / 1080.0).max(16.0)
+}
+
+/// The floating bar. `pins` is the saved row; only the first `pin_n` count. `label_chars` sizes the shrunk button.
+#[derive(Clone, Copy, Debug)]
+pub struct NavGeom {
+    pub pill: [f32; 4],
+    pub pins: [(u8, [f32; 4]); 5],
+    pub pin_n: u8,
+    pub more: [f32; 4],
+    pub divider: [f32; 4],
+    pub shrink: [f32; 4],
+    pub shrunk: bool,
+    /// From the top of the control to the bottom of the panel. Lists pad their scroll by this.
+    pub occlude: f32,
+}
+
+pub fn nav_geom(layout: &ScreenLayout, pins: &[u8], pin_n: u8, shrunk: bool, label_chars: u8) -> NavGeom {
+    let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
+    let (margin, mut h) = nav_metrics(layout);
+    if h + margin > lh {
+        h = (lh - margin).max(8.0);
     }
-    let names = [x, y, t, t];
-    x += t + g;
-    let scan_w = t * 2.0 + g;
-    if x + scan_w > body[0] + body[2] && x > body[0] {
-        x = body[0];
-        y += t + g;
-        rows += 1;
+    let y = (lh - margin - h).max(0.0);
+    let occlude = (lh - y).max(0.0);
+    if shrunk {
+        let chars = label_chars.max(3) as f32;
+        let w = (h * 0.62 * chars + h * 0.9).clamp(h * 2.2, (lw - margin * 2.0).max(h));
+        let x = (lw - margin - w).max(0.0);
+        let pill = [x, y, w.min((lw - x).max(1.0)), h];
+        return NavGeom {
+            pill,
+            pins: [(0, [0.0; 4]); 5],
+            pin_n: 0,
+            more: [0.0; 4],
+            divider: [0.0; 4],
+            shrink: pill,
+            shrunk: true,
+            occlude,
+        };
     }
-    let scan = [x, y, scan_w.min(body[2]), t];
-    let used = rows as f32 * t + rows.saturating_sub(1) as f32 * g;
-    // The zoom pair stays on the first row. A wrapped filter row is below it.
-    if rows > 1 {
-        zoom[0][1] = body[1];
-        zoom[1][1] = body[1];
+    let n = (pin_n as usize).min(NAV_PIN_MAX).min(pins.len());
+    let slots = n as f32 + 2.0;
+    let gap = layout.gap.max(2.0);
+    let div_w = (h * 0.08).max(2.0);
+    let inset = (h * 0.12).max(2.0);
+    let max_w = (lw - margin * 2.0).max(h * 2.0);
+    let slot = h;
+    let natural = inset * 2.0 + slots * slot + (slots - 1.0).max(0.0) * gap + div_w;
+    let w = natural.min(max_w);
+    let slot_w = ((w - inset * 2.0 - div_w - (slots - 1.0).max(0.0) * gap) / slots).max(8.0);
+    let w = inset * 2.0 + slots * slot_w + (slots - 1.0).max(0.0) * gap + div_w;
+    let x = ((lw - w) * 0.5).max(0.0);
+    let pill = [x, y, w.min((lw - x).max(1.0)), h];
+    let mut out = [(0u8, [0.0f32; 4]); 5];
+    let mut cx = x + inset;
+    for i in 0..n {
+        out[i] = (pins[i], [cx, y, slot_w, h]);
+        cx += slot_w + gap;
     }
-    // The gap between the zoom pair and the first filter is one target wide. Pins sits there, so a short
-    // page does not grow a row and push the picture off the panel.
-    let pins = [body[0] + (t + g) * 2.0, body[1], t, t];
-    // Draw and Clear take the next row only while the picture keeps a sliver. Otherwise the pins list has them.
-    let mut draw = [0.0; 4];
-    let mut clear = [0.0; 4];
-    let mut map_y = body[1] + used;
-    if map_y + t + 8.0 <= body[1] + body[3] {
-        draw = [body[0], map_y, t, t];
-        clear = [body[0] + t + g, map_y, t, t];
-        map_y += t + g;
+    let more = [cx, y, slot_w, h];
+    cx += slot_w + gap * 0.35;
+    let divider = [cx, y + h * 0.22, div_w, h * 0.56];
+    cx += div_w + gap * 0.35;
+    let shrink = [cx, y, slot_w, h];
+    NavGeom { pill, pins: out, pin_n: n as u8, more, divider, shrink, shrunk: false, occlude }
+}
+
+/// The More sheet: a title, a close button, and a 4-column grid.
+#[derive(Clone, Copy, Debug)]
+pub struct SheetGeom {
+    pub panel: [f32; 4],
+    pub close: [f32; 4],
+    pub cells: [(u8, [f32; 4]); 14],
+    pub n: u8,
+}
+
+/// Every tab this build shows, in index order. No allocation.
+pub fn sheet_ids(shown: Shown) -> ([u8; 14], u8) {
+    let mut out = [0u8; 14];
+    let mut n = 0u8;
+    for id in 0..TAB_COUNT as u8 {
+        if tab_shown(id, shown) && (n as usize) < out.len() {
+            out[n as usize] = id;
+            n += 1;
+        }
     }
-    let map_h = (body[1] + body[3] - map_y).max(0.0);
-    let map = [body[0], map_y.min(body[1] + body[3]), body[2], map_h];
-    MapLayout { zoom, filters, names, pins, draw, clear, scan, map }
+    (out, n)
+}
+
+pub fn nav_sheet(layout: &ScreenLayout, ids: &[u8], n: u8) -> SheetGeom {
+    let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
+    let (margin, h) = nav_metrics(layout);
+    let cols = 4u32;
+    let n = (n as usize).min(14).min(ids.len());
+    let rows = (n as u32).div_ceil(cols).max(1);
+    let gap = layout.gap.max(2.0);
+    let panel_w = (lw - margin * 2.0).max(1.0);
+    let cell_w = ((panel_w - gap * (cols as f32 + 1.0)) / cols as f32).max(8.0);
+    let title_h = h;
+    let room = (lh - margin).max(title_h + h);
+    let rows_room = (room - title_h - gap - margin).max(h);
+    let cell_h = ((rows_room - rows.saturating_sub(1) as f32 * gap) / rows as f32).clamp(8.0, h);
+    let panel_h = (title_h + gap + rows as f32 * cell_h + rows.saturating_sub(1) as f32 * gap + margin).min(lh);
+    let x = ((lw - panel_w) * 0.5).max(0.0);
+    let y = (lh - panel_h).max(0.0);
+    let panel = [x, y, panel_w.min(lw - x), panel_h];
+    let close_s = title_h.min(h);
+    let close = [(x + panel_w - close_s - gap).max(x), y + gap * 0.5, close_s, (title_h - gap).max(8.0)];
+    let mut cells = [(0u8, [0.0f32; 4]); 14];
+    let grid_y = y + title_h + gap * 0.5;
+    for i in 0..n {
+        let col = (i as u32 % cols) as f32;
+        let row = (i as u32 / cols) as f32;
+        let cx = x + gap + col * (cell_w + gap);
+        let cy = grid_y + row * (cell_h + gap);
+        cells[i] = (ids[i], [cx, cy, cell_w, cell_h]);
+    }
+    SheetGeom { panel, close, cells, n: n as u8 }
+}
+
+/// What a point on the bar or the sheet is. `None` is the page underneath.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavHit {
+    Tab(u8),
+    More,
+    Shrink,
+    Cell(u8),
+    Close,
+    /// Pill padding, the sheet's empty panel, or the dimmed page. Not the page under it.
+    Grab,
+}
+
+fn pt_in(p: [f32; 2], r: [f32; 4]) -> bool {
+    r[2] > 1.0 && r[3] > 1.0 && p[0] >= r[0] && p[1] >= r[1] && p[0] < r[0] + r[2] && p[1] < r[1] + r[3]
+}
+
+pub fn nav_hit(bar: &NavGeom, sheet: Option<&SheetGeom>, p: [f32; 2]) -> Option<NavHit> {
+    if let Some(s) = sheet {
+        for (id, r) in s.cells.iter().take(s.n as usize) {
+            if pt_in(p, *r) {
+                return Some(NavHit::Cell(*id));
+            }
+        }
+        if pt_in(p, s.close) {
+            return Some(NavHit::Close);
+        }
+        if pt_in(p, s.panel) {
+            return Some(NavHit::Grab);
+        }
+        return Some(NavHit::Grab);
+    }
+    if bar.shrunk {
+        return pt_in(p, bar.pill).then_some(NavHit::Shrink);
+    }
+    for (id, r) in bar.pins.iter().take(bar.pin_n as usize) {
+        if pt_in(p, *r) {
+            return Some(NavHit::Tab(*id));
+        }
+    }
+    if pt_in(p, bar.more) {
+        return Some(NavHit::More);
+    }
+    if pt_in(p, bar.shrink) {
+        return Some(NavHit::Shrink);
+    }
+    if pt_in(p, bar.pill) {
+        return Some(NavHit::Grab);
+    }
+    None
+}
+
+/// Drop unknown ids and duplicates, and keep at most five. Order is the saved order.
+pub fn sanitize_pins(saved: &[u8]) -> ([u8; 5], u8) {
+    let mut out = [0u8; 5];
+    let mut n = 0u8;
+    for id in saved {
+        if *id >= TAB_COUNT as u8 {
+            continue;
+        }
+        if out[..n as usize].contains(id) {
+            continue;
+        }
+        if n as usize >= NAV_PIN_MAX {
+            break;
+        }
+        out[n as usize] = *id;
+        n += 1;
+    }
+    (out, n)
+}
+
+/// Pins that are actually drawn. A hidden tab stays in the saved row and comes back when it is shown.
+pub fn visible_pins(pins: &[u8], n: u8, shown: Shown) -> ([u8; 5], u8) {
+    let mut out = [0u8; 5];
+    let mut k = 0u8;
+    for id in pins.iter().take((n as usize).min(NAV_PIN_MAX)) {
+        if tab_shown(*id, shown) && (k as usize) < NAV_PIN_MAX {
+            out[k as usize] = *id;
+            k += 1;
+        }
+    }
+    (out, k)
+}
+
+/// Pin or unpin `id`. `Err` is a sixth pin: the row is unchanged.
+pub fn toggle_pin(pins: &[u8], n: u8, id: u8) -> Result<([u8; 5], u8), ()> {
+    if id >= TAB_COUNT as u8 {
+        return Err(());
+    }
+    let (mut cur, n) = sanitize_pins(&pins[..(n as usize).min(pins.len())]);
+    if let Some(i) = cur[..n as usize].iter().position(|p| *p == id) {
+        for j in i..(n as usize).saturating_sub(1) {
+            cur[j] = cur[j + 1];
+        }
+        return Ok((cur, n - 1));
+    }
+    if n as usize >= NAV_PIN_MAX {
+        return Err(());
+    }
+    cur[n as usize] = id;
+    Ok((cur, n + 1))
 }
 
 /// Never an auto Wide Scan more often than this (seconds), whatever the setting says.
@@ -2145,15 +2381,14 @@ mod tests {
                 "Crossbar stays in the row when the other bottom tabs are hidden"
             );
         }
-        let wide = screen_layout([1920, 1080], 2.5);
-        let row = bars_with(&wide, false);
-        assert!(row.tabs.iter().all(|(id, _)| *id != GM_TAB));
-        assert!(bars_with(&wide, true).tabs.iter().any(|(id, _)| *id == GM_TAB));
-        let phone = screen_layout([800, 480], 3.0);
-        let menu = bars_with(&phone, false);
-        assert!(menu.menu.iter().all(|(id, _)| *id != GM_TAB));
-        let hidden = 1 + usize::from(!cfg!(feature = "dev-tools"));
-        assert_eq!(menu.menu.len(), TAB_COUNT as usize - hidden);
+        let off = Shown::with_gm(false);
+        let (ids, n) = sheet_ids(off);
+        assert!(ids[..n as usize].iter().all(|id| *id != GM_TAB));
+        let (on, on_n) = sheet_ids(Shown::with_gm(true));
+        assert!(on[..on_n as usize].contains(&GM_TAB));
+        // GM is on here. The only tab a release build still hides is Camps.
+        let hidden = usize::from(!cfg!(feature = "dev-tools"));
+        assert_eq!(on_n as usize, TAB_COUNT as usize - hidden);
     }
 
     #[test]
@@ -2184,15 +2419,12 @@ mod tests {
                 let need = mm_to_px(7.0, density);
                 assert!(touch + 0.6 >= need, "{px:?} d={density} touch={touch} need={need} {l:?}");
                 assert!(l.body[2] + 0.6 >= l.size[0] as f32, "page fills the width {l:?}");
-                assert!(l.body[1] + 0.1 >= l.tab_h, "body below the top bar {l:?}");
-                assert!(l.body[1] + l.body[3] <= l.size[1] as f32 + 0.6, "body inside {l:?}");
+                assert!(l.body[0].abs() < 0.6 && l.body[1].abs() < 0.6, "page starts at the corner {l:?}");
+                assert!((l.body[3] - l.size[1] as f32).abs() < 0.6, "page is the full height {l:?}");
+                assert!(!l.menu, "no reserved tab row {l:?}");
                 assert_eq!(l.portrait, px[1] > px[0]);
                 if l.portrait {
                     assert!(!l.rails, "portrait has no side rail {px:?}");
-                }
-                if !l.menu {
-                    assert!(l.bottom[3] + 0.1 >= l.target, "bottom bar {l:?}");
-                    assert!((l.body[1] + l.body[3] - l.bottom[1]).abs() < 0.6, "body meets the bottom bar");
                 }
             }
         }
@@ -2201,19 +2433,17 @@ mod tests {
         let tall = screen_layout([1080, 1920], 2.5);
         assert!(tall.portrait && !tall.rails && !tall.menu, "{tall:?}");
         let phone = screen_layout([800, 480], 3.0);
-        assert!(phone.menu, "a short panel uses the menu {phone:?}");
+        assert!(!phone.menu, "a short panel still uses the floating bar {phone:?}");
         let full = Shown { gm: true, time: true, progress: true, treasure: true, bestiary: true };
         let bare = Shown { gm: false, time: false, progress: false, treasure: false, bestiary: false };
-        let mut kept = false;
-        for w in (200u32..1600).step_by(16) {
-            let wide = screen_for([w, 1200], 2.0, full);
-            let slim = screen_for([w, 1200], 2.0, bare);
-            if wide.menu && !slim.menu {
-                kept = true;
-                break;
-            }
-        }
-        assert!(kept, "hiding tabs keeps the row on a width that cannot hold every tab");
+        let wide_page = screen_for([900, 1200], 2.0, full);
+        let slim_page = screen_for([900, 1200], 2.0, bare);
+        assert_eq!(wide_page.body, slim_page.body, "hiding tabs does not shrink the page");
+        let (full_ids, full_n) = sheet_ids(full);
+        let (bare_ids, bare_n) = sheet_ids(bare);
+        assert!(full_n > bare_n);
+        assert!(full_ids[..full_n as usize].contains(&GM_TAB));
+        assert!(!bare_ids[..bare_n as usize].contains(&GM_TAB));
         for density in [2.0_f32, 2.5, 3.0] {
             for px in sizes {
                 let l = screen_layout(px, density);
@@ -2258,63 +2488,53 @@ mod tests {
             for px in sizes {
                 let l = screen_layout(px, density);
                 let t = l.target;
-                let frame = bars(&l);
+                let bar = nav_geom(&l, &DEFAULT_NAV_PINS, 5, false, 8);
+                assert!(inside_panel(bar.pill, &l), "bar {bar:?} {l:?}");
                 let mut chrome = Vec::new();
-                if let Some(b) = frame.menu_button {
-                    assert!(big(b, t) && inside_panel(b, &l), "menu button {b:?} {l:?}");
-                    chrome.push(b);
-                }
-                for (_, r) in &frame.tabs {
-                    assert!(big(*r, t) && inside_panel(*r, &l), "tab {r:?} {px:?} d={density}");
+                for (_, r) in bar.pins.iter().take(bar.pin_n as usize) {
+                    assert!(inside_panel(*r, &l) && r[3] + 0.6 >= bar.pill[3], "pin {r:?}");
                     chrome.push(*r);
                 }
-                for s in scrolls(frame.menu_max, t) {
-                    let rows = frame.visible_menu(s);
-                    let mut rects = chrome.clone();
-                    for (_, r) in &rows {
-                        assert!(big(*r, t.min(l.body[2])) && inside_panel(*r, &l), "menu row {r:?}");
-                        // A short menu fallback can be narrower than a target only when the page is.
-                        if l.body[2] + 0.6 >= t {
-                            assert!(r[2] + 0.6 >= t && r[3] + 0.6 >= t, "menu target {r:?}");
-                        }
-                        rects.push(*r);
-                    }
-                    no_overlap(&rects);
+                assert!(inside_panel(bar.more, &l) && inside_panel(bar.shrink, &l));
+                chrome.push(bar.more);
+                chrome.push(bar.shrink);
+                no_overlap(&chrome);
+                let shown = Shown { gm: true, time: true, progress: true, treasure: true, bestiary: true };
+                let (ids, n) = sheet_ids(shown);
+                let sheet = nav_sheet(&l, &ids, n);
+                let mut cells = Vec::new();
+                for (_, r) in sheet.cells.iter().take(sheet.n as usize) {
+                    assert!(inside_panel(*r, &l), "sheet cell {r:?}");
+                    cells.push(*r);
                 }
-                if !frame.menu.is_empty() {
-                    // Index by the menu row, not the tab id: a hidden tab leaves a gap in the ids.
-                    let mut seen = vec![false; frame.menu.len()];
-                    for s in scrolls(frame.menu_max, t * 0.5) {
-                        for (id, _) in frame.visible_menu(s) {
-                            if let Some(i) = frame.menu.iter().position(|(tab, _)| *tab == id) {
-                                seen[i] = true;
-                            }
-                        }
-                    }
-                    assert!(seen.iter().all(|on| *on), "menu entries reachable {px:?} d={density} {seen:?}");
-                }
+                cells.push(sheet.close);
+                no_overlap(&cells);
 
                 for tab in 0..TAB_COUNT {
-                    let mut rects = chrome.clone();
+                    let mut rects = Vec::new();
                     let mut web = None;
                     match tab {
                         0 => {
                             let m = map_layout(&l);
+                            assert!((m.map[2] - l.body[2]).abs() < 0.6, "the map is the full width {m:?}");
                             for r in m
                                 .zoom
                                 .iter()
+                                .chain(std::iter::once(&m.level))
                                 .chain(m.filters.iter())
                                 .chain([&m.names, &m.pins, &m.draw, &m.clear, &m.scan])
                             {
-                                // Draw and Clear are absent when a short page cannot spare a row. The pins list has them.
                                 if r[2] < 1.0 {
                                     continue;
                                 }
-                                assert!(big(*r, t) && inside_panel(*r, &l), "map control {r:?}");
+                                assert!(inside_panel(*r, &l), "map control {r:?}");
+                                // A short panel shrinks the stack so four rows still fit. A tall one keeps a thumb.
+                                if l.size[1] as f32 >= t * 6.0 {
+                                    assert!(r[3] + 0.6 >= t, "map control {r:?}");
+                                }
                                 rects.push(*r);
                             }
                             assert!(inside_panel(m.map, &l), "map picture outside {px:?}");
-                            rects.push(m.map);
                         }
                         2 => {
                             let n = 6;
@@ -2344,7 +2564,9 @@ mod tests {
                                     seen[i] = true;
                                 }
                                 no_overlap(&rects);
-                                rects.truncate(chrome.len() + 2);
+                                // Keep the name and the status. The next scroll's slots must not be
+                                // checked against the ones that have already left the page.
+                                rects.truncate(2);
                             }
                             assert!(seen.iter().all(|on| *on), "gear slots reachable {px:?} d={density}");
                             continue;
@@ -3221,5 +3443,69 @@ mod tests {
         for c in [0u8, 1, 2, 7] {
             assert!(!sort_pending(c, &v, 1.5), "bag {c}");
         }
+    }
+
+    #[test]
+    fn a_sixth_pin_is_refused_and_an_unpin_frees_the_slot() {
+        let mut pins = DEFAULT_NAV_PINS;
+        let mut n = 5u8;
+        assert!(toggle_pin(&pins, n, 1).is_err(), "five pins, Gear is a sixth");
+        assert_eq!(sanitize_pins(&[0, 7, 2, 10, 13, 1]).1, 5, "a saved sixth is dropped");
+        (pins, n) = toggle_pin(&pins, n, CHAT_TAB).unwrap();
+        assert_eq!(n, 4);
+        assert!(!pins[..n as usize].contains(&CHAT_TAB));
+        (pins, n) = toggle_pin(&pins, n, 1).unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(pins[4], 1);
+        assert!(toggle_pin(&pins, n, 3).is_err());
+        let (clean, cn) = sanitize_pins(&[0, 99, 0, 7, 2]);
+        assert_eq!(&clean[..cn as usize], &[0, 7, 2]);
+    }
+
+    #[test]
+    fn nav_pins_round_trip_and_a_missing_row_is_the_default() {
+        let (pins, n) = sanitize_pins(&DEFAULT_NAV_PINS);
+        assert_eq!(n, 5);
+        assert_eq!(pins, DEFAULT_NAV_PINS);
+        let (empty, en) = sanitize_pins(&[]);
+        assert_eq!(en, 0, "an explicit empty row stays empty");
+        assert_eq!(empty[0], 0);
+        let shown = Shown::with_gm(false);
+        let saved = [0u8, GM_TAB, CHAT_TAB, 2, PROGRESS_TAB];
+        let (vis, vn) = visible_pins(&saved, 5, shown);
+        assert!(!vis[..vn as usize].contains(&GM_TAB));
+        assert_eq!(vn, 4);
+        let (back, bn) = visible_pins(&saved, 5, Shown::with_gm(true));
+        assert_eq!(bn, 5);
+        assert!(back[..bn as usize].contains(&GM_TAB));
+    }
+
+    #[test]
+    fn a_tap_on_the_bar_does_not_reach_the_page() {
+        let layout = screen_layout([1240, 1080], 2.0);
+        let bar = nav_geom(&layout, &DEFAULT_NAV_PINS, 5, false, 5);
+        let px_h = bar.pill[3] * layout.scale;
+        assert!(px_h + 0.6 >= 48.0, "touch target {px_h} px at 1240x1080");
+        let margin_px = (layout.size[1] as f32 - (bar.pill[1] + bar.pill[3])) * layout.scale;
+        assert!((margin_px - 14.0).abs() < 1.5, "14 px margin, got {margin_px}");
+        let on_pin = [bar.pins[0].1[0] + 2.0, bar.pins[0].1[1] + bar.pill[3] * 0.5];
+        assert_eq!(nav_hit(&bar, None, on_pin), Some(NavHit::Tab(0)));
+        let on_more = [bar.more[0] + 2.0, bar.more[1] + 4.0];
+        assert_eq!(nav_hit(&bar, None, on_more), Some(NavHit::More));
+        let page = [layout.size[0] as f32 * 0.5, layout.size[1] as f32 * 0.4];
+        assert!(nav_hit(&bar, None, page).is_none(), "the page is not the bar");
+        let shrunk = nav_geom(&layout, &DEFAULT_NAV_PINS, 5, true, 8);
+        let on_btn = [shrunk.pill[0] + 4.0, shrunk.pill[1] + 4.0];
+        assert_eq!(nav_hit(&shrunk, None, on_btn), Some(NavHit::Shrink));
+        assert!(nav_hit(&shrunk, None, page).is_none());
+        let shown = Shown { gm: true, time: true, progress: true, treasure: true, bestiary: true };
+        let (ids, n) = sheet_ids(shown);
+        let sheet = nav_sheet(&layout, &ids, n);
+        assert_eq!(sheet.n, n);
+        let cell = sheet.cells[0].1;
+        assert_eq!(nav_hit(&bar, Some(&sheet), [cell[0] + 2.0, cell[1] + 2.0]), Some(NavHit::Cell(ids[0])));
+        let dim = [8.0, 8.0];
+        assert_eq!(nav_hit(&bar, Some(&sheet), dim), Some(NavHit::Grab), "the dimmed page is not the page");
+        assert!(nav_hit(&bar, Some(&sheet), on_pin).is_some(), "the sheet covers the bar");
     }
 }
