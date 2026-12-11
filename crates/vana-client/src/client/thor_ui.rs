@@ -37,8 +37,7 @@ const TABS: [&str; 14] = [
     "Bestiary",
     "Crossbar",
 ];
-const CROSS_CATS: [&str; 7] =
-    ["Spells", "Job abilities", "Weapon skills", "Items", "Macros", "Library", "Clear"];
+const CROSS_CATS: [&str; 7] = ["Spells", "Job abilities", "Weapon skills", "Items", "Macros", "Library", "Clear"];
 const CHANNELS: [&str; 6] = ["Say", "Party", "LS", "LS2", "Shout", "Tell"];
 const STATS: [&str; 7] = ["STR", "DEX", "VIT", "AGI", "INT", "MND", "CHR"];
 const ELEMS: [&str; 8] = ["Fire", "Ice", "Wind", "Earth", "Thund.", "Water", "Light", "Dark"];
@@ -132,6 +131,15 @@ fn dist2(a: [f32; 2], b: [f32; 2]) -> f32 {
 enum Kind {
     Tab(u8),
     Menu,
+    /// The More button on the floating bar.
+    NavMore,
+    /// Shrink, or the one button the shrunk bar is.
+    NavShrink,
+    /// Pill padding, the dimmed page, or the sheet's empty panel. Not the page under it.
+    NavGrab,
+    /// A tab in the More sheet. A tap switches; a hold pins.
+    SheetTab(u8),
+    SheetClose,
     Zoom(i8),
     Gear(u8),
     Page(i8),
@@ -776,6 +784,18 @@ pub struct Model {
     spot_slots: Vec<String>,
     /// The Camps page drew its lsb-bots note on a row of its own (no room beside the level band).
     camp_note_row: bool,
+    /// Saved pins, at most five. `nav_n` is how many of `nav_pins` count.
+    nav_pins: [u8; 5],
+    nav_n: u8,
+    nav_shrunk: bool,
+    /// The More sheet is covering the page.
+    nav_sheet: bool,
+    /// Pins have been read from config once.
+    nav_loaded: bool,
+    /// The next `absorb` writes the pins and the shrunk flag.
+    nav_dirty: bool,
+    /// "Five tabs are pinned" until this instant.
+    nav_note_until: Option<std::time::Instant>,
     /// How many times this frame's slot pass has reclaimed. Tests check it stays at one per pass.
     #[cfg(test)]
     reclaim_n: u32,
@@ -1131,6 +1151,13 @@ impl Model {
             refresh_wait: None,
             spot_slots: Vec::new(),
             camp_note_row: false,
+            nav_pins: super::thor_logic::DEFAULT_NAV_PINS,
+            nav_n: 5,
+            nav_shrunk: false,
+            nav_sheet: false,
+            nav_loaded: false,
+            nav_dirty: false,
+            nav_note_until: None,
             #[cfg(test)]
             reclaim_n: 0,
             #[cfg(test)]
@@ -1183,6 +1210,14 @@ impl Model {
             ^ (self.chip_edited as u64) << 28
             ^ self.chip_status.len() as u64;
         h ^= (self.menu_open as u64) << 20;
+        h ^= (self.nav_shrunk as u64) << 52 ^ (self.nav_sheet as u64) << 53 ^ (self.nav_n as u64) << 54;
+        let mut pin_bits = 0u64;
+        for (i, id) in self.nav_pins.iter().enumerate().take(self.nav_n as usize) {
+            pin_bits |= (*id as u64) << (i * 8);
+        }
+        h ^= pin_bits.wrapping_mul(0x9E37_79B9);
+        let pin_note = self.nav_note_until.is_some_and(|t| std::time::Instant::now() < t);
+        h ^= (pin_note as u64) << 55;
         h ^= self.filters as u64 ^ (self.auto_scan as u64) << 32;
         h ^= (self.gear_scroll as u32) as u64 ^ ((self.bag_scroll as u32) as u64) << 8;
         h ^= (self.status_scroll as u32) as u64;
@@ -1327,6 +1362,16 @@ impl Model {
             if dirty {
                 self.persist_quick(cfg, ready);
             }
+        }
+        if !self.nav_loaded {
+            let (pins, n) = thor_logic::sanitize_pins(&cfg.thor_nav_pins);
+            self.nav_pins = pins;
+            self.nav_n = n;
+            self.nav_shrunk = cfg.thor_nav_shrunk;
+            self.nav_loaded = true;
+        }
+        if self.nav_dirty {
+            self.write_nav(cfg);
         }
         let mut changed = false;
         // `note_command` stores newest first. Inserting that order at index 0 would leave the oldest on top.
@@ -1690,6 +1735,21 @@ impl Model {
         self.note_pinch(span);
         if is_primary {
             self.finger = thor_logic::to_layout(pos, screen, layout);
+        }
+        if is_primary && click && self.pinch.is_none() && self.nav_shrunk && !self.nav_sheet {
+            let origin = self.contacts.get(&id).map(|c| c.origin).unwrap_or(pos);
+            let from = thor_logic::to_layout(origin, screen, layout);
+            let here = thor_logic::to_layout(pos, screen, layout);
+            let lh = layout[1] as f32;
+            let edge = thor_logic::nav_edge(lh);
+            let up = from[1] - here[1];
+            let sideways = (here[0] - from[0]).abs();
+            if from[1] >= lh - edge && up > edge * 0.45 && up > sideways * 1.2 {
+                self.nav_shrunk = false;
+                self.nav_dirty = true;
+                self.hits_stale = true;
+                self.long_sent = true;
+            }
         }
         if is_primary && click && self.pinch.is_none() && moved {
             if self.inking() {
@@ -2113,7 +2173,7 @@ impl Model {
         &mut self,
         now: std::time::Instant,
         w: Option<&mut super::World>,
-        _cfg: &mut crate::config::Config,
+        cfg: &mut crate::config::Config,
     ) -> bool {
         let Some(start) = self.down_at else { return false };
         let Some(id) = self.primary else { return false };
@@ -2128,6 +2188,14 @@ impl Model {
         }
         let held = now.saturating_duration_since(start);
         let held_ms = held.as_millis() as u64;
+        if let Some(Kind::SheetTab(id)) = self.press {
+            if held >= std::time::Duration::from_millis(thor_logic::CHIP_HOLD_MS) {
+                self.toggle_nav_pin(id, cfg);
+                self.long_armed = true;
+                self.long_sent = true;
+            }
+            return false;
+        }
         // The hold changes nothing. At 500 ms a still finger opens the row; a moving one never does.
         if self.held_chip().is_some() {
             let scrolling = self.keys_overflow && self.chip_drift;
@@ -2210,6 +2278,13 @@ impl Model {
                     }
                 }
                 super::thor_focus::Cmd::Activate => self.activate(w.as_deref_mut(), span, layout, &ws),
+                super::thor_focus::Cmd::Fold => {
+                    self.nav_shrunk = !self.nav_shrunk;
+                    self.nav_sheet = false;
+                    self.nav_dirty = true;
+                    self.hits_stale = true;
+                    self.focus = None;
+                }
                 super::thor_focus::Cmd::Back => release = self.pad_back(),
                 super::thor_focus::Cmd::Tab(d) => self.shift_tab(d, w.as_deref_mut(), span),
                 super::thor_focus::Cmd::Channel(d) if self.tab == super::thor_logic::CHAT_TAB => {
@@ -2258,6 +2333,11 @@ impl Model {
     }
 
     fn pad_back(&mut self) -> bool {
+        if self.nav_sheet {
+            self.nav_sheet = false;
+            self.hits_stale = true;
+            return false;
+        }
         if self.web_focus {
             self.web_focus = false;
             return false;
@@ -2423,9 +2503,10 @@ impl Model {
                     | super::thor_logic::CROSSBAR_TAB
             ) && matches!(
                 self.press,
-                None | Some(Kind::List | Kind::Pool(_) | Kind::Rule(_) | Kind::Cross(_) | Kind::CrossRow(_) | Kind::CrossBar(_))
-            )
-            {
+                None | Some(
+                    Kind::List | Kind::Pool(_) | Kind::Rule(_) | Kind::Cross(_) | Kind::CrossRow(_) | Kind::CrossBar(_)
+                )
+            ) {
                 // GM and Camps scroll in pixels. The item list below counts rows.
                 self.scroll = (self.scroll - dy).clamp(0.0, self.page_max);
             } else if matches!(self.press, Some(Kind::List | Kind::Item(_, _)))
@@ -2621,6 +2702,12 @@ impl Model {
     /// Keys and controls from the current tab, shift, and symbol layer. Not the last paint.
     fn fresh_hit(&mut self, p: [f32; 2], screen: [u32; 2], w: Option<&super::World>) -> Option<Kind> {
         let layout = thor_logic::screen_for(screen, self.density, self.shown());
+        // The bar and the sheet sit over the page. A server menu sits over both.
+        if !self.server_menu
+            && let Some(k) = self.nav_at(p, &layout)
+        {
+            return Some(k);
+        }
         if self.tab == 4 && self.picker_open() {
             return self.picker_touch(p, &layout, w);
         }
@@ -2696,6 +2783,73 @@ impl Model {
         if let Err(e) = cfg.save() {
             log::warn!("thor: saving quick commands: {e:#}");
         }
+    }
+
+    /// Writes the pins and the shrunk flag. Tests update the struct and do not touch the user's file.
+    fn write_nav(&mut self, cfg: &mut crate::config::Config) {
+        cfg.thor_nav_pins = self.nav_pins[..self.nav_n as usize].to_vec();
+        cfg.thor_nav_shrunk = self.nav_shrunk;
+        self.nav_dirty = false;
+        if cfg!(test) {
+            return;
+        }
+        if let Err(e) = cfg.save() {
+            log::warn!("thor: saving the tab bar: {e:#}");
+        }
+    }
+
+    fn toggle_nav_pin(&mut self, id: u8, cfg: &mut crate::config::Config) {
+        match thor_logic::toggle_pin(&self.nav_pins, self.nav_n, id) {
+            Ok((pins, n)) => {
+                self.nav_pins = pins;
+                self.nav_n = n;
+                self.nav_dirty = true;
+                self.hits_stale = true;
+                self.write_nav(cfg);
+            }
+            Err(()) => {
+                self.nav_note_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+            }
+        }
+    }
+
+    /// Android Back and the pad's B. True when the sheet was open and is now closed.
+    pub(super) fn close_nav_sheet(&mut self) -> bool {
+        if !self.nav_sheet {
+            return false;
+        }
+        self.nav_sheet = false;
+        self.hits_stale = true;
+        true
+    }
+
+    fn nav_note_up(&self) -> bool {
+        self.nav_note_until.is_some_and(|t| std::time::Instant::now() < t)
+    }
+
+    fn current_nav(&self, layout: &thor_logic::ScreenLayout) -> thor_logic::NavGeom {
+        let (pins, n) = thor_logic::visible_pins(&self.nav_pins, self.nav_n, self.shown());
+        let chars = thor_logic::tab_name(self.tab).chars().count().min(12) as u8;
+        thor_logic::nav_geom(layout, &pins, n, self.nav_shrunk, chars)
+    }
+
+    /// The bar or the sheet under this point, ahead of whatever page is drawn there.
+    fn nav_at(&self, p: [f32; 2], layout: &thor_logic::ScreenLayout) -> Option<Kind> {
+        let bar = self.current_nav(layout);
+        let sheet = if self.nav_sheet {
+            let (ids, n) = thor_logic::sheet_ids(self.shown());
+            Some(thor_logic::nav_sheet(layout, &ids, n))
+        } else {
+            None
+        };
+        Some(match thor_logic::nav_hit(&bar, sheet.as_ref(), p)? {
+            thor_logic::NavHit::Tab(id) => Kind::Tab(id),
+            thor_logic::NavHit::More => Kind::NavMore,
+            thor_logic::NavHit::Shrink => Kind::NavShrink,
+            thor_logic::NavHit::Cell(id) => Kind::SheetTab(id),
+            thor_logic::NavHit::Close => Kind::SheetClose,
+            thor_logic::NavHit::Grab => Kind::NavGrab,
+        })
     }
 
     fn open_chip_menu(&mut self) {
@@ -2932,6 +3086,7 @@ impl Model {
         self.cross_list_note = "";
         self.stop_fling();
         self.menu_open = false;
+        self.nav_sheet = false;
         self.help = None;
         self.gear = None;
         self.scroll = 0.0;
@@ -2983,6 +3138,22 @@ impl Model {
                 self.hits_stale = true;
                 self.menu_open = !self.menu_open;
             }
+            Kind::NavMore => {
+                self.hits_stale = true;
+                self.nav_sheet = true;
+            }
+            Kind::NavShrink => {
+                self.nav_shrunk = !self.nav_shrunk;
+                self.nav_sheet = false;
+                self.nav_dirty = true;
+                self.hits_stale = true;
+            }
+            Kind::NavGrab => {}
+            Kind::SheetClose => {
+                self.nav_sheet = false;
+                self.hits_stale = true;
+            }
+            Kind::SheetTab(t) => self.change_tab(t, w),
             Kind::Tab(t) => self.change_tab(t, w),
             Kind::Zoom(n) if self.tab == 0 => *span = super::thor::zoom_span(*span, n as f32),
             Kind::Gear(slot) => {
@@ -4079,38 +4250,44 @@ impl Model {
             self.layout_chip_buttons();
         }
         gu.plain_frame(0.0, 0.0, lw, lh);
-        let frame = thor_logic::bars_shown(layout, self.shown());
-        self.draw_bars(gu, &frame);
+        // Pages other than the map stop at the bar, so their last row rests clear of it.
+        // The map is the full panel and pans underneath.
+        let bar = self.current_nav(layout);
+        let mut inset = *layout;
+        inset.body[3] = (bar.pill[1] - inset.body[1]).max(layout.target).min(inset.body[3]);
+        let page = if self.tab == 0 { layout } else { &inset };
         match self.tab {
             0 => self.map_page(gu, w, layout, span, map),
-            1 => self.gear_page(gu, w, layout, set_name),
-            2 => self.party_page(gu, w, layout.body),
-            3 => self.items_page(gu, w, layout),
-            4 => self.keyboard_page(gu, w, layout),
-            5 => self.wiki_page(gu, w, layout, external),
-            super::thor_logic::CHAT_TAB => self.chat_page(gu, w, layout),
-            super::thor_logic::GM_TAB => self.gm_page(gu, w, layout),
+            1 => self.gear_page(gu, w, page, set_name),
+            2 => self.party_page(gu, w, page.body),
+            3 => self.items_page(gu, w, page),
+            4 => self.keyboard_page(gu, w, page),
+            5 => self.wiki_page(gu, w, page, external),
+            super::thor_logic::CHAT_TAB => self.chat_page(gu, w, page),
+            super::thor_logic::GM_TAB => self.gm_page(gu, w, page),
             super::thor_logic::CAMPS_TAB => {
                 #[cfg(feature = "dev-tools")]
-                self.camps_page(gu, w, layout);
+                self.camps_page(gu, w, page);
             }
-            super::thor_logic::TIME_TAB => self.time_page(gu, w, layout),
-            super::thor_logic::PROGRESS_TAB => self.progress_page(gu, w, layout),
-            super::thor_logic::TREASURE_TAB => self.treasure_page(gu, w, layout),
-            super::thor_logic::BESTIARY_TAB => self.bestiary_page(gu, w, layout),
-            super::thor_logic::CROSSBAR_TAB => self.cross_page(gu, w, layout),
+            super::thor_logic::TIME_TAB => self.time_page(gu, w, page),
+            super::thor_logic::PROGRESS_TAB => self.progress_page(gu, w, page),
+            super::thor_logic::TREASURE_TAB => self.treasure_page(gu, w, page),
+            super::thor_logic::BESTIARY_TAB => self.bestiary_page(gu, w, page),
+            super::thor_logic::CROSSBAR_TAB => self.cross_page(gu, w, page),
             _ => {
-                let body = layout.body;
+                let body = page.body;
                 gu.companion_text("coming soon", body[0] + body[2] / 2.0, body[1] + layout.target, 1, WHITE);
             }
         }
         if !layout.menu {
             self.menu_open = false;
         }
-        if layout.menu && self.menu_open {
-            self.tab_menu(gu, &frame);
+        self.help_window(gu, w, &inset);
+        if self.nav_sheet {
+            self.draw_sheet(gu, layout);
+        } else {
+            self.draw_bar(gu, &bar);
         }
-        self.help_window(gu, w, layout);
         if self.companion_up {
             self.paint_gm_menu(gu, w, layout);
         }
@@ -4160,6 +4337,10 @@ impl Model {
             picker_rows: if self.picker_open() { self.pick_rows.len() } else { 0 },
             prompt: if self.server_menu { self.gm_menu_n } else { 0 },
             prompt_scroll: self.gm_menu_scroll,
+            nav_pins: self.nav_pins,
+            nav_n: self.nav_n,
+            nav_shrunk: self.nav_shrunk,
+            nav_sheet: self.nav_sheet,
         }
     }
 
@@ -4618,12 +4799,7 @@ impl Model {
     /// Hotbars' show_crossbar follows the companion setting, including while another tab is open.
     /// Whether Hotbars is installed is checked at most once a second. Its slots are asked of the
     /// mod on that same cadence, and only while this tab is up.
-    fn note_cross(
-        &mut self,
-        cfg: &crate::config::Config,
-        mut w: Option<&mut super::World>,
-        now: std::time::Instant,
-    ) {
+    fn note_cross(&mut self, cfg: &crate::config::Config, mut w: Option<&mut super::World>, now: std::time::Instant) {
         let loaded = w.as_ref().is_some_and(|world| world.lua.mod_loaded(super::thor_cross::MOD_ID));
         if loaded && !self.cross_was_loaded {
             self.cross_top_sent = None;
@@ -5075,7 +5251,13 @@ impl Model {
                 item: pick.item,
                 ..super::thor_cross::Face::default()
             };
-            gu.rect(rect[0] + 2.0, rect[1] + 1.0, (rect[2] - 4.0).max(1.0), (rect[3] - 2.0).max(1.0), [0.10, 0.12, 0.18, 0.94]);
+            gu.rect(
+                rect[0] + 2.0,
+                rect[1] + 1.0,
+                (rect[2] - 4.0).max(1.0),
+                (rect[3] - 2.0).max(1.0),
+                [0.10, 0.12, 0.18, 0.94],
+            );
             self.paint_cross_icon(gu, w, &face, rect[0] + 4.0, rect[1] + 2.0, (rect[3] - 6.0).max(8.0));
             let label = fit_label(gu, &name, (rect[2] - 40.0).max(1.0));
             gu.companion_text(&label, rect[0] + 36.0, rect[1] + (rect[3] - 16.0).max(0.0) / 2.0, 0, WHITE);
@@ -5126,11 +5308,7 @@ impl Model {
                 (slot.name.clone(), slot.face, dim)
             })
             .unwrap_or_else(|| (String::new(), super::thor_cross::Face::default(), super::thor_cross::Dim::Ready));
-        let edge = if held.is_some() && held == side {
-            [0.95, 0.78, 0.28, 1.0]
-        } else {
-            [0.45, 0.48, 0.55, 1.0]
-        };
+        let edge = if held.is_some() && held == side { [0.95, 0.78, 0.28, 1.0] } else { [0.45, 0.48, 0.55, 1.0] };
         gu.rect(r[0], r[1], r[2], r[3], [0.10, 0.12, 0.18, 0.94]);
         let b = 1.5;
         gu.rect(r[0], r[1], r[2], b, edge);
@@ -5856,25 +6034,83 @@ impl Model {
         }
     }
 
-    fn draw_bars(&mut self, gu: &mut GameUi, frame: &thor_logic::Bars) {
-        if let Some(r) = frame.menu_button {
-            let label = format!("{}  …", TABS[self.tab as usize]);
-            let ink = if self.menu_open { YELLOW } else { WHITE };
-            self.key_face(gu, r, &label, Kind::Menu, ink);
+    /// The floating bar. Labels are static strings. Nothing here allocates.
+    fn draw_bar(&mut self, gu: &mut GameUi, bar: &thor_logic::NavGeom) {
+        if bar.shrunk {
+            paint_nav_shell(gu, bar.pill);
+            paint_menu_mark(gu, bar.pill);
+            let label = thor_logic::tab_name(self.tab);
+            let x = bar.pill[0] + bar.pill[3] * 0.78;
+            let y = bar.pill[1] + (bar.pill[3] - 16.0) * 0.5;
+            gu.companion_text(label, x, y, 0, YELLOW);
+            self.hits.push((bar.pill, Kind::NavShrink));
+            self.paint_nav_note(gu, bar.pill[1]);
+            return;
         }
-        for (id, r) in &frame.tabs {
-            let ink = if self.tab == *id { YELLOW } else { WHITE };
-            self.key_face(gu, *r, TABS[*id as usize], Kind::Tab(*id), ink);
+        paint_nav_shell(gu, bar.pill);
+        self.hits.push((bar.pill, Kind::NavGrab));
+        for (id, r) in bar.pins.iter().take(bar.pin_n as usize) {
+            let on = self.tab == *id;
+            if on {
+                let inset = 3.0;
+                paint_pill(
+                    gu,
+                    [r[0] + inset, r[1] + inset, (r[2] - inset * 2.0).max(1.0), (r[3] - inset * 2.0).max(1.0)],
+                    [0.78, 0.66, 0.38, 0.22],
+                );
+            }
+            let y = r[1] + (r[3] - 16.0) * 0.5;
+            gu.companion_text(thor_logic::tab_name(*id), r[0] + r[2] * 0.5, y, 1, if on { YELLOW } else { WHITE });
+            self.hits.push((*r, Kind::Tab(*id)));
         }
+        paint_grid(gu, bar.more);
+        self.hits.push((bar.more, Kind::NavMore));
+        gu.rect(
+            bar.divider[0],
+            bar.divider[1],
+            bar.divider[2].max(1.0),
+            bar.divider[3].max(1.0),
+            [0.78, 0.66, 0.38, 0.85],
+        );
+        paint_chevron(gu, bar.shrink);
+        self.hits.push((bar.shrink, Kind::NavShrink));
+        self.paint_nav_note(gu, bar.pill[1]);
     }
 
-    fn tab_menu(&mut self, gu: &mut GameUi, frame: &thor_logic::Bars) {
-        self.menu_max = frame.menu_max;
-        self.menu_scroll = self.menu_scroll.clamp(0.0, self.menu_max);
-        for (id, r) in frame.visible_menu(self.menu_scroll) {
-            let ink = if self.tab == id { YELLOW } else { WHITE };
-            self.key_face(gu, r, TABS[id as usize], Kind::Tab(id), ink);
+    fn draw_sheet(&mut self, gu: &mut GameUi, layout: &thor_logic::ScreenLayout) {
+        let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
+        gu.rect(0.0, 0.0, lw, lh, [0.0, 0.0, 0.0, 0.55]);
+        self.hits.push(([0.0, 0.0, lw, lh], Kind::NavGrab));
+        let (ids, n) = thor_logic::sheet_ids(self.shown());
+        let sheet = thor_logic::nav_sheet(layout, &ids, n);
+        paint_nav_shell(gu, sheet.panel);
+        let title_y = sheet.panel[1] + (sheet.close[3] - 16.0).max(0.0) * 0.5 + 4.0;
+        gu.companion_text("All tabs", sheet.panel[0] + 12.0, title_y, 0, WHITE);
+        paint_x(gu, sheet.close);
+        self.hits.push((sheet.close, Kind::SheetClose));
+        let pinned = &self.nav_pins[..self.nav_n as usize];
+        for (id, r) in sheet.cells.iter().take(sheet.n as usize) {
+            let on = self.tab == *id;
+            if on {
+                paint_pill(gu, *r, [0.78, 0.66, 0.38, 0.22]);
+            }
+            let y = r[1] + (r[3] - 16.0) * 0.5;
+            gu.companion_text(thor_logic::tab_name(*id), r[0] + r[2] * 0.5, y, 1, if on { YELLOW } else { WHITE });
+            if pinned.contains(id) {
+                let s = (r[3] * 0.12).max(3.0);
+                gu.rect(r[0] + r[2] - s - 4.0, r[1] + 4.0, s, s, [0.86, 0.72, 0.34, 1.0]);
+            }
+            self.hits.push((*r, Kind::SheetTab(*id)));
         }
+        self.paint_nav_note(gu, sheet.panel[1]);
+    }
+
+    fn paint_nav_note(&self, gu: &mut GameUi, above: f32) {
+        if !self.nav_note_up() {
+            return;
+        }
+        let y = (above - 18.0).max(2.0);
+        gu.companion_text(thor_logic::NAV_PIN_FULL, self.layout_size[0] * 0.5, y, 1, YELLOW);
     }
 
     /// Draw mode, and the finger is on the map rather than a button.
@@ -7054,17 +7290,17 @@ impl Model {
 
     fn zoom_controls(&mut self, gu: &mut GameUi, placed: &thor_logic::MapLayout, span: f32, show_label: bool) {
         // Retail zoom is a factor of the whole map (fit = ×1, closest = ×4), not a raw pixel span.
-        self.button(gu, placed.zoom[0], "−", Kind::Zoom(-1));
-        self.button(gu, placed.zoom[1], "+", Kind::Zoom(1));
+        self.chip_hit(gu, placed.zoom[0], "−", Kind::Zoom(-1), false);
+        self.chip_hit(gu, placed.zoom[1], "+", Kind::Zoom(1), false);
         let map = placed.map;
-        // The factor sits where the empty-map message is drawn. Leave that message alone until a map exists.
-        if show_label {
+        // The factor is the light chip beside − and +. The empty-map message stays in the picture.
+        if show_label && placed.level[2] > 1.0 {
             let label = format!("×{:.1}", 512.0 / span.max(1.0));
-            map_chip(gu, &label, map[0] + 4.0, map[1] + 4.0, super::thor_map::MAP_INK);
+            light_chip(gu, placed.level, &label);
         }
         for (i, r) in placed.filters.iter().enumerate() {
             let on = self.filters & (1 << i) != 0;
-            self.key_face(gu, *r, FILTERS[i], Kind::Filter(i as u8), if on { YELLOW } else { GREY });
+            self.chip_hit(gu, *r, FILTERS[i], Kind::Filter(i as u8), on);
         }
         self.key_face(gu, placed.names, "Names", Kind::MapNames, if self.show_names { YELLOW } else { GREY });
         self.key_face(gu, placed.pins, "Pins", Kind::MapPins, if self.pins_open { YELLOW } else { GREY });
@@ -7853,6 +8089,21 @@ impl Model {
 
     fn button(&mut self, gu: &mut GameUi, r: [f32; 4], label: &str, kind: Kind) {
         self.key_face(gu, r, label, kind, WHITE);
+    }
+
+    /// A round-ended chip. `on` is the gold one; off is a light chip with dark text.
+    fn chip_hit(&mut self, gu: &mut GameUi, r: [f32; 4], label: &str, kind: Kind, on: bool) {
+        if r[2] < 1.0 || r[3] < 1.0 {
+            return;
+        }
+        let edge = [0.55, 0.46, 0.28, 1.0];
+        let fill = if on { [0.28, 0.24, 0.12, 0.94] } else { [0.93, 0.91, 0.84, 0.94] };
+        paint_pill(gu, r, edge);
+        paint_pill(gu, inset_rect(r, 1.5), fill);
+        let y = r[1] + (r[3] - 16.0) * 0.5;
+        let ink = if on { YELLOW } else { super::thor_map::MAP_INK };
+        gu.companion_text_ink(label, r[0] + r[2] * 0.5, y, 1, ink);
+        self.hits.push((r, kind));
     }
 
     fn key_face(&mut self, gu: &mut GameUi, r: [f32; 4], label: &str, kind: Kind, ink: [u8; 4]) {
@@ -9887,11 +10138,7 @@ fn fill_weapons(out: &mut Vec<CrossPick>, w: &super::World, note: &mut &'static 
             out,
             name.clone(),
             super::thor_cross::Put::Macro { name, lines: vec![line] },
-            super::thor_cross::Face {
-                ability: Some(id),
-                tp_need: 1000,
-                ..super::thor_cross::Face::default()
-            },
+            super::thor_cross::Face { ability: Some(id), tp_need: 1000, ..super::thor_cross::Face::default() },
         );
     }
 }
@@ -9927,22 +10174,14 @@ fn fill_macros(out: &mut Vec<CrossPick>, w: &super::World) {
         if macro_.is_empty() {
             continue;
         }
-        let lines: Vec<String> = (0..6)
-            .map(|k| crate::dat::font::decode_sjis(macro_.line(k)))
-            .filter(|s| !s.is_empty())
-            .take(6)
-            .collect();
+        let lines: Vec<String> =
+            (0..6).map(|k| crate::dat::font::decode_sjis(macro_.line(k))).filter(|s| !s.is_empty()).take(6).collect();
         if lines.is_empty() {
             continue;
         }
         let title = macro_.title();
         let name = if title.trim().is_empty() { lines[0].clone() } else { title };
-        push_pick(
-            out,
-            name.clone(),
-            super::thor_cross::Put::Macro { name, lines },
-            super::thor_cross::Face::default(),
-        );
+        push_pick(out, name.clone(), super::thor_cross::Put::Macro { name, lines }, super::thor_cross::Face::default());
     }
 }
 
@@ -10036,6 +10275,109 @@ fn chip_button_label(kind: Kind, from_pin: bool) -> &'static str {
     }
 }
 
+const NAV_INK: [f32; 4] = [0.86, 0.80, 0.62, 1.0];
+
+fn inset_rect(r: [f32; 4], inset: f32) -> [f32; 4] {
+    [r[0] + inset, r[1] + inset, (r[2] - inset * 2.0).max(1.0), (r[3] - inset * 2.0).max(1.0)]
+}
+
+/// A pill from a centre bar and a few cap slices. No heap, and no rounded-rect primitive.
+fn paint_pill(gu: &mut GameUi, r: [f32; 4], rgba: [f32; 4]) {
+    if r[2] < 1.0 || r[3] < 1.0 {
+        return;
+    }
+    let rad = (r[3] * 0.5).min(r[2] * 0.5);
+    let body = (r[2] - rad * 2.0).max(0.0);
+    if body > 0.0 {
+        gu.rect(r[0] + rad, r[1], body, r[3], rgba);
+    }
+    let n = 5.0;
+    let mut i = 0.0;
+    while i < n {
+        let y0 = r[3] * (i / n);
+        let y1 = r[3] * ((i + 1.0) / n);
+        let mid = (i + 0.5) / n;
+        let dy = (mid - 0.5).abs() * 2.0;
+        let inside = (1.0 - dy * dy).max(0.0).sqrt();
+        let inset = rad * (1.0 - inside);
+        let w = (rad - inset).max(0.4);
+        let h = (y1 - y0).max(0.4);
+        gu.rect(r[0] + inset, r[1] + y0, w, h, rgba);
+        gu.rect(r[0] + r[2] - rad, r[1] + y0, w, h, rgba);
+        i += 1.0;
+    }
+}
+
+fn paint_nav_shell(gu: &mut GameUi, r: [f32; 4]) {
+    paint_pill(gu, [r[0] + 1.5, r[1] + 3.0, r[2], r[3]], [0.0, 0.0, 0.0, 0.35]);
+    paint_pill(gu, r, [0.78, 0.66, 0.38, 1.0]);
+    paint_pill(gu, inset_rect(r, 1.5), [0.06, 0.08, 0.16, 0.90]);
+}
+
+fn thick_seg(gu: &mut GameUi, a: [f32; 2], b: [f32; 2], rgba: [f32; 4], wide: f32) {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = dx.hypot(dy).max(0.001);
+    let nx = -dy / len * (wide * 0.5);
+    let ny = dx / len * (wide * 0.5);
+    let side = |p: [f32; 2], s: f32| [p[0] + s * nx, p[1] + s * ny];
+    gu.quad([side(a, 1.0), side(a, -1.0), side(b, 1.0), side(b, -1.0)], [rgba, rgba, rgba, rgba]);
+}
+
+fn paint_menu_mark(gu: &mut GameUi, r: [f32; 4]) {
+    let x = r[0] + r[3] * 0.28;
+    let w = r[3] * 0.34;
+    let h = (r[3] * 0.06).max(1.5);
+    let cy = r[1] + r[3] * 0.5;
+    let gap = r[3] * 0.16;
+    gu.rect(x, cy - gap - h, w, h, NAV_INK);
+    gu.rect(x, cy - h * 0.5, w, h, NAV_INK);
+    gu.rect(x, cy + gap, w, h, NAV_INK);
+}
+
+fn paint_grid(gu: &mut GameUi, r: [f32; 4]) {
+    let s = (r[3] * 0.16).max(2.0);
+    let gap = s * 0.45;
+    let cx = r[0] + r[2] * 0.5;
+    let cy = r[1] + r[3] * 0.5;
+    for row in 0..2 {
+        for col in 0..2 {
+            let x = cx - s - gap * 0.5 + col as f32 * (s + gap);
+            let y = cy - s - gap * 0.5 + row as f32 * (s + gap);
+            gu.rect(x, y, s, s, NAV_INK);
+        }
+    }
+}
+
+fn paint_chevron(gu: &mut GameUi, r: [f32; 4]) {
+    let cx = r[0] + r[2] * 0.5;
+    let cy = r[1] + r[3] * 0.5;
+    let w = (r[3] * 0.18).max(5.0);
+    let h = w * 0.5;
+    let left = [cx - w, cy - h * 0.4];
+    let mid = [cx, cy + h * 0.55];
+    let right = [cx + w, cy - h * 0.4];
+    thick_seg(gu, left, mid, NAV_INK, 2.0);
+    thick_seg(gu, right, mid, NAV_INK, 2.0);
+}
+
+fn paint_x(gu: &mut GameUi, r: [f32; 4]) {
+    let m = r[3] * 0.28;
+    let a = [r[0] + m, r[1] + m];
+    let b = [r[0] + r[2] - m, r[1] + r[3] - m];
+    let c = [r[0] + r[2] - m, r[1] + m];
+    let d = [r[0] + m, r[1] + r[3] - m];
+    thick_seg(gu, a, b, NAV_INK, 2.0);
+    thick_seg(gu, c, d, NAV_INK, 2.0);
+}
+
+/// The zoom factor: dark text on a light chip. Not a button.
+fn light_chip(gu: &mut GameUi, r: [f32; 4], label: &str) {
+    paint_pill(gu, r, [0.93, 0.91, 0.84, 0.94]);
+    let y = r[1] + (r[3] - 16.0) * 0.5;
+    gu.companion_text_ink(label, r[0] + r[2] * 0.5, y, 1, super::thor_map::MAP_INK);
+}
+
 fn in_rect(p: [f32; 2], r: [f32; 4]) -> bool {
     p[0] >= r[0] && p[1] >= r[1] && p[0] < r[0] + r[2] && p[1] < r[1] + r[3]
 }
@@ -10059,6 +10401,9 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
     match id {
         Wid::Tab(t) => t as u64,
         Wid::Menu => 1 << 16,
+        Wid::NavMore => 59 << 16,
+        Wid::NavShrink => 60 << 16,
+        Wid::NavClose => 61 << 16,
         Wid::Zoom(i) => 2 << 16 | i as u64,
         Wid::Filter(i) => 3 << 16 | i as u64,
         Wid::AutoScan => 32 << 16,
@@ -10117,6 +10462,9 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
     Some(match id {
         Wid::Tab(t) => Kind::Tab(t),
         Wid::Menu => Kind::Menu,
+        Wid::NavMore => Kind::NavMore,
+        Wid::NavShrink => Kind::NavShrink,
+        Wid::NavClose => Kind::SheetClose,
         Wid::Zoom(i) => Kind::Zoom(if i == 0 { -1 } else { 1 }),
         Wid::Filter(i) => Kind::Filter(i),
         Wid::AutoScan => Kind::AutoScan,
@@ -12213,9 +12561,13 @@ mod tests {
         let screen = [1240u32, 1080];
         let density = 2.0;
         let sl = thor_logic::screen_layout(screen, density);
-        let wiki = thor_logic::wiki_layout(&sl, 0, true, false);
+        // The keyboard sits above the bar. After Shift the next tap is resolved from that page.
+        let mut page = sl;
+        let bar = thor_logic::nav_geom(&sl, &thor_logic::DEFAULT_NAV_PINS, 5, false, 4);
+        page.body[3] = (bar.pill[1] - page.body[1]).max(sl.target).min(page.body[3]);
+        let wiki = thor_logic::wiki_layout(&page, 0, true, false);
         let area = wiki.keys.expect("search keyboard");
-        let letters = thor_logic::keys_layout(&sl, area, true, false, 0);
+        let letters = thor_logic::keys_layout(&page, area, true, false, 0);
         let mut m = Model::new();
         m.note_density(density);
         m.tab = 5;
@@ -12279,9 +12631,12 @@ mod tests {
         let screen = [1240u32, 1080];
         let density = 2.0;
         let sl = thor_logic::screen_layout(screen, density);
-        let wiki = thor_logic::wiki_layout(&sl, 0, true, false);
+        let mut page = sl;
+        let bar = thor_logic::nav_geom(&sl, &thor_logic::DEFAULT_NAV_PINS, 5, false, 4);
+        page.body[3] = (bar.pill[1] - page.body[1]).max(sl.target).min(page.body[3]);
+        let wiki = thor_logic::wiki_layout(&page, 0, true, false);
         let area = wiki.keys.expect("search keyboard");
-        let letters = thor_logic::keys_layout(&sl, area, true, false, 0);
+        let letters = thor_logic::keys_layout(&page, area, true, false, 0);
         let symbols = thor_logic::keys_layout(&sl, area, true, true, 0);
         let mut m = Model::new();
         m.note_density(density);
@@ -12336,17 +12691,22 @@ mod tests {
         assert_eq!(m.search, symbol.to_string(), "the symbol under the finger, not {wrong}");
 
         // Gear's first slot, tapped in the same batch as the Gear tab. A zoom painted on the map must not run.
-        assert!(!sl.menu, "this panel has a tab bar");
-        let frame = thor_logic::bars(&sl);
-        let gear_tab = frame.tabs.iter().find(|(id, _)| *id == 1).map(|(_, r)| *r).unwrap();
-        let gear = thor_logic::gear_layout(&sl);
-        let (slot, slot_r) = gear.visible(0.0).into_iter().next().expect("a gear slot");
+        // Gear is not a pinned tab, so the first tap is a painted tab hit, not a bar button.
+        assert!(!sl.menu, "the page is the whole panel");
         let mut m = Model::new();
         m.note_density(density);
+        m.tab = 1;
+        let page = m.focus_in();
+        let slot_w =
+            thor_focus::widgets(&sl, &page).into_iter().find(|w| matches!(w.id, Wid::Gear(_))).expect("a gear slot");
+        let slot = match slot_w.id {
+            Wid::Gear(s) => s,
+            _ => 0,
+        };
+        let slot_r = slot_w.rect;
+        let gear_tab = [4.0, sl.size[1] as f32 - 28.0, 36.0, 20.0];
         m.tab = 0;
-        for (id, r) in &frame.tabs {
-            m.hits.push((*r, Kind::Tab(*id)));
-        }
+        m.hits.push((gear_tab, Kind::Tab(1)));
         m.hits.push((slot_r, Kind::Zoom(1)));
         let mut span = 160.0;
         let tab_at = at(gear_tab);
@@ -12669,25 +13029,29 @@ mod tests {
     }
 
     #[test]
-    fn opening_the_menu_then_a_tab_uses_the_menu() {
+    fn opening_the_sheet_then_a_tab_uses_the_sheet() {
         let screen = [160u32, 800];
         let density = 1.0;
         let sl = thor_logic::screen_layout(screen, density);
-        assert!(sl.menu, "this panel is the menu, not a tab bar");
-        let frame = thor_logic::bars(&sl);
-        let button = frame.menu_button.expect("menu button");
-        let open = thor_focus::FocusIn { tab: 4, menu_open: true, ..Default::default() };
-        let gear = thor_focus::widgets(&sl, &open)
-            .into_iter()
-            .find(|w| matches!(w.id, Wid::Tab(1)))
-            .map(|w| w.rect)
-            .expect("gear row");
+        assert!(!sl.menu, "the sheet replaces the old menu fallback");
         let mut m = Model::new();
         m.note_density(density);
         m.tab = 4;
         m.search_on = true;
         m.search = String::new();
-        m.hits.push((button, Kind::Menu));
+        let button = thor_focus::widgets(&sl, &m.focus_in())
+            .into_iter()
+            .find(|w| w.id == Wid::NavMore)
+            .map(|w| w.rect)
+            .expect("more");
+        m.nav_sheet = true;
+        let gear = thor_focus::widgets(&sl, &m.focus_in())
+            .into_iter()
+            .find(|w| matches!(w.id, Wid::Tab(1)))
+            .map(|w| w.rect)
+            .expect("gear cell");
+        m.nav_sheet = false;
+        m.hits.push((button, Kind::NavMore));
         m.hits.push((gear, Kind::Char('z')));
         let at = |r: [f32; 4]| {
             let c = [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
@@ -12710,9 +13074,35 @@ mod tests {
             screen,
             &mut span,
         );
-        assert!(m.menu_open || m.tab == 1, "the menu opened");
-        assert_eq!(m.tab, 1, "the menu row is the gear tab, not the letter under it");
+        assert!(!m.nav_sheet, "the sheet closes once a tab is chosen");
+        assert_eq!(m.tab, 1, "the sheet cell is the gear tab, not the letter under it");
         assert!(m.search.is_empty(), "the painted letter was not typed: {}", m.search);
+    }
+
+    #[test]
+    fn nav_pins_load_from_config_and_back_closes_the_sheet() {
+        let mut m = Model::new();
+        let mut cfg = crate::config::Config::default();
+        cfg.thor_nav_pins = vec![0, 1, 2];
+        cfg.thor_nav_shrunk = true;
+        m.absorb(Vec::new(), &mut cfg);
+        assert_eq!(&m.nav_pins[..m.nav_n as usize], &[0, 1, 2]);
+        assert!(m.nav_shrunk);
+        m.nav_sheet = true;
+        assert!(!m.pad_back(), "closing the sheet does not hand the pad back to the game");
+        assert!(!m.nav_sheet);
+        m.nav_pins = [0, 1, 2, 3, 4];
+        m.nav_n = 5;
+        m.toggle_nav_pin(5, &mut cfg);
+        assert_eq!(m.nav_n, 5, "a sixth pin is refused");
+        assert!(m.nav_note_until.is_some());
+        assert_eq!(cfg.thor_nav_pins, vec![0, 1, 2], "the refused pin is not saved");
+        m.toggle_nav_pin(4, &mut cfg);
+        assert_eq!(cfg.thor_nav_pins, vec![0, 1, 2, 3]);
+        m.nav_shrunk = false;
+        m.nav_dirty = true;
+        m.absorb(Vec::new(), &mut cfg);
+        assert!(!cfg.thor_nav_shrunk);
     }
 
     #[test]
@@ -12850,7 +13240,10 @@ mod tests {
         let mut m = Model::new();
         m.tab = thor_logic::CHAT_TAB;
         let layout = thor_logic::screen_layout([1920, 1080], 2.0);
-        let chrome = crate::client::thor_chat::chat_layout(&layout, layout.body, false, false);
+        let mut log_body = layout.body;
+        let bar = thor_logic::nav_geom(&layout, &thor_logic::DEFAULT_NAV_PINS, 5, false, 4);
+        log_body[3] = (bar.pill[1] - log_body[1]).max(layout.target).min(log_body[3]);
+        let chrome = crate::client::thor_chat::chat_layout(&layout, log_body, false, false);
         let vis = crate::client::thor_chat::visible_rows(chrome.log[3]);
         let (mut log, _) = chat_log(vis + 10);
         let mut measure = |s: &str| s.chars().count() as f32 * 8.0;

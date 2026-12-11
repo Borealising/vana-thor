@@ -163,6 +163,12 @@ impl Shared {
     }
 }
 
+/// Closes the More sheet. True when it was open, so Android Back does not open the keyboard.
+#[cfg(target_os = "android")]
+pub(super) fn close_nav_sheet() -> bool {
+    shared().model.close_nav_sheet()
+}
+
 #[cfg(target_os = "android")]
 fn shared() -> std::sync::MutexGuard<'static, Shared> {
     static SHARED: Mutex<Shared> = Mutex::new(Shared::empty());
