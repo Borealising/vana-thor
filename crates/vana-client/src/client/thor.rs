@@ -169,6 +169,30 @@ pub(super) fn close_nav_sheet() -> bool {
     shared().model.close_nav_sheet()
 }
 
+/// Back: a server menu first, then the More sheet.
+#[cfg(target_os = "android")]
+pub(super) fn system_back(world: &mut super::World) -> bool {
+    shared().model.system_back(Some(world))
+}
+
+/// Notes the server menu before the pad is polled.
+#[cfg(target_os = "android")]
+pub(super) fn sync_menu(world: &super::World) {
+    shared().model.sync_menu(world);
+}
+
+/// True while B should stay with the sheet or a server menu.
+#[cfg(target_os = "android")]
+pub(super) fn blocks_pad_cancel() -> bool {
+    shared().model.blocks_pad_cancel()
+}
+
+/// B while the pad is with the game. True when this frame's B must not reach the game.
+#[cfg(target_os = "android")]
+pub(super) fn eat_cancel(world: &mut super::World, down: bool) -> bool {
+    shared().model.eat_cancel(down, Some(world))
+}
+
 #[cfg(target_os = "android")]
 fn shared() -> std::sync::MutexGuard<'static, Shared> {
     static SHARED: Mutex<Shared> = Mutex::new(Shared::empty());

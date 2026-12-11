@@ -128,12 +128,22 @@ const NUMBERS: [&str; 32] = [
 /// Column letters along the top of `area`, row numbers down the left. A label is kept when its cell centre
 /// is inside the area (8 px in, so a glyph is not cut in half) and on the 512-pixel picture. Pan and zoom
 /// move the centres with the picture. `show` is false in a room or without ground, where the game draws no grid.
-pub fn place_axes(region: &Region, xf: &Xform, area: [f32; 4], show: bool, out: &mut Vec<AxisLabel>) {
+pub fn place_axes(
+    region: &Region,
+    xf: &Xform,
+    area: [f32; 4],
+    show: bool,
+    avoid: [f32; 4],
+    out: &mut Vec<AxisLabel>,
+) {
     out.clear();
     if !show {
         return;
     }
     let (left, top, right, bottom) = (area[0] + 8.0, area[1] + 8.0, area[0] + area[2] - 8.0, area[1] + area[3] - 8.0);
+    let blocked = avoid[2] > 1.0 && avoid[3] > 1.0;
+    let (ax0, ay0) = (avoid[0], avoid[1]);
+    let (ax1, ay1) = (avoid[0] + avoid[2], avoid[1] + avoid[3]);
     // The picture is 512 px. Cells run A–P and 1–16; Q–Z and 17–32 sit in the margin past the image.
     for n in 0..16 {
         let mpx = region.ox as i32 + 16 + n * 32 + 16;
@@ -144,7 +154,11 @@ pub fn place_axes(region: &Region, xf: &Xform, area: [f32; 4], show: bool, out: 
         if at[0] < left || at[0] > right {
             continue;
         }
-        out.push(AxisLabel { text: LETTERS[n as usize], at: [at[0], area[1] + 1.0], cell: (n, 0), column: true });
+        let mut ly = area[1] + 1.0;
+        if blocked && at[0] >= ax0 - 4.0 && at[0] <= ax1 + 4.0 {
+            ly = ly.max(ay1 + 1.0);
+        }
+        out.push(AxisLabel { text: LETTERS[n as usize], at: [at[0], ly], cell: (n, 0), column: true });
     }
     for n in 0..16 {
         let mpy = region.oy as i32 + 16 + n * 32 + 16;
@@ -155,7 +169,11 @@ pub fn place_axes(region: &Region, xf: &Xform, area: [f32; 4], show: bool, out: 
         if at[1] < top || at[1] > bottom {
             continue;
         }
-        out.push(AxisLabel { text: NUMBERS[n as usize], at: [area[0] + 1.0, at[1]], cell: (0, n), column: false });
+        let mut lx = area[0] + 1.0;
+        if blocked && at[1] >= ay0 - 4.0 && at[1] <= ay1 + 4.0 {
+            lx = lx.max(ax1 + 1.0);
+        }
+        out.push(AxisLabel { text: NUMBERS[n as usize], at: [lx, at[1]], cell: (0, n), column: false });
     }
 }
 
@@ -943,11 +961,15 @@ pub fn publish_marks(zone: u16, pins: &[Pin], track: Option<(f32, f32)>) {
 
 /// The pins list over a short map. `f32::clamp` panics when its lower bound is above its upper bound,
 /// which a map under 40 px tall used to hit.
-pub fn pin_panel_rect(area: [f32; 4]) -> [f32; 4] {
-    let w = area[2].min(300.0).max(40.0);
-    let room = (area[3] - 20.0).max(1.0);
-    let h = (area[3] * 0.7).clamp(36.0_f32.min(room), room);
-    [area[0] + 2.0, area[1] + 18.0, w, h]
+/// The pins list, starting at `below` (under the control stack) and ending by `floor` (the bar's top).
+pub fn pin_panel_rect(area: [f32; 4], below: f32, floor: f32) -> [f32; 4] {
+    let w = area[2].min(300.0).max(40.0).min(area[2].max(1.0));
+    let top = below.max(area[1]);
+    let limit = if floor > top + 1.0 { floor.min(area[1] + area[3]) } else { area[1] + area[3] };
+    let room = (limit - top).max(1.0);
+    let want = area[3] * 0.7;
+    let h = if room < 36.0 { room } else { want.clamp(36.0, room) };
+    [area[0] + 2.0, top, w, h]
 }
 
 /// How a walk search ended. `Working` means another step can run.
@@ -1169,7 +1191,7 @@ mod tests {
         // Whole map, no pan: every cell centre of the 512 image is on the picture.
         let xf = xform(&r, area, 512.0, [0.0, 0.0], (0.0, 0.0));
         let mut labels = Vec::new();
-        place_axes(&r, &xf, area, true, &mut labels);
+        place_axes(&r, &xf, area, true, [0.0; 4], &mut labels);
         let g = labels.iter().find(|l| l.column && l.text == "G").expect("column G");
         assert_eq!(g.cell.0, 6);
         assert_eq!(cell_centre(&r, 6, true), -264 + 16 + 6 * 32 + 16);
@@ -1198,15 +1220,15 @@ mod tests {
         let mut moved = Vec::new();
         let a = xform(&r, area, 512.0, [0.0, 0.0], (-200.0, -1050.0));
         let b = xform(&r, area, 512.0, [30.0, -12.0], (-200.0, -1050.0));
-        place_axes(&r, &a, area, true, &mut still);
-        place_axes(&r, &b, area, true, &mut moved);
+        place_axes(&r, &a, area, true, [0.0; 4], &mut still);
+        place_axes(&r, &b, area, true, [0.0; 4], &mut moved);
         let ga = still.iter().find(|l| l.text == "G" && l.column).unwrap();
         let gb = moved.iter().find(|l| l.text == "G" && l.column).unwrap();
         assert!((ga.at[0] - gb.at[0] - 30.0).abs() < 0.01, "pan slides the letter");
         // A closer zoom (half the span) doubles the gap between G and H.
         let close = xform(&r, area, 256.0, [0.0, 0.0], (-200.0, -1050.0));
         let mut near = Vec::new();
-        place_axes(&r, &close, area, true, &mut near);
+        place_axes(&r, &close, area, true, [0.0; 4], &mut near);
         let gap = |ls: &[AxisLabel]| {
             let g = ls.iter().find(|l| l.text == "G" && l.column).unwrap().at[0];
             let h = ls.iter().find(|l| l.text == "H" && l.column).unwrap().at[0];
@@ -1499,7 +1521,7 @@ mod tests {
             at[0]
         );
         let mut labels = Vec::new();
-        place_axes(&r, &xf, area, true, &mut labels);
+        place_axes(&r, &xf, area, true, [0.0; 4], &mut labels);
         assert!(labels.iter().all(|l| l.text != "Q"), "Q is past the 512 px picture");
         for l in &labels {
             if l.column {
@@ -1509,17 +1531,17 @@ mod tests {
                 assert!(n <= 16, "{n}");
             }
         }
-        place_axes(&r, &xf, area, false, &mut labels);
+        place_axes(&r, &xf, area, false, [0.0; 4], &mut labels);
         assert!(labels.is_empty(), "a room draws no axes");
     }
 
     #[test]
     fn a_short_map_does_not_panic_the_pins_list() {
         let area = [0.0, 10.0, 120.0, 30.0];
-        let panel = pin_panel_rect(area);
+        let panel = pin_panel_rect(area, area[1] + 18.0, area[1] + area[3]);
         assert!(panel[3].is_finite() && panel[3] >= 1.0, "{panel:?}");
         assert!(panel[3] <= 30.0, "{panel:?}");
-        let tall = pin_panel_rect([0.0, 0.0, 200.0, 400.0]);
+        let tall = pin_panel_rect([0.0, 0.0, 200.0, 400.0], 18.0, 400.0);
         assert!((tall[3] - 280.0).abs() < 0.1, "{tall:?}");
     }
 

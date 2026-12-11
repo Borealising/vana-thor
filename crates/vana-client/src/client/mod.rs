@@ -20479,6 +20479,10 @@ impl App {
         // The Controller window waiting for a button: the pad goes to it.
         let capture = matches!(&self.phase, Phase::World(w) if w.padcfg.open && w.padcfg.listening.is_some());
         let ctx = gamepad::Ctx { menu, palette, tabs, field, keyboard, party_cursor, capture };
+        #[cfg(target_os = "android")]
+        if let Phase::World(w) = &self.phase {
+            thor::sync_menu(w);
+        }
         let phase = &mut self.phase;
         let pad_away = thor_focus::focused();
         let axis_dead = self.cfg.gamepad_deadzone;
@@ -20488,6 +20492,12 @@ impl App {
             }
             // Buttons held across leaving the companion are not new downs until they are released.
             let b = thor_focus::mods_see(b, on);
+            #[cfg(target_os = "android")]
+            let b = if !pad_away && thor::blocks_pad_cancel() {
+                b.into_iter().filter(|n| *n != 0).collect()
+            } else {
+                b
+            };
             let a = thor_focus::mods_axes(a, on, axis_dead);
             match phase {
                 Phase::World(w) => lua::input::pad_filter(w, &b, a, on),
@@ -20496,7 +20506,7 @@ impl App {
         };
         #[cfg(windows)]
         self.gamepad.set_window(&gfx.window);
-        let pad = self.gamepad.poll(&self.cfg, gfx.window.has_focus(), ctx, dt, &mut to_mods);
+        let mut pad = self.gamepad.poll(&self.cfg, gfx.window.has_focus(), ctx, dt, &mut to_mods);
         // FUN_10007ae0: the frame's rumble, from the world only (the creator's foley tracks carry none).
         let sum = if let Phase::World(w) = &self.phase { rumble_sum(w) } else { 0 };
         self.gamepad.rumble(&self.cfg, gfx.window.has_focus(), sum, dt);
@@ -20518,7 +20528,7 @@ impl App {
                 if select == 0 { gamepad::bit(16) } else { select },
             )
         };
-        let routed = thor_focus::route(
+        let mut routed = thor_focus::route(
             &pad.buttons,
             pad.di,
             pad.pad,
@@ -20546,6 +20556,20 @@ impl App {
             if release {
                 thor_focus::give_back();
                 thor_focus::note_exit_holds(&pad.buttons, pad.axes, self.cfg.gamepad_deadzone);
+            }
+        }
+        #[cfg(target_os = "android")]
+        if !routed.focused && !routed.entered {
+            if let Phase::World(w) = &mut self.phase {
+                let down = pad.buttons.contains(&0);
+                if thor::eat_cancel(w, down) {
+                    let mask = self.gamepad.slots_of(&[0]);
+                    let mask = if mask == 0 { gamepad::bit(gamepad::slot::CANCEL) } else { mask };
+                    routed.pad &= !mask;
+                    if mask & gamepad::bit(gamepad::slot::CANCEL) != 0 {
+                        pad.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Escape, .. }));
+                    }
+                }
             }
         }
         // Mods' input.pad, after the routing: nothing while the companion has the pad, and a stick held on the way

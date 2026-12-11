@@ -393,6 +393,22 @@ fn default_nav_pins() -> Vec<u8> {
     vec![0, 7, 2, 10, 13]
 }
 
+/// A pin that is not a tab id is dropped. A value that is not a list of ids does not fail the file.
+fn de_nav_pins<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let Some(list) = value.as_array() else {
+        return Ok(default_nav_pins());
+    };
+    let mut out = Vec::new();
+    for el in list {
+        let Some(n) = el.as_u64() else { continue };
+        if n < 14 {
+            out.push(n as u8);
+        }
+    }
+    Ok(out)
+}
+
 /// serde default for options that stay on when an older config has no field for them.
 fn default_on() -> bool {
     true
@@ -684,7 +700,7 @@ pub struct Config {
     pub thor_fps_migrated: bool,
     /// Tabs pinned on the companion's floating bar, at most five. Missing key: Map, Chat, Party, Progress, Crossbar.
     /// An empty list is a bar with only More and the shrink button.
-    #[serde(default = "default_nav_pins")]
+    #[serde(default = "default_nav_pins", deserialize_with = "de_nav_pins")]
     pub thor_nav_pins: Vec<u8>,
     /// The floating bar is folded to the corner button.
     #[serde(default)]
@@ -2099,6 +2115,10 @@ mod tests {
         assert!(back.thor_nav_shrunk);
         let empty: Config = serde_json::from_str(r#"{"thor_nav_pins":[]}"#).unwrap();
         assert!(empty.thor_nav_pins.is_empty());
+        let dropped: Config = serde_json::from_str(r#"{"thor_nav_pins":[0,300,-1,"Map",2]}"#).unwrap();
+        assert_eq!(dropped.thor_nav_pins, vec![0, 2]);
+        let wrong: Config = serde_json::from_str(r#"{"thor_nav_pins":"Map"}"#).unwrap();
+        assert_eq!(wrong.thor_nav_pins, vec![0, 7, 2, 10, 13]);
     }
 
     /// The Time tab is on unless the setting says off, including a config saved before the field existed.

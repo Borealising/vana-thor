@@ -165,11 +165,15 @@ pub struct Hold {
     dir_ms: u32,
     zoom: i8,
     zoom_ms: u32,
+    /// R3 is down. Fold waits for the release.
+    r3_down: bool,
+    /// Select was down at some point during this R3 press, or R3 was already held when focus arrived.
+    r3_tainted: bool,
 }
 
 impl Hold {
     pub const fn fresh() -> Self {
-        Self { dir: None, dir_ms: 0, zoom: 0, zoom_ms: 0 }
+        Self { dir: None, dir_ms: 0, zoom: 0, zoom_ms: 0, r3_down: false, r3_tainted: false }
     }
 }
 
@@ -722,9 +726,20 @@ pub fn commands(
     if edge(3) {
         out.push(Cmd::Activate);
     }
-    // R3 folds the bar. Select+R3 is the chord that leaves the companion, so R3 with Select held is not this.
-    if edge(13) && !down(15) {
-        out.push(Cmd::Fold);
+    // R3 folds the bar on release, and only when Select was never down during that press.
+    // Select+R3, in either order, stays the chord that leaves the companion.
+    let r3 = down(13);
+    if r3 && !hold.r3_down {
+        hold.r3_down = true;
+        hold.r3_tainted = down(15) || was(13);
+    } else if r3 && down(15) {
+        hold.r3_tainted = true;
+    } else if !r3 && hold.r3_down {
+        if !hold.r3_tainted {
+            out.push(Cmd::Fold);
+        }
+        hold.r3_down = false;
+        hold.r3_tainted = false;
     }
     if tab == 4 {
         if edge(1) {
@@ -979,7 +994,7 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         bestiary: page.bestiary_tab,
     };
     if page.nav_sheet {
-        let (ids, n) = thor_logic::sheet_ids(shown);
+        let (ids, n) = thor_logic::sheet_ids(shown, &page.nav_pins, page.nav_n);
         let sheet = thor_logic::nav_sheet(layout, &ids, n);
         for (id, r) in sheet.cells.iter().take(sheet.n as usize) {
             push(&mut out, Wid::Tab(*id), *r);
@@ -987,11 +1002,13 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         push(&mut out, Wid::NavClose, sheet.close);
         return out;
     }
-    // Page controls stop at the bar, so the stick can move down onto it.
-    let mut layout = *layout;
+    // The stick's targets stop at the bar, so it can move down onto the pill. Drawing still
+    // uses the full panel on a scrolling page; these rects are only what the pad focuses.
     let (pins, pin_n) = thor_logic::visible_pins(&page.nav_pins, page.nav_n, shown);
-    let bar = thor_logic::nav_geom(&layout, &pins, pin_n, page.nav_shrunk, 4);
-    layout.body[3] = (bar.pill[1] - layout.body[1]).max(layout.target).min(layout.body[3]);
+    let bar = thor_logic::nav_geom(layout, &pins, pin_n, page.nav_shrunk, page.tab);
+    let mut layout = *layout;
+    let top = bar.pill[1];
+    layout.body[3] = (top - layout.body[1]).max(layout.target).min(layout.body[3]);
     if page.help {
         let card = thor_logic::help_frame(layout.body, layout.target, page.help_rows.max(1));
         let bh = layout.target.min(card[3]).max(1.0);
@@ -1006,7 +1023,7 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
                 push(&mut out, Wid::Page(1), [next_x, by, bw, close_h]);
             }
         }
-        push_nav(&mut out, &layout, page, shown, &pins, pin_n);
+        push_nav(&mut out, &layout, page, &pins, pin_n);
         return out;
     }
     match page.tab {
@@ -1038,23 +1055,14 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         thor_logic::CROSSBAR_TAB => push(&mut out, Wid::List, layout.body),
         _ => {}
     }
-    push_nav(&mut out, &layout, page, shown, &pins, pin_n);
+    push_nav(&mut out, &layout, page, &pins, pin_n);
     out
 }
 
-fn push_nav(
-    out: &mut Vec<Widget>,
-    layout: &ScreenLayout,
-    page: &FocusIn,
-    shown: thor_logic::Shown,
-    pins: &[u8],
-    pin_n: u8,
-) {
-    let _ = shown;
-    let chars = thor_logic::tab_name(page.tab).chars().count().min(12) as u8;
+fn push_nav(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn, pins: &[u8], pin_n: u8) {
     // The bar is placed on the full panel. `layout` here may already be the shortened page.
     let full = ScreenLayout { body: [0.0, 0.0, layout.size[0] as f32, layout.size[1] as f32], ..*layout };
-    let bar = thor_logic::nav_geom(&full, pins, pin_n, page.nav_shrunk, chars);
+    let bar = thor_logic::nav_geom(&full, pins, pin_n, page.nav_shrunk, page.tab);
     if bar.shrunk {
         push(out, Wid::NavShrink, bar.pill);
         return;
@@ -1352,7 +1360,7 @@ mod tests {
                 let layout = thor_logic::screen_layout(px, density);
                 // The list stops at the bar, the same body `widgets` gives the item page.
                 let mut laid = layout;
-                let bar = thor_logic::nav_geom(&layout, &thor_logic::DEFAULT_NAV_PINS, 5, false, 4);
+                let bar = thor_logic::nav_geom(&layout, &thor_logic::DEFAULT_NAV_PINS, 5, false, 0);
                 laid.body[3] = (bar.pill[1] - laid.body[1]).max(layout.target).min(laid.body[3]);
                 let list = thor_logic::items_layout(&laid, 1).list;
                 let row_h = layout.target;
@@ -1515,10 +1523,22 @@ mod tests {
         assert_eq!(ws[step(&ws, at(Wid::NavShrink), Dir::Left).unwrap()].id, Wid::NavMore);
         let l1 = commands(&[8], &[], [0.0; 6], &mut Hold::fresh(), 0, 0, false, 16);
         assert!(l1.iter().any(|c| *c == Cmd::Tab(-1)), "L1 still steps tabs, pinned or not");
-        let fold = commands(&[13], &[], [0.0; 6], &mut Hold::fresh(), 0, 0, false, 16);
-        assert!(fold.iter().any(|c| *c == Cmd::Fold), "R3 folds the bar");
-        let chord = commands(&[13, 15], &[], [0.0; 6], &mut Hold::fresh(), 0, 0, false, 16);
+        let mut hold = Hold::fresh();
+        let down = commands(&[13], &[], [0.0; 6], &mut hold, 0, 0, false, 16);
+        assert!(!down.iter().any(|c| *c == Cmd::Fold), "R3 waits for the release");
+        let fold = commands(&[], &[13], [0.0; 6], &mut hold, 0, 0, false, 16);
+        assert!(fold.iter().any(|c| *c == Cmd::Fold), "R3 folds the bar on release");
+        let mut early = Hold::fresh();
+        let _ = commands(&[13], &[], [0.0; 6], &mut early, 0, 0, false, 16);
+        let _ = commands(&[13, 15], &[13], [0.0; 6], &mut early, 0, 0, false, 16);
+        let leaked = commands(&[], &[13, 15], [0.0; 6], &mut early, 0, 0, false, 16);
+        assert!(!leaked.iter().any(|c| *c == Cmd::Fold), "Select during the press is not a fold");
+        let mut late = Hold::fresh();
+        let _ = commands(&[15], &[], [0.0; 6], &mut late, 0, 0, false, 16);
+        let chord = commands(&[13, 15], &[15], [0.0; 6], &mut late, 0, 0, false, 16);
         assert!(!chord.iter().any(|c| *c == Cmd::Fold), "Select+R3 stays the focus chord");
+        let up = commands(&[], &[13, 15], [0.0; 6], &mut late, 0, 0, false, 16);
+        assert!(!up.iter().any(|c| *c == Cmd::Fold), "releasing the chord does not fold");
     }
 
     #[test]
