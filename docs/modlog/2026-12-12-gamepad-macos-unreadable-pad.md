@@ -1,0 +1,20 @@
+## Gamepad: a pad gilrs lists but cannot read on macOS goes to the GameController framework (ours, 2026-12-12)
+
+Nothing here is retail's: retail has no macOS client. It is about the device layer under `client/gamepad.rs`.
+
+- A DualSense Edge (054C:0DF2) on Bluetooth, macOS 27: gilrs lists it ("PS5 Controller") and no button or stick
+  ever reads. Checked with an IOHIDManager listener beside the running client: in 4 s the pad sent 525 input
+  reports, all report 0x31 (78 bytes), and the only HID element that changed was report 0x31's one element, on
+  vendor page 0xFF00 (usage 0x3B). No element of report 0x01 (the sticks, hat and buttons gilrs reads) changed.
+- Inferred, not traced: what puts the pad in that mode. The DualSense sends report 0x01 on Bluetooth until its
+  extended mode is asked for; macOS's own controller support is the likely asker.
+- Ours: `client/gamepad_mute.rs` listens to the game controllers' input reports (the three usages gilrs matches,
+  not seized) and calls a pad mute while it sends at least 30 reports a second that have vendor-defined elements
+  only and none with an input element on a standard usage page. Only then is Apple's GameController framework
+  asked for its pads (`client/gamepad_gc.rs`, the `extendedGamepad` profile of `GCController.current`), and its
+  pad plays only while gilrs's chosen pad is mute. A pad gilrs reads, or an idle one, never reaches the framework
+  and is read as before. `gamepad_background` sets the framework's `shouldMonitorBackgroundEvents`.
+- Checked on the same pad: the listener called it mute after its second window, and the framework listed it with
+  the extended profile. Open, not yet seen in game: the buttons and sticks through the client's own window (an
+  untouched pad reads all zeros through the framework, so the check without a player shows nothing more), and the
+  rumble (it still goes to gilrs's pad, which is not expected to take it in this mode).

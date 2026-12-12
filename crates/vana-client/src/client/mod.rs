@@ -63,6 +63,10 @@ mod footsteps;
 mod game_ui;
 mod gamepad;
 mod gamepad_dinput;
+#[cfg(target_os = "macos")]
+mod gamepad_gc;
+#[cfg(target_os = "macos")]
+mod gamepad_mute;
 #[cfg(target_os = "linux")]
 mod gamepad_sdl;
 #[cfg(any(windows, test))]
