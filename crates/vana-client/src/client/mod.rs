@@ -701,7 +701,7 @@ struct Entity {
     /// +0x13c bit 0 (event op 0xac sub 4; only the entity reset clears it): 0x00E leaves its position alone, and an
     /// event end reseats it though it is reserved (FUN_100ae3f0).
     keep_event_pos: bool,
-    /// +0x12c bit 17 (event op 0x94): FUN_100cbde0 (30261102_0) leaves out FUN_1006c280, which is both the viewport
+    /// +0x12c bit 17 (event op 0x94): FUN_100cbed0 (30261204_0) leaves out FUN_1006c370, which is both the viewport
     /// test and the occlusion test (`box_shown`); never cleared.
     no_occlusion: bool,
     /// +0x12c bit 26 (event op 0xa4): the eye near it does not fade it (FUN_100c63d0 sets model +0x664 to 1); cleared
@@ -710,6 +710,8 @@ struct Entity {
     /// Entity +0x130 bit 18 (0x00E u32 @0x28 bit 31): drawn at half alpha, over the near-camera fade. Our 0x037
     /// clears it.
     half_fade: bool,
+    /// Entity +0x130 bit 0 (0x00E u32 @0x28 bit 7; an 0x00D clears it): as `no_occlusion`, from the server.
+    no_screen_test: bool,
     /// GroundFlag or HackMove (net.rs EntityUpdate::no_snap): no event ground snap and no ground tilt.
     no_snap: bool,
     /// A door's id (0x00E SubKind 2, u32 @0x34); 0 for anything else.
@@ -2294,6 +2296,7 @@ fn self_entity(w: &World) -> Entity {
         no_occlusion: false,
         no_near_fade: false,
         half_fade: false,
+        no_screen_test: false,
         no_snap: false,
         door: 0,
         lift: None,
@@ -6024,6 +6027,7 @@ fn place_mogdoor(w: &mut World) {
             no_occlusion: false,
             no_near_fade: false,
             half_fade: false,
+            no_screen_test: false,
             no_snap: false,
             // FUN_101d2ff0: FUN_100acba0(_720) makes it a door as server doors are.
             door: myroom::DOOR,
@@ -7565,13 +7569,13 @@ fn box_on_screen(
 /// Tests 3-5 for one actor's box: Some when the actor is drawn, holding the rect and depth of the occlusion test
 /// that follows when there is one.
 ///
-/// FUN_100c63d0 (30261102_0) culls a box with all 8 corners behind the near plane. The viewport test is not there:
-/// it is FUN_1006c300's (called through FUN_1006c280 by FUN_100cbde0), which clamps the box's screen rect to the
-/// viewport, returns 0 for an empty one and else runs the occlusion test on it. FUN_100cbde0 calls it only with the
-/// entity's +0x12c bit 17 clear (`untested` is that bit, event op 0x94's), so an actor with the
-/// bit is drawn with its box off the screen. Cutscenes need that: a fight's motions carry the model many yalms from
-/// where the actor stands (zone 258 event 0, 10 to 14), and the camera follows the model, not the box.
-/// *(Not followed: +0x130 bit 0, which leaves the test out the same way; its writer is not known.)*
+/// FUN_100c64c0 (30261204_0) culls a box with all 8 corners behind the near plane. The viewport test is not there:
+/// it is FUN_1006c3f0's (called through FUN_1006c370 by FUN_100cbed0), which clamps the box's screen rect to the
+/// viewport, returns 0 for an empty one and else runs the occlusion test on it. FUN_100cbed0 calls it only with the
+/// entity's +0x12c bit 17 (event op 0x94) and +0x130 bit 0 (the 0x00E's u32 @0x28 bit 7) both clear; `untested` is
+/// either set. Such an actor is drawn with its box off the screen. Cutscenes need that: a fight's motions carry the
+/// model many yalms from where the actor stands (zone 258 event 0, 10 to 14), and the camera follows the model, not
+/// the box.
 fn box_shown(
     view: glam::Mat4,
     proj: glam::Mat4,
@@ -12567,6 +12571,7 @@ impl App {
                         no_occlusion: false,
                         no_near_fade: false,
                         half_fade: false,
+                        no_screen_test: false,
                         no_snap: e.no_snap.unwrap_or(false),
                         door: 0,
                         lift: None,
@@ -12771,6 +12776,9 @@ impl App {
                     }
                     if let Some(h) = e.half_fade {
                         entry.half_fade = h;
+                    }
+                    if let Some(t) = e.no_screen_test {
+                        entry.no_screen_test = t;
                     }
                     if let Some(m) = e.mon_stat
                         && m != entry.mon_stat
@@ -21096,8 +21104,13 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
             && !far_out.contains(id)
             && a.alpha > 0.0
             && let Some(b) = bx
-            && let Some(test) =
-                box_shown(cview, cproj, model, &box_corners(b), w.entities.get(id).is_some_and(|e| e.no_occlusion))
+            && let Some(test) = box_shown(
+                cview,
+                cproj,
+                model,
+                &box_corners(b),
+                w.entities.get(id).is_some_and(|e| e.no_occlusion || e.no_screen_test),
+            )
         {
             visible.insert(*id);
             match test {
