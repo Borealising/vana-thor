@@ -21,9 +21,20 @@ has ended).
 - A mod sound plays at `audio::MOD_PRIORITY` (10000: above the game's effects at 0, below the kept ambient loops
   at 20000), so on a full table a new game effect takes another effect's voice and never a mod's sound; only
   another mod sound can take it (mixer test `effects_do_not_take_a_mod_sound`).
+- The mods' sounds together hold half of the limit they play under at most (the effects limit, config 0029; at
+  least one voice): at that share the mixer gives a new mod sound the oldest mod sound's voice, with free voices or
+  without (`Cmd::PlaySe`, by the handles being `MOD_HANDLES` ones; test `mod_sounds_keep_to_half_the_limit`). Without
+  it a mod playing as many sounds as the limit filled the table with voices no effect may take, and every game
+  effect was dropped for want of a slot until one ended (a looping SeWave file never does). At a limit of 1 the one
+  voice is the mod sound's while it plays.
 - The `sound_end(handle, how)` event: each frame the handles that have left the list are raised with how they
   ended: "stopped" (a mod's `audio.stop` was handed over), "taken" (the mixer publishes the handles of stolen
   voices in `Status::stolen` before the alive list loses them, holding that list back a mix when it cannot, and
   the app reads the alive list first and the stolen handles second), else "finished"; "failed" at once when the bytes
   could not be decoded, or when there is no mixer to give them to (no audio device, or sound off: the queue is
   emptied all the same). Raised to every mod.
+- `Status::stolen` gets the mods' voices only (the game's own steals, in a fight or from the lobby's effect
+  engines, are nobody's to ask about), is made with its room (`Status::default`), is read by draining
+  (`Status::take_stolen`, so it keeps that room) and is never filled past it: the publish runs in the audio
+  callback and must not allocate. With nobody reading for more steals than the room (64), the ones past it are
+  dropped and those sounds end as "finished" (test `stolen_list_keeps_its_room`).

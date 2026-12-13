@@ -86,7 +86,8 @@ const CALL: u32 = 0xffff_ff02;
 /// the fixed ones above).
 pub const MOD_HANDLES: std::ops::Range<u32> = 0x4d4f_0000..0x4d50_0000;
 /// The mixer priority of a Lua mod's sound. Ours, not retail's: the game's effects play at 0 and its ambient loops
-/// at 20000 (kept from stealing), so a mod's sound is above the first and below the second.
+/// at 20000 (kept from stealing), so a mod's sound is above the first and below the second. No effect can take a
+/// mod sound's voice, so the mixer holds the mods' sounds together to half of the effects limit (`Cmd::PlaySe`).
 pub const MOD_PRIORITY: i32 = 10000;
 
 /// FUN_1024a1b0: a replaced flag-0x20 loop fades out over 0x96 sound steps (~2.5 s), in 60 Hz ticks for SeStop.
@@ -323,7 +324,9 @@ impl Audio {
     /// unlike the game's plain sound call it is not refused at the effects limit but takes a voice as play_voice
     /// does (a line a mod speaks must not be lost to a busy fight), and it is counted alive from here on. It plays
     /// at MOD_PRIORITY, above the game's effects (0), so a new effect on a full table takes another effect's voice
-    /// and never this one; only another mod sound can take it.
+    /// and never this one; only another mod sound can take it. The mods' sounds count against the effects limit
+    /// (config 0029) and together hold half of it at most, at least one voice: past that the mixer gives the new
+    /// one the oldest mod sound's voice, so the effects always have the rest.
     /// False when the bytes could not be played.
     pub fn play_bytes(&mut self, handle: u32, bytes: Arc<[u8]>, level: i32) -> bool {
         let lv = ((level as f32 * self.effects) as i32).clamp(0, 127) as u8;
@@ -387,10 +390,10 @@ impl Audio {
         self.send(Cmd::SeStop { handle, ticks });
     }
 
-    /// Handles of the voices a new sound took the place of since the last call (ours, for the mods' `sound_end`).
-    /// Read it after `alive`: a handle that list has lost is here by then.
+    /// Handles of the mods' voices a new sound took the place of since the last call (ours, for the mods'
+    /// `sound_end`). Read it after `alive`: a handle that list has lost is here by then.
     pub fn stolen(&self) -> Vec<u32> {
-        self.status.stolen.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default()
+        self.status.take_stolen()
     }
 
     /// Handles of the voices still playing, and those the mixer has not taken yet (a voice on its way counts as

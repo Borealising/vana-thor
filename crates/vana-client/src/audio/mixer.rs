@@ -210,8 +210,11 @@ struct Voice {
     kept: bool,
 }
 
+/// Room kept in the handle lists the mixer publishes into (`Status::taken`, `Status::stolen`) and gathers in
+/// (`taken_now`, `stolen_now`), so that publishing never allocates in the audio callback.
+const ROOM: usize = 64;
+
 /// Shared with the game thread: what the mixer is doing (for tests and the music logic).
-#[derive(Default)]
 pub struct Status {
     /// Music id playing + 1 (0 = none).
     pub bgm: AtomicU32,
@@ -220,16 +223,38 @@ pub struct Status {
     pub alive: std::sync::Mutex<Vec<u32>>,
     /// Handles whose play request the mixer (or the loader, on a failed read) has taken, since the last read.
     pub taken: std::sync::Mutex<Vec<u32>>,
-    /// Handles of the voices a new sound took the place of (a full table), since the last read. Ours, for the Lua
-    /// mods' `sound_end`: retail tells nobody.
+    /// Handles of the Lua mods' voices (MOD_HANDLES) a new sound took the place of, since the last read
+    /// (`take_stolen`). Ours, for the mods' `sound_end`: retail tells nobody. Only the mods' are listed, as nobody
+    /// asks about the game's, so the game's steals (a busy fight, the lobby's effect engines) put nothing here.
     pub stolen: std::sync::Mutex<Vec<u32>>,
+}
+
+impl Default for Status {
+    /// The lists start with their room: the mixer fills them from the audio callback.
+    fn default() -> Self {
+        Self {
+            bgm: AtomicU32::new(0),
+            voices: AtomicU32::new(0),
+            alive: std::sync::Mutex::new(Vec::with_capacity(VOICES)),
+            taken: std::sync::Mutex::new(Vec::with_capacity(ROOM)),
+            stolen: std::sync::Mutex::new(Vec::with_capacity(ROOM)),
+        }
+    }
+}
+
+impl Status {
+    /// The stolen handles since the last call. The shared list keeps its room (drained, not swapped for an empty
+    /// one), so the mixer's next publish does not allocate.
+    pub fn take_stolen(&self) -> Vec<u32> {
+        self.stolen.lock().map(|mut s| s.drain(..).collect()).unwrap_or_default()
+    }
 }
 
 pub struct Mixer {
     /// Play requests taken this mix, published to `Status::taken`.
     taken_now: Vec<u32>,
-    /// Voices stolen since the last publish, for `Status::stolen`. No more than its room are kept: at half of it
-    /// the publish waits for the lists, so it would take that many steals in one mix to lose one.
+    /// The mods' voices stolen since the last publish, for `Status::stolen`. No more than its room are kept: at
+    /// half of it the publish waits for the lists, so it would take that many steals in one mix to lose one.
     stolen_now: Vec<u32>,
     rx: Receiver<Cmd>,
     rate: u32,
@@ -276,8 +301,8 @@ impl Mixer {
             tick_left: tick_len,
             serial: 0,
             status,
-            taken_now: Vec::with_capacity(64),
-            stolen_now: Vec::with_capacity(64),
+            taken_now: Vec::with_capacity(ROOM),
+            stolen_now: Vec::with_capacity(ROOM),
             trash,
         }
     }
@@ -384,23 +409,34 @@ impl Mixer {
                 // Flag 0x20 (ambient loops): priority 20000 and kept from stealing.
                 let kept = flags & 0x20 != 0;
                 let priority = if kept { 20000 } else { priority };
-                // A free voice from the end (FUN_1023fc40) while under the limit, else the lowest priority below ours,
-                // oldest first (FUN_1023fb90).
-                let busy = self.voices.iter().flatten().count();
-                let free = limit == 0 || busy < limit as usize;
-                let slot = (0..VOICES).rev().find(|&i| free && self.voices[i].is_none()).or_else(|| {
-                    (0..VOICES)
-                        .filter(|&i| self.voices[i].as_ref().is_some_and(|v| !v.kept && v.priority <= priority))
-                        .min_by_key(|&i| {
-                            let v = self.voices[i].as_ref().unwrap();
-                            (v.priority, v.started)
-                        })
-                });
+                // Ours, not retail's: the Lua mods' sounds (MOD_HANDLES) together hold no more than half of the
+                // limit they play under, at least one voice. At that share a new one takes the oldest mod sound's
+                // voice, free slots or not. A game effect cannot take a mod sound's voice (MOD_PRIORITY), so
+                // without the share a table full of mod sounds would leave every effect unheard.
+                let is_mod = |h: u32| crate::audio::MOD_HANDLES.contains(&h);
+                let share = (limit as usize / 2).max(1);
+                let mods = || (0..VOICES).filter(|&i| self.voices[i].as_ref().is_some_and(|v| is_mod(v.handle)));
+                let slot = if limit != 0 && is_mod(handle) && mods().count() >= share {
+                    mods().min_by_key(|&i| self.voices[i].as_ref().unwrap().started)
+                } else {
+                    // A free voice from the end (FUN_1023fc40) while under the limit, else the lowest priority below
+                    // ours, oldest first (FUN_1023fb90).
+                    let busy = self.voices.iter().flatten().count();
+                    let free = limit == 0 || busy < limit as usize;
+                    (0..VOICES).rev().find(|&i| free && self.voices[i].is_none()).or_else(|| {
+                        (0..VOICES)
+                            .filter(|&i| self.voices[i].as_ref().is_some_and(|v| !v.kept && v.priority <= priority))
+                            .min_by_key(|&i| {
+                                let v = self.voices[i].as_ref().unwrap();
+                                (v.priority, v.started)
+                            })
+                    })
+                };
                 let Some(i) = slot else { return bin(&self.trash, dec) };
                 {
                     self.serial += 1;
                     if let Some(old) = self.voices[i].take() {
-                        if old.handle != 0 && self.stolen_now.len() < self.stolen_now.capacity() {
+                        if is_mod(old.handle) && self.stolen_now.len() < self.stolen_now.capacity() {
                             self.stolen_now.push(old.handle);
                         }
                         bin(&self.trash, old.src.dec);
@@ -502,7 +538,13 @@ impl Mixer {
             // waits a mix with them.
             let told = self.stolen_now.is_empty() || {
                 let s = if wait { self.status.stolen.lock().ok() } else { self.status.stolen.try_lock().ok() };
-                s.map(|mut s| s.extend(self.stolen_now.drain(..))).is_some()
+                // Into the room their list has and no further (never an allocation here): with nobody reading
+                // it for that many steals, the ones past it are dropped, and those sounds end as "finished".
+                s.map(|mut s| {
+                    let room = s.capacity() - s.len();
+                    s.extend(self.stolen_now.drain(..).take(room));
+                })
+                .is_some()
             };
             if told {
                 a.clear();
@@ -563,65 +605,137 @@ mod tests {
         assert_eq!(*m.status.taken.lock().unwrap(), vec![7]);
     }
 
+    /// A silent WAV of `samples` frames.
+    fn silence(samples: u32) -> Box<Decoder> {
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        for v in [16u32.to_le_bytes().to_vec(), 1u16.to_le_bytes().to_vec(), 1u16.to_le_bytes().to_vec()] {
+            wav.extend_from_slice(&v);
+        }
+        wav.extend_from_slice(&48000u32.to_le_bytes());
+        wav.extend_from_slice(&96000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(samples * 2).to_le_bytes());
+        wav.resize(wav.len() + samples as usize * 2, 0);
+        Box::new(Decoder::new(Arc::from(wav)).unwrap())
+    }
+
+    fn held(m: &Mixer) -> Vec<u32> {
+        let mut h: Vec<u32> = m.voices.iter().flatten().map(|v| v.handle).collect();
+        h.sort();
+        h
+    }
+
     /// On a full table a game effect (priority 0) takes the oldest effect's voice, not a mod's sound (MOD_PRIORITY)
-    /// that is older still; a mod's sound takes an effect's.
+    /// that is older still; a mod's sound takes an effect's. Only a mod's stolen voice is told of, and before the
+    /// alive list loses it.
     #[test]
     fn effects_do_not_take_a_mod_sound() {
-        let wav = |samples: u32| {
-            let mut wav = Vec::new();
-            wav.extend_from_slice(b"RIFF");
-            wav.extend_from_slice(&(36 + samples * 2).to_le_bytes());
-            wav.extend_from_slice(b"WAVEfmt ");
-            for v in [16u32.to_le_bytes().to_vec(), 1u16.to_le_bytes().to_vec(), 1u16.to_le_bytes().to_vec()] {
-                wav.extend_from_slice(&v);
-            }
-            wav.extend_from_slice(&48000u32.to_le_bytes());
-            wav.extend_from_slice(&96000u32.to_le_bytes());
-            wav.extend_from_slice(&2u16.to_le_bytes());
-            wav.extend_from_slice(&16u16.to_le_bytes());
-            wav.extend_from_slice(b"data");
-            wav.extend_from_slice(&(samples * 2).to_le_bytes());
-            wav.resize(wav.len() + samples as usize * 2, 0);
-            Box::new(Decoder::new(Arc::from(wav)).unwrap())
-        };
         let (tx, rx) = std::sync::mpsc::channel();
         let mut m = Mixer::new(rx, 48000, Arc::new(Status::default()));
         let play = |priority, handle| {
-            tx.send(Cmd::PlaySe { dec: wav(480_000), level: 127, pan: 0x40, priority, handle, limit: 3 }).unwrap()
+            tx.send(Cmd::PlaySe { dec: silence(480_000), level: 127, pan: 0x40, priority, handle, limit: 4 }).unwrap()
         };
-        let held = |m: &Mixer| {
-            let mut h: Vec<u32> = m.voices.iter().flatten().map(|v| v.handle).collect();
-            h.sort();
-            h
-        };
+        let line = |n: u32| play(crate::audio::MOD_PRIORITY, crate::audio::MOD_HANDLES.start + n);
+        let l = |n: u32| crate::audio::MOD_HANDLES.start + n;
         let mut out = vec![0f32; 2 * 480];
-        play(crate::audio::MOD_PRIORITY, 100); // the line, the oldest voice
+        line(0); // the line, the oldest voice
         play(0, 1);
         play(0, 2);
+        play(0, 3);
         m.render(&mut out);
-        assert_eq!(held(&m), vec![1, 2, 100]);
-        play(0, 3); // the table is at its limit: effect 1 goes
-        play(0, 4); // then effect 2
+        assert_eq!(held(&m), vec![1, 2, 3, l(0)]);
+        play(0, 4); // the table is at its limit: effect 1 goes
+        play(0, 5); // then effect 2
         m.render(&mut out);
-        assert_eq!(held(&m), vec![3, 4, 100]);
-        assert_eq!(std::mem::take(&mut *m.status.stolen.lock().unwrap()), vec![1, 2]);
+        assert_eq!(held(&m), vec![3, 4, 5, l(0)]);
+        // The game's own steals are not listed: nobody asks about them.
+        assert_eq!(m.status.take_stolen(), Vec::<u32>::new());
+        line(1); // a second line takes an effect's voice, not the first line's
+        m.render(&mut out);
+        assert_eq!(held(&m), vec![4, 5, l(0), l(1)]);
+        assert_eq!(m.status.take_stolen(), Vec::<u32>::new());
         // While the game thread has the stolen list, the alive list is not rewritten: it never loses a handle
         // before why is there to read.
         let status = m.status.clone();
         let busy = status.stolen.lock().unwrap();
-        play(crate::audio::MOD_PRIORITY, 101); // a second line takes an effect's voice, not the first line's
+        line(2); // a third is past the mods' share (half of 4): the first line goes
         m.render(&mut out);
-        assert_eq!(held(&m), vec![4, 100, 101]);
+        assert_eq!(held(&m), vec![4, 5, l(1), l(2)]);
         let listed = |m: &Mixer| {
             let mut a = m.status.alive.lock().unwrap().clone();
             a.sort();
             a
         };
-        assert_eq!(listed(&m), vec![3, 4, 100]);
+        assert_eq!(listed(&m), vec![4, 5, l(0), l(1)]);
         drop(busy);
         m.render(&mut out);
-        assert_eq!(listed(&m), vec![4, 100, 101]);
-        assert_eq!(*m.status.stolen.lock().unwrap(), vec![3]);
+        assert_eq!(listed(&m), vec![4, 5, l(1), l(2)]);
+        assert_eq!(m.status.take_stolen(), vec![l(0)]);
+        // With the mods at their share an effect still finds a voice: the oldest effect's.
+        play(0, 6);
+        m.render(&mut out);
+        assert_eq!(held(&m), vec![5, 6, l(1), l(2)]);
+    }
+
+    /// The mods' sounds hold half of the limit at most, with free voices or without: past it the oldest mod sound
+    /// gives way, so the other half is the game's effects' whatever the mods play.
+    #[test]
+    fn mod_sounds_keep_to_half_the_limit() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut m = Mixer::new(rx, 48000, Arc::new(Status::default()));
+        let play = |priority, handle, limit| {
+            tx.send(Cmd::PlaySe { dec: silence(480_000), level: 127, pan: 0x40, priority, handle, limit }).unwrap()
+        };
+        let l = |n: u32| crate::audio::MOD_HANDLES.start + n;
+        let mut out = vec![0f32; 2 * 480];
+        for n in 0..6 {
+            play(crate::audio::MOD_PRIORITY, l(n), 8);
+        }
+        m.render(&mut out);
+        assert_eq!(held(&m), vec![l(2), l(3), l(4), l(5)]);
+        assert_eq!(m.status.take_stolen(), vec![l(0), l(1)]);
+        for h in 1..=5 {
+            play(0, h, 8);
+        }
+        m.render(&mut out);
+        assert_eq!(held(&m), vec![2, 3, 4, 5, l(2), l(3), l(4), l(5)]);
+        // A limit of 1 leaves the mods the one voice.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut m = Mixer::new(rx, 48000, Arc::new(Status::default()));
+        for n in 0..2 {
+            let dec = silence(480_000);
+            let (priority, handle) = (crate::audio::MOD_PRIORITY, l(n));
+            tx.send(Cmd::PlaySe { dec, level: 127, pan: 0x40, priority, handle, limit: 1 }).unwrap();
+        }
+        m.render(&mut out);
+        assert_eq!(held(&m), vec![l(1)]);
+    }
+
+    /// Reading the stolen handles leaves the shared list its room, and the mixer never puts more in it than that:
+    /// publishing must not allocate in the audio callback.
+    #[test]
+    fn stolen_list_keeps_its_room() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut m = Mixer::new(rx, 48000, Arc::new(Status::default()));
+        let l = |n: u32| crate::audio::MOD_HANDLES.start + n;
+        let room = m.status.stolen.lock().unwrap().capacity();
+        assert!(room >= ROOM);
+        let mut out = vec![0f32; 2 * 480];
+        // Nobody reads for more steals than the list has room for: one mod sound after another at a share of one.
+        for n in 0..3 * ROOM as u32 {
+            let (dec, priority) = (silence(480_000), crate::audio::MOD_PRIORITY);
+            tx.send(Cmd::PlaySe { dec, level: 127, pan: 0x40, priority, handle: l(n), limit: 2 }).unwrap();
+            m.render(&mut out);
+        }
+        assert_eq!(m.status.stolen.lock().unwrap().len(), room);
+        assert_eq!(m.status.stolen.lock().unwrap().capacity(), room);
+        assert_eq!(m.status.take_stolen().len(), room);
+        assert_eq!(m.status.stolen.lock().unwrap().capacity(), room);
     }
 
     #[test]

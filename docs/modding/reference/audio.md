@@ -9,7 +9,13 @@ A file's sound has a handle: [`audio.play`](#audioplay) returns it, and with it 
 volume, and ask whether it still plays. Several of your sounds can play at once. A game effect
 ([`audio.play_se`](#audioplay_se), [`audio.play_ui`](#audioplay_ui)) has no handle, and is skipped when the game is
 already playing as many sounds at once as it allows; a file's sound is not skipped then, but takes the place of the
-oldest effect that may give way, and no game effect takes a file's sound's place in turn. When a file's sound ends,
+oldest effect that may give way, and no game effect takes a file's sound's place in turn.
+
+Mods' sounds count against the player's limit on sounds at once (Sound Effect Channels in the sound settings, 12
+by default), and all mods together may hold half of it, six at the default, and always at least one. One more
+than that takes the place of the oldest mod sound still playing, yours or another mod's, which ends as `taken`; the
+other half stays the game's, so a mod cannot silence the game's effects. If you keep many sounds going at once (loops
+of an ambience, say), expect the oldest to go, and listen for `sound_end`. When a file's sound ends,
 however it ends, the [`sound_end`](events.md#sound_end) event says so. A mod's sounds stop when the mod unloads
 (a reload too), and every mod's sounds stop at logout, with no event then.
 
