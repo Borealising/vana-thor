@@ -2934,6 +2934,10 @@ mod tests {
         assert!(vm.st.borrow().hud.is_empty());
         vm.lua.load(r#"hud.rect("r", {})"#).exec().unwrap();
         assert!(err(r#"hud.set("r", {game = "menu    keytops3"})"#).contains("needs index"));
+        // index alone names no library: an error, not a call that changes nothing.
+        assert!(err(r#"hud.image("a", {index = 516})"#).contains("index needs game"));
+        assert!(err(r#"hud.image("a", {path = "a.png", index = 516})"#).contains("index needs game"));
+        assert!(err(r#"hud.set("r", {index = 517})"#).contains("index needs game"));
     }
 
     /// A game sprite's texture key changes with its pixels (a window style's textures change under it) and keeps
@@ -2946,6 +2950,9 @@ mod tests {
         assert_ne!(ka, kb);
         assert_eq!(ka.rsplit_once('#').unwrap().0, "lua game sprite menu    keytops3#516");
         assert_eq!(ka.rsplit_once('#').unwrap().0, kb.rsplit_once('#').unwrap().0);
+        // A name padded to 16 bytes, or in another case, is the same library and so the same texture.
+        assert_eq!(hud::game_key("menu    frames  ", 3, &a), hud::game_key("menu    frames", 3, &a));
+        assert_eq!(hud::game_key("MENU    Keytops3", 516, &a), ka);
     }
 
     /// hud.bubble: the tail leaves the side facing its point and stops at its length; none for a point inside; the

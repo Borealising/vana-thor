@@ -386,7 +386,7 @@ up front and switch `visible`. A `path` works anywhere.
 | --- | --- | --- | --- |
 | `x`, `y`, `visible`, `layer` | | | As for [every element](#places-sizes-and-layers). |
 | `path` | `string` | (this or `game`) | The PNG's path inside the mod's folder, with `/` between folders, e.g. `"img/frame.png"`. It cannot leave the folder: no `..`, no leading `/`, no `:`. |
-| `game` | `string` | (this or `path`) | A sprite library of the game's menus by its name, spaces included, e.g. `"menu    keytops3"`. Needs `index`. |
+| `game` | `string` | (this or `path`) | A sprite library of the game's menus by its name, the spaces inside it included, e.g. `"menu    keytops3"`. Trailing spaces (the game's files pad a name to 16 characters, `"menu    frames  "`) and letter case make no difference. Needs `index`. |
 | `index` | `integer` | (required with `game`) | The sprite's number in the library, from 0. |
 | `w` | `number` | the image's width | Its drawn width in window pixels. |
 | `h` | `number` | the image's height | Its drawn height in window pixels. |
@@ -398,6 +398,7 @@ up front and switch `visible`. A `path` works anywhere.
 - Neither `path` nor `game`: `an image needs path (a PNG) or game and index (a game sprite)`.
 - Both: `an image takes path or game, not both`.
 - `game` without `index`: `game needs index: the sprite's number in the library`.
+- `index` without `game`: `index needs game: the sprite library the number is in`.
 - A library or sprite the game's menus do not have: `no game sprite N in "..."`.
 - `game` outside the mod phase (a filter, a packet hook, an input filter, a `when_done` callback): `the game's UI data is not available here (only in the mod phase)`.
 - A path that would leave the mod's folder: `"...": outside the mod's folder`.
@@ -413,7 +414,7 @@ hud.image("logo", {x = -74, y = -74, path = "img/logo.png", w = 64, h = 64, colo
 hud.image("home", {x = 40, y = 40, game = "menu    keytops3", index = 516})
 ```
 
-`hud.set(id, {path = "img/other.png"})` swaps the picture; it takes the new file's size unless the same call gives `w` and `h`. A file changed on disk shows the next time it is loaded (`hud.image` or a `path` in `hud.set`). `hud.set(id, {game = "...", index = N})` swaps to a game sprite the same way, in the mod phase only, as `hud.image`.
+`hud.set(id, {path = "img/other.png"})` swaps the picture; it takes the new file's size unless the same call gives `w` and `h`. A file changed on disk shows the next time it is loaded (`hud.image` or a `path` in `hud.set`). `hud.set(id, {game = "...", index = N})` swaps to a game sprite the same way, in the mod phase only, as `hud.image`. Give both each time: `index` alone raises, even for another sprite of the library the image already shows.
 
 ## `hud.portrait`
 
@@ -534,7 +535,8 @@ cannot change: create it again for that. A field left out keeps its value, so to
 
 **Errors** No element with that id: `no HUD element "..."`. Fields of the wrong kind raise the same errors as the
 create call. A `path` or `game` on an element that is not an image: `path and game are an image's fields`; one that cannot be
-loaded raises the errors of [`hud.image`](#hudimage).
+loaded raises the errors of [`hud.image`](#hudimage). `index` without `game` (on any element):
+`index needs game: the sprite library the number is in`.
 
 **Example**
 

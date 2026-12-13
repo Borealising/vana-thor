@@ -624,6 +624,7 @@ pub(super) fn load_png(
 
 /// Ours (not retail): a sprite of the game's own menu art as an image's picture, read from the player's game files
 /// as the client has them loaded: `lib` a sprite library's name ("menu    keytops3"), `index` the sprite in it.
+/// The name is taken as the game's files pad it too ("menu    frames  ", 16 bytes) and in any case (UiFile::lib).
 /// Every mod's copy of one sprite shares a texture. The key has the pixels' hash, as a PNG's has its file's: a sprite
 /// drawn from a window style's textures (GameUi::set_style) is other pixels after the style changes.
 fn load_game(lua: &Lua, lib: &str, index: usize) -> mlua::Result<(String, std::sync::Arc<(u32, u32, Vec<u8>)>)> {
@@ -633,29 +634,34 @@ fn load_game(lua: &Lua, lib: &str, index: usize) -> mlua::Result<(String, std::s
     Ok((game_key(lib, index, &img), std::sync::Arc::new(img)))
 }
 
-/// A game sprite's texture key: its library and index, then its pixels' hash.
+/// A game sprite's texture key: its library and index, then its pixels' hash. The library's name goes in as
+/// UiFile::lib compares it (trailing blanks dropped, lower case), so every spelling of one name shares a texture.
 pub(super) fn game_key(lib: &str, index: usize, img: &(u32, u32, Vec<u8>)) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     img.hash(&mut h);
-    format!("lua game sprite {lib}#{index}#{:016x}", h.finish())
+    format!("lua game sprite {}#{index}#{:016x}", lib.trim_end().to_ascii_lowercase(), h.finish())
 }
 
 /// An image's picture from its fields: `path` (a PNG of the mod's folder) or `game` with `index` (`load_game`);
-/// none when the fields name neither.
+/// none when the fields name neither. `index` without `game` is an error, not a field passed over: hud.set with it
+/// alone would leave the picture as it was and say nothing.
 fn picture(
     lua: &Lua,
     src: &super::vm::Source,
     mod_id: &str,
     fields: &Table,
 ) -> mlua::Result<Option<(String, std::sync::Arc<(u32, u32, Vec<u8>)>)>> {
+    let index = fields.get::<Option<usize>>("index")?;
     match (fields.get::<Option<String>>("path")?, fields.get::<Option<String>>("game")?) {
         (Some(_), Some(_)) => Err(mlua::Error::runtime("an image takes path or game, not both")),
+        (_, None) if index.is_some() => {
+            Err(mlua::Error::runtime("index needs game: the sprite library the number is in"))
+        }
         (Some(p), None) => load_png(src, mod_id, &p).map(Some),
         (None, Some(lib)) => {
-            let index = fields
-                .get::<Option<usize>>("index")?
-                .ok_or_else(|| mlua::Error::runtime("game needs index: the sprite's number in the library"))?;
+            let index =
+                index.ok_or_else(|| mlua::Error::runtime("game needs index: the sprite's number in the library"))?;
             load_game(lua, &lib, index).map(Some)
         }
         (None, None) => Ok(None),

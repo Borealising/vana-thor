@@ -309,8 +309,10 @@ impl UiFile {
         }
     }
 
+    /// A sprite library by name; a name padded to 16 bytes ("menu    frames  ") finds the trimmed one as norm_name
+    /// keeps it, as `menu` does.
     pub fn lib(&self, name: &str) -> Option<&SpriteLib> {
-        let name = name.to_ascii_lowercase();
+        let name = name.trim_end().to_ascii_lowercase();
         let name = lang_lib(&name).unwrap_or(&name);
         self.libs.iter().find(|l| l.name == name)
     }
@@ -418,6 +420,19 @@ mod tests {
         assert_eq!(m.hit(at, (119.0, 47.0), &[4]), None);
         assert_eq!(m.hit(at, (130.0, 56.0), &[4]), Some(1));
         assert_eq!(m.elements[4].offset(), (19, -3));
+    }
+
+    /// A library is found by its name as the files pad it (16 bytes) and in any case, and through lang_lib's
+    /// renames either way.
+    #[test]
+    fn lib_name_padded_to_16_bytes_is_found() {
+        let lib = |name: &str| SpriteLib { name: name.into(), textures: Vec::new(), sprites: Vec::new() };
+        let ui = UiFile { libs: vec![lib("menu    yubi"), lib("menu    framesus")], ..Default::default() };
+        assert!(ui.lib("menu    yubi").is_some());
+        assert!(ui.lib("menu    yubi    ").is_some());
+        assert!(ui.lib("MENU    Yubi    ").is_some());
+        assert_eq!(ui.lib("menu    frames  ").map(|l| l.name.as_str()), Some("menu    framesus"));
+        assert!(ui.lib("menu    yub").is_none());
     }
 
     /// Needs the installed game; skipped without it.
