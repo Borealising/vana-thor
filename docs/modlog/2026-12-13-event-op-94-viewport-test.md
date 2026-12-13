@@ -31,5 +31,6 @@ every function named here sits 0xf0 higher with the same code.
   file 69531's `aqv`: box x -3.7..-2.6, z 9.9..14.2 at frame 150, offscreen render), and the cameras follow the
   models. Seen in game before the change: both fighters gone from the first exchange until the duel's end.
 - Ours: `box_shown` (client/mod.rs), `Entity::no_occlusion` and `Entity::no_screen_test`.
-- Open: the scene has not been seen in game with the change; no 0x00E with @0x28 bit 7 set has been looked for in a
-  capture.
+- Seen with the change (2026-12-13): the scene replayed on a local server, both fighters drawn through the whole
+  duel.
+- Open: no 0x00E with @0x28 bit 7 set has been looked for in a capture, so the packet bit's half is not seen.
