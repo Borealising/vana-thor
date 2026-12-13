@@ -799,6 +799,12 @@ impl Gamepad {
             }
             return;
         }
+        // macOS (not retail): gilrs's backend there has no force feedback, so the GameController framework's pad
+        // takes the rumble (gamepad_gc.rs), whichever of the two reads the pad.
+        #[cfg(target_os = "macos")]
+        if self.active.is_some() || level == 0 {
+            return super::gamepad_gc::rumble(level);
+        }
         let Some(g) = &mut self.gilrs else { return };
         if self.ff.as_ref().is_some_and(|(id, _)| Some(*id) != self.active) {
             // Another pad plays now: the old one's effect goes with its handle.

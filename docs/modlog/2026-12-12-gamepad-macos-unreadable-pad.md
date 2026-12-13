@@ -16,5 +16,12 @@ Nothing here is retail's: retail has no macOS client. It is about the device lay
   and is read as before. `gamepad_background` sets the framework's `shouldMonitorBackgroundEvents`.
 - Checked on the same pad: the listener called it mute after its second window, and the framework listed it with
   the extended profile. Open, not yet seen in game: the buttons and sticks through the client's own window (an
-  untouched pad reads all zeros through the framework, so the check without a player shows nothing more), and the
-  rumble (it still goes to gilrs's pad, which is not expected to take it in this mode).
+  untouched pad reads all zeros through the framework, so the check without a player shows nothing more).
+- The rumble on macOS (ours, 2026-12-13): gilrs's macOS backend has no force feedback (its `set_ff_state` is
+  empty, and the client logged "force feedback is not supported by device"), so no pad rumbled there, read by
+  gilrs or not. `gamepad_gc::rumble` now takes the motors' level for every pad on macOS: the controller's own
+  Core Haptics engine (`GCController.haptics`, all actuators), one continuous event of `GCHapticDurationInfinite`
+  started and stopped with the level, its intensity (the dynamic intensity control) level / 0xffff. The level
+  itself is still `Rumble::frame`'s (FUN_10007ae0, unchanged). Checked on the DualSense Edge on Bluetooth outside
+  the client: the engine opened, every start, level and stop call returned without an error, and the pad was felt
+  buzzing (the user). Not yet seen in game.

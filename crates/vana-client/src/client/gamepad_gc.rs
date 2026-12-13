@@ -2,28 +2,58 @@
 //! cannot read (gamepad_mute.rs): a DualSense on Bluetooth in its extended mode, whose one vendor-defined report the
 //! framework decodes. It fills the same `Pad` the SDL and XInput backends fill (XInput's button numbers, the sticks
 //! up positive), and everything after it (padsin, retail's pad word) is unchanged. Nothing here runs until
-//! gamepad.rs first asks for a pad, so a client whose pads gilrs reads never talks to the framework.
+//! gamepad.rs first asks for a pad or a rumble, so a client whose pads gilrs reads talks to the framework only
+//! when one of them first rumbles.
 //!
 //! The framework finds the controllers and keeps their state current on the main thread's run loop, which is where
 //! the client polls; a poll reads the `extendedGamepad` profile of the pad that plays, which is the one last used
 //! (`GCController.current`), else the first with that profile. The Home button is the system's and is not read.
-//! Rumble is not wired.
+//!
+//! The rumble (`rumble`) goes through the framework for every pad on macOS, read by gilrs or not: gilrs's macOS
+//! backend has no force feedback. It is one endless Core Haptics event on the controller's own engine
+//! (`GCController.haptics`), whose intensity is the motors' level.
 
 use super::gamepad::Pad;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_foundation::NSString;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 #[link(name = "GameController", kind = "framework")]
-unsafe extern "C" {}
+unsafe extern "C" {
+    /// Every actuator the controller has (macOS 11).
+    static GCHapticsLocalityDefault: &'static NSString;
+    /// The duration of a haptic event that plays until its player stops (macOS 11).
+    static GCHapticDurationInfinite: f32;
+}
+
+#[link(name = "CoreHaptics", kind = "framework")]
+unsafe extern "C" {
+    static CHHapticEventTypeHapticContinuous: &'static NSString;
+    static CHHapticEventParameterIDHapticIntensity: &'static NSString;
+    static CHHapticDynamicParameterIDHapticIntensityControl: &'static NSString;
+}
 
 type Obj = Retained<AnyObject>;
 
 thread_local! {
     /// The pads' names at the last poll, to log the ones that come and go.
     static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The rumble's engine and player, once a pad has rumbled.
+    static HAPTICS: RefCell<Option<Haptics>> = const { RefCell::new(None) };
+    /// The controller (its address) that has no haptics or whose engine failed, so it is asked and logged once.
+    static REFUSED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A controller's haptic engine (a CHHapticEngine) and the player of the one endless event on it, with the level
+/// the player plays at (0: stopped).
+struct Haptics {
+    controller: Obj,
+    /// Held for the player: the engine stops when it is released.
+    _engine: Obj,
+    player: Obj,
+    level: u16,
 }
 
 /// GCExtendedGamepad's buttons as padsin's virtual numbers (gamepad::VIRTUAL by position: buttonA is the bottom
@@ -68,19 +98,7 @@ fn value(element: &AnyObject) -> f32 {
 }
 
 fn name(controller: &AnyObject) -> String {
-    let text = |o: Option<Obj>| {
-        o.map(|s| {
-            // SAFETY: an NSString.
-            let utf8: *const std::ffi::c_char = unsafe { msg_send![&*s, UTF8String] };
-            if utf8.is_null() {
-                String::new()
-            } else {
-                // SAFETY: UTF8String is NUL-terminated and lives as long as `s`.
-                unsafe { std::ffi::CStr::from_ptr(utf8) }.to_string_lossy().into_owned()
-            }
-        })
-        .filter(|s| !s.is_empty())
-    };
+    let text = |o: Option<Obj>| o.map(|s| text(&s)).filter(|s| !s.is_empty());
     text(get(controller, "vendorName"))
         .or_else(|| text(get(controller, "productCategory")))
         .unwrap_or_else(|| "Controller".into())
@@ -145,4 +163,135 @@ pub fn state(background: bool) -> Option<Pad> {
     };
     let ([lx, ly], [rx, ry]) = (stick("leftThumbstick"), stick("rightThumbstick"));
     Some(Pad { buttons, axes: [lx, ly, rx, ry, lt, rt], di: None })
+}
+
+/// An NSError's text.
+fn error(e: *mut AnyObject) -> String {
+    // SAFETY: nil, or the NSError a failed call just wrote.
+    unsafe { e.as_ref() }.and_then(|e| get(e, "localizedDescription")).map_or_else(|| "failed".into(), |s| text(&s))
+}
+
+fn text(s: &AnyObject) -> String {
+    // SAFETY: an NSString.
+    let utf8: *const std::ffi::c_char = unsafe { msg_send![s, UTF8String] };
+    if utf8.is_null() {
+        return String::new();
+    }
+    // SAFETY: UTF8String is NUL-terminated and lives as long as `s`.
+    unsafe { std::ffi::CStr::from_ptr(utf8) }.to_string_lossy().into_owned()
+}
+
+/// The controller's haptic engine, started, and a player of one continuous event at full intensity that lasts
+/// until it is stopped.
+fn open(controller: &AnyObject) -> Result<(Obj, Obj), String> {
+    let haptics = get(controller, "haptics").ok_or("the controller has no haptics")?;
+    let mut err: *mut AnyObject = std::ptr::null_mut();
+    // SAFETY: GCDeviceHaptics and Core Haptics calls with the argument types their headers give, on the main
+    // thread; each `error:` is an NSError** that is written only on failure.
+    unsafe {
+        let engine: Option<Obj> = msg_send![&*haptics, createEngineWithLocality: GCHapticsLocalityDefault];
+        let engine = engine.ok_or("no haptic engine")?;
+        let ok: bool = msg_send![&*engine, startAndReturnError: &mut err];
+        if !ok {
+            return Err(error(err));
+        }
+        let alloc: objc2::rc::Allocated<AnyObject> = msg_send![class!(CHHapticEventParameter), alloc];
+        let full: Obj = msg_send![alloc, initWithParameterID: CHHapticEventParameterIDHapticIntensity, value: 1.0f32];
+        let params: Obj = msg_send![class!(NSArray), arrayWithObject: &*full];
+        let alloc: objc2::rc::Allocated<AnyObject> = msg_send![class!(CHHapticEvent), alloc];
+        let event: Obj = msg_send![
+            alloc,
+            initWithEventType: CHHapticEventTypeHapticContinuous,
+            parameters: &*params,
+            relativeTime: 0.0f64,
+            duration: GCHapticDurationInfinite as f64,
+        ];
+        let events: Obj = msg_send![class!(NSArray), arrayWithObject: &*event];
+        let none: Obj = msg_send![class!(NSArray), array];
+        let alloc: objc2::rc::Allocated<AnyObject> = msg_send![class!(CHHapticPattern), alloc];
+        let pattern: Option<Obj> = msg_send![alloc, initWithEvents: &*events, parameters: &*none, error: &mut err];
+        let pattern = pattern.ok_or_else(|| error(err))?;
+        let player: Option<Obj> = msg_send![&*engine, createPlayerWithPattern: &*pattern, error: &mut err];
+        Ok((engine, player.ok_or_else(|| error(err))?))
+    }
+}
+
+impl Haptics {
+    /// The player at `level`: started from 0, stopped at 0, and its intensity set in between.
+    fn set(&mut self, level: u16) -> Result<(), String> {
+        let mut err: *mut AnyObject = std::ptr::null_mut();
+        // SAFETY: CHHapticPatternPlayer calls with the argument types its header gives; time 0 is "now".
+        unsafe {
+            if level == 0 {
+                let ok: bool = msg_send![&*self.player, stopAtTime: 0.0f64, error: &mut err];
+                return if ok { Ok(()) } else { Err(error(err)) };
+            }
+            if self.level == 0 {
+                let ok: bool = msg_send![&*self.player, startAtTime: 0.0f64, error: &mut err];
+                if !ok {
+                    return Err(error(err));
+                }
+            }
+            let alloc: objc2::rc::Allocated<AnyObject> = msg_send![class!(CHHapticDynamicParameter), alloc];
+            let gain: Obj = msg_send![
+                alloc,
+                initWithParameterID: CHHapticDynamicParameterIDHapticIntensityControl,
+                value: level as f32 / u16::MAX as f32,
+                relativeTime: 0.0f64,
+            ];
+            let gains: Obj = msg_send![class!(NSArray), arrayWithObject: &*gain];
+            let ok: bool = msg_send![&*self.player, sendParameters: &*gains, atTime: 0.0f64, error: &mut err];
+            if ok { Ok(()) } else { Err(error(err)) }
+        }
+    }
+}
+
+/// Both motors of the pad that plays at `level` (XInputSetState's scale, 0 off). A controller without haptics is
+/// logged once and left alone; an engine that fails later (the system stops one when its controller goes) is made
+/// again at the next level.
+pub fn rumble(level: u16) {
+    HAPTICS.with_borrow_mut(|h| {
+        if level == h.as_ref().map_or(0, |h| h.level) {
+            return;
+        }
+        if level != 0 {
+            let pad = controllers().into_iter().next().map(|(c, _)| c);
+            if h.as_ref().is_some_and(|h| pad.as_ref().is_none_or(|c| !std::ptr::eq(&**c, &*h.controller))) {
+                // Another pad plays now: the old one's engine goes with it.
+                *h = None;
+            }
+            let Some(c) = pad else { return };
+            let id = &*c as *const AnyObject as usize;
+            if h.is_none() {
+                if REFUSED.get() == id {
+                    return;
+                }
+                match open(&c) {
+                    Ok((engine, player)) => {
+                        log::info!("gamepad (GameController) rumble: {}", name(&c));
+                        *h = Some(Haptics { controller: c, _engine: engine, player, level: 0 });
+                    }
+                    Err(e) => {
+                        log::info!("gamepad (GameController) {}: no rumble ({e})", name(&c));
+                        REFUSED.set(id);
+                        return;
+                    }
+                }
+            }
+        }
+        let Some(s) = h else { return };
+        match s.set(level) {
+            Ok(()) => s.level = level,
+            Err(e) => {
+                // An engine that cannot even start its player is not tried again; one that played is.
+                if s.level == 0 {
+                    log::info!("gamepad (GameController) {}: no rumble ({e})", name(&s.controller));
+                    REFUSED.set(&*s.controller as *const AnyObject as usize);
+                } else {
+                    log::debug!("gamepad (GameController) rumble: {e}");
+                }
+                *h = None;
+            }
+        }
+    });
 }
