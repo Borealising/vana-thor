@@ -701,7 +701,8 @@ struct Entity {
     /// +0x13c bit 0 (event op 0xac sub 4; only the entity reset clears it): 0x00E leaves its position alone, and an
     /// event end reseats it though it is reserved (FUN_100ae3f0).
     keep_event_pos: bool,
-    /// +0x12c bit 17 (event op 0x94, FUN_100b7e20): no occlusion test (FUN_100c9da0); never cleared.
+    /// +0x12c bit 17 (event op 0x94): FUN_100cbde0 (30261102_0) leaves out FUN_1006c280, which is both the viewport
+    /// test and the occlusion test (`box_shown`); never cleared.
     no_occlusion: bool,
     /// +0x12c bit 26 (event op 0xa4): the eye near it does not fade it (FUN_100c63d0 sets model +0x664 to 1); cleared
     /// when an event unbinds it (FUN_100ae3f0).
@@ -7559,6 +7560,30 @@ fn box_on_screen(
     }
     (hi.x >= -1.0 && lo.x <= 1.0 && hi.y >= -1.0 && lo.y <= 1.0)
         .then_some(([lo.x, lo.y, hi.x, hi.y], lo.z + 0.25 * (hi.z - lo.z)))
+}
+
+/// Tests 3-5 for one actor's box: Some when the actor is drawn, holding the rect and depth of the occlusion test
+/// that follows when there is one.
+///
+/// FUN_100c63d0 (30261102_0) culls a box with all 8 corners behind the near plane. The viewport test is not there:
+/// it is FUN_1006c300's (called through FUN_1006c280 by FUN_100cbde0), which clamps the box's screen rect to the
+/// viewport, returns 0 for an empty one and else runs the occlusion test on it. FUN_100cbde0 calls it only with the
+/// entity's +0x12c bit 17 clear (`untested` is that bit, event op 0x94's), so an actor with the
+/// bit is drawn with its box off the screen. Cutscenes need that: a fight's motions carry the model many yalms from
+/// where the actor stands (zone 258 event 0, 10 to 14), and the camera follows the model, not the box.
+/// *(Not followed: +0x130 bit 0, which leaves the test out the same way; its writer is not known.)*
+fn box_shown(
+    view: glam::Mat4,
+    proj: glam::Mat4,
+    model: glam::Mat4,
+    corners: &[Vec3; 8],
+    untested: bool,
+) -> Option<Option<([f32; 4], f32)>> {
+    if untested {
+        let behind = corners.iter().all(|c| view.transform_point3(model.transform_point3(*c)).z > -0.1);
+        return (!behind).then_some(None);
+    }
+    box_on_screen(view, proj, model, corners).map(Some)
 }
 
 /// The view depth of a box's farthest corner (FUN_100c63d0: -min z_view, against the actors' draw distance).
@@ -21071,13 +21096,19 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
             && !far_out.contains(id)
             && a.alpha > 0.0
             && let Some(b) = bx
-            && let Some((rect, z)) = box_on_screen(cview, cproj, model, &box_corners(b))
+            && let Some(test) =
+                box_shown(cview, cproj, model, &box_corners(b), w.entities.get(id).is_some_and(|e| e.no_occlusion))
         {
             visible.insert(*id);
-            if !w.opts.occlusion || w.entities.get(id).is_some_and(|e| e.no_occlusion) {
-                r.occl.results.remove(id);
-            } else if *id != w.my_id {
-                r.occl.query(*id, rect, z);
+            match test {
+                Some((rect, z)) if w.opts.occlusion => {
+                    if *id != w.my_id {
+                        r.occl.query(*id, rect, z);
+                    }
+                }
+                _ => {
+                    r.occl.results.remove(id);
+                }
             }
         }
         let screen = bx.and_then(|b| box_on_screen(cview, cproj, model, &box_corners(b))).map(|(rect, _)| rect);
@@ -22756,6 +22787,25 @@ mod tests {
     }
 
     use super::*;
+
+    /// An actor event op 0x94 marked is drawn with its box off the screen, and still not with it behind the camera;
+    /// any other actor needs its box on the screen.
+    #[test]
+    fn op_0x94_actor_drawn_with_box_off_screen() {
+        let view = glam::camera::rh::view::look_at_mat4(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), Vec3::NEG_Y);
+        let proj = glam::camera::rh::proj::directx::perspective(1.0, 1.5, 0.1, 1000.0);
+        let cs = box_corners([-1.8, 0.0, 0.4, -0.4, 0.4, -0.4]);
+        let at = |x: f32, z: f32| glam::Mat4::from_translation(Vec3::new(x, 0.0, z));
+        // In view: both drawn, and only the unmarked one gets an occlusion test.
+        assert!(matches!(box_shown(view, proj, at(0.0, -10.0), &cs, false), Some(Some(_))));
+        assert_eq!(box_shown(view, proj, at(0.0, -10.0), &cs, true), Some(None));
+        // In front but far off to the side (the fight's motion has carried the model into view).
+        assert_eq!(box_shown(view, proj, at(40.0, -10.0), &cs, false), None);
+        assert_eq!(box_shown(view, proj, at(40.0, -10.0), &cs, true), Some(None));
+        // Behind the camera: neither.
+        assert_eq!(box_shown(view, proj, at(0.0, 10.0), &cs, false), None);
+        assert_eq!(box_shown(view, proj, at(0.0, 10.0), &cs, true), None);
+    }
 
     /// Ctrl+0, Ctrl+Minus, Ctrl+Plus and Ctrl+Equals are macro keys: the app's context leaves the zoom alone (a plain
     /// egui context would reset or step it).
