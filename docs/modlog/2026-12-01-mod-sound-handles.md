@@ -61,3 +61,12 @@ has ended).
   (`Status::take_stolen`, so it keeps that room) and is never filled past it: the publish runs in the audio
   callback and must not allocate. With nobody reading for more steals than the room (64), the ones past it are
   dropped and those sounds end as "finished" (test `stolen_list_keeps_its_room`).
+- Seen and heard in game (2026-12-14), with a test mod's tones: a sound that runs out ends "finished" after its
+  length, and `audio.playing` is true from the call and false after; `audio.stop` silences it at once and it ends
+  "stopped"; at Sound Effect Channels 20, 12 and 20 sounds at once keep 10 and end the rest "taken" at once, with
+  the game's effects still heard; two lines chained on "finished" play in turn; 70 sounds asked for in one frame
+  all end (60 "taken", 10 "finished") with no crackle or stall; a playing sound follows the effects volume
+  slider, plays on through a zone change and a cutscene, and stops at a mod reload and at logout (silent at
+  character select). At Sound Effect Channels 1 (set in the config file: the settings screen offers 12 to 20) a
+  sound in a zone with an ambient loop is heard and ends "finished". Not seen: the limit falling under sounds
+  already playing at the end of an event that raised it, as which events raise it is not known.
