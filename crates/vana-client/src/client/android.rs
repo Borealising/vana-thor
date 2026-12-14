@@ -24,10 +24,12 @@ pub(crate) fn is_system_back(event: &KeyEvent) -> bool {
     }
 }
 
-/// World-phase Back: toggle the software keyboard; true when the event should not fall through.
+/// World-phase Back: the companion takes it while an overlay is open, or just after a touch closed
+/// one. Otherwise toggle the software keyboard. True when the event should not fall through.
 pub(crate) fn system_back_world(world: &mut super::World) -> bool {
-    // The More sheet takes Back, and a server menu drawn over the sheet takes it first.
-    // With the sheet closed, Back falls through to the software keyboard and the chat line.
+    // A picker, card, menu, pins list, crossbar picker or the More sheet takes Back. A touch that
+    // closed one of those a moment ago takes the copy that arrives on the top display, so the
+    // chat keyboard stays down. With nothing open, Back falls through to that keyboard and the chat line.
     if super::thor::system_back(world) {
         return true;
     }
