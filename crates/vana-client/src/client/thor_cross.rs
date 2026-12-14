@@ -308,6 +308,58 @@ fn read_settings(path: &Path) -> Option<serde_json::Value> {
 /// What the Crossbar tab says while the triggers belong to Hotbars.
 pub const HOLD: &str = "Hold LT, RT, or both, then a button. Those triggers belong to the crossbar.";
 
+/// How often the companion reads the held triggers. A held overlay repaints on the same gap.
+pub const READ_GAP: std::time::Duration = std::time::Duration::from_millis(33);
+
+/// At most two lines, each no wider than `max_w`. One line when `text` already fits.
+/// Words stay whole unless a single word is wider than `max_w`.
+pub fn wrap_two(text: &str, max_w: f32, mut measure: impl FnMut(&str) -> f32) -> [String; 2] {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() {
+        return [String::new(), String::new()];
+    }
+    let full = words.join(" ");
+    if !max_w.is_finite() || max_w <= 0.0 || measure(&full) <= max_w {
+        return [full, String::new()];
+    }
+    // The longest first line that still leaves a second line inside the width.
+    let mut best = 0usize;
+    for i in 1..words.len() {
+        let a = words[..i].join(" ");
+        let b = words[i..].join(" ");
+        if measure(&a) <= max_w && measure(&b) <= max_w {
+            best = i;
+        }
+    }
+    if best > 0 {
+        return [words[..best].join(" "), words[best..].join(" ")];
+    }
+    let mut i = 1usize;
+    while i < words.len() && measure(&words[..i].join(" ")) <= max_w {
+        i += 1;
+    }
+    let i = i.saturating_sub(1).max(1);
+    let first =
+        if measure(words[0]) <= max_w { words[..i].join(" ") } else { cut_width(words[0], max_w, &mut measure) };
+    let rest = if i < words.len() { words[i..].join(" ") } else { String::new() };
+    [first, cut_width(&rest, max_w, &mut measure)]
+}
+
+fn cut_width(text: &str, max_w: f32, measure: &mut impl FnMut(&str) -> f32) -> String {
+    if text.is_empty() || measure(text) <= max_w {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        if measure(&out) > max_w {
+            out.pop();
+            break;
+        }
+    }
+    out
+}
+
 /// The installed mod declares the companion's game-screen switch. The catalogue's Hotbars does not.
 pub fn has_crossbar_setting() -> bool {
     let path = crate::config::mods_dir().join(MOD_ID).join("mod.toml");
@@ -836,5 +888,24 @@ mod tests {
             let from_live: Vec<u8> = live.cells.iter().map(|c| c.index).collect();
             assert_eq!(from_live, from_board, "layer {layer} does not match the board");
         }
+    }
+
+    /// The Crossbar tab's first line is two lines at the Thor panel, and neither runs past the body.
+    #[test]
+    fn the_hold_line_wraps_inside_the_thor_body() {
+        let layout = super::super::thor_logic::screen_layout([1240, 1080], 2.0);
+        let max_w = (layout.body[2] - 8.0).max(1.0);
+        // Companion labels use the game font's advances. 8 is a wide latin glyph, and that width
+        // already makes this sentence miss the Thor body on one line.
+        let measure = |s: &str| s.chars().count() as f32 * 8.0;
+        assert!(measure(HOLD) > max_w, "one line does not fit the Thor body");
+        let [a, b] = wrap_two(HOLD, max_w, measure);
+        assert!(!a.is_empty() && !b.is_empty(), "HOLD takes two lines");
+        assert!(measure(&a) <= max_w, "{a} wider than {max_w}");
+        assert!(measure(&b) <= max_w, "{b} wider than {max_w}");
+        assert_eq!(
+            format!("{a} {b}").split_whitespace().collect::<Vec<_>>(),
+            HOLD.split_whitespace().collect::<Vec<_>>()
+        );
     }
 }
