@@ -2131,6 +2131,8 @@ pub enum BackLayer {
     Sheet,
     /// Help, or an item card.
     Card,
+    /// The Bestiary detail card.
+    Beast,
     /// A GM picker, including the zone list inside a monster picker.
     Picker,
     /// The map pins list.
@@ -2155,6 +2157,7 @@ pub struct BackLayers {
     pub menu: bool,
     pub sheet: bool,
     pub card: bool,
+    pub beast: bool,
     pub picker: bool,
     pub pins: bool,
     pub maptools: bool,
@@ -2171,6 +2174,7 @@ impl BackLayers {
             menu: false,
             sheet: false,
             card: false,
+            beast: false,
             picker: false,
             pins: false,
             maptools: false,
@@ -2190,6 +2194,8 @@ impl BackLayers {
             Some(BackLayer::Sheet)
         } else if self.card {
             Some(BackLayer::Card)
+        } else if self.beast {
+            Some(BackLayer::Beast)
         } else if self.picker {
             Some(BackLayer::Picker)
         } else if self.pins {
@@ -2218,6 +2224,7 @@ impl BackLayers {
             BackLayer::Menu => next.menu = false,
             BackLayer::Sheet => next.sheet = false,
             BackLayer::Card => next.card = false,
+            BackLayer::Beast => next.beast = false,
             BackLayer::Picker => next.picker = false,
             BackLayer::Pins => next.pins = false,
             BackLayer::MapTools => next.maptools = false,
@@ -2927,6 +2934,7 @@ mod tests {
             (BackLayers { menu: true, ..BackLayers::none() }, BackLayer::Menu),
             (BackLayers { sheet: true, ..BackLayers::none() }, BackLayer::Sheet),
             (BackLayers { card: true, ..BackLayers::none() }, BackLayer::Card),
+            (BackLayers { beast: true, ..BackLayers::none() }, BackLayer::Beast),
             (BackLayers { picker: true, ..BackLayers::none() }, BackLayer::Picker),
             (BackLayers { pins: true, ..BackLayers::none() }, BackLayer::Pins),
             (BackLayers { maptools: true, ..BackLayers::none() }, BackLayer::MapTools),
