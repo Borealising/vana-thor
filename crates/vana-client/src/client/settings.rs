@@ -79,7 +79,7 @@ pub struct Settings {
     pub thor_treasure_tab: bool,
     /// The companion's Bestiary tab (config `thor_bestiary_tab`). On by default.
     pub thor_bestiary_tab: bool,
-    /// Hotbars' crossbar on the game screen (config `thor_crossbar_top`). On by default.
+    /// Hotbars' crossbar on the game screen (config `thor_crossbar_top`). Off by default.
     pub thor_crossbar_top: bool,
     /// Names on the companion's map (config `thor_map_names`). On by default.
     pub thor_map_names: bool,
@@ -1032,7 +1032,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         #[cfg(target_os = "android")]
         row(
             "Crossbar on the game screen",
-            "In gamepad mode, Hotbars also draws its crossbar on the game screen. Off, that window stays hidden while the Crossbar tab shows the slots. LT and RT still run them.",
+            "In gamepad mode, Hotbars also draws its crossbar on the game screen. Off by default: that window stays hidden, and the companion draws the layer you are holding. LT and RT still run the slots.",
             CrossbarTop,
             OFF_ON,
             Now,

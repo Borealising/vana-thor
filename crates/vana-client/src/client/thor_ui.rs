@@ -529,7 +529,7 @@ pub struct Model {
     beast_head: String,
     beast_note: String,
     beast_rows: Vec<(bool, String)>,
-    /// When Hotbars was last asked for its slots. Not every frame, and the slots only while this tab is open.
+    /// When Hotbars was last asked for its slots. Not every frame. The live overlay uses the same cache.
     cross_at: Option<std::time::Instant>,
     /// A mix of that answer. A same-length edit still changes it. The dirty hash uses this and does not stat.
     pub(super) cross_stamp: u64,
@@ -569,6 +569,9 @@ pub struct Model {
     cross_cat: u8,
     cross_picks: Vec<CrossPick>,
     cross_cells: Vec<(u8, [f32; 4])>,
+    /// The trigger layer Hotbars will fire. None when the triggers are up, or when the live overlay is not
+    /// allowed. The overlay reads this once a frame. The Crossbar tab's highlight fills it while that tab paints.
+    cross_held: Option<super::thor_cross::Side>,
     cross_rows: Vec<(u16, [f32; 4])>,
     cross_bars: Vec<(u8, [f32; 4])>,
     cross_who: String,
@@ -1013,6 +1016,7 @@ impl Model {
             cross_cat: 0,
             cross_picks: Vec::new(),
             cross_cells: Vec::new(),
+            cross_held: None,
             cross_rows: Vec::new(),
             cross_bars: Vec::new(),
             cross_who: String::new(),
@@ -1261,6 +1265,9 @@ impl Model {
         }
         h = fold(fold(h, note), self.beast_family as u64);
         h = fold(h, self.cross_edit_bits());
+        if let Some(side) = self.cross_held {
+            h = fold(h, side as u64 + 1);
+        }
         h ^= self.trail.len() as u64 ^ (self.swipe_alts.len() as u64) << 4 ^ (self.swiping as u64) << 8;
         h ^= (self.swipe_hold.len() as u64) << 12;
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
@@ -4397,6 +4404,34 @@ impl Model {
         if self.hand {
             self.draw_hand(gu, layout);
         }
+        self.draw_cross_live(gu, w, layout, bar.occlude);
+    }
+
+    /// The held layer, over every tab except Crossbar (that tab already highlights it). No hits: a tap
+    /// passes through to the page and the bar. It is gone on the frame the triggers come up.
+    fn draw_cross_live(
+        &mut self,
+        gu: &mut GameUi,
+        w: Option<&super::World>,
+        layout: &thor_logic::ScreenLayout,
+        pad: f32,
+    ) {
+        if self.tab == super::thor_logic::CROSSBAR_TAB {
+            return;
+        }
+        let Some(side) = self.cross_held else { return };
+        let Some(world) = w else { return };
+        if !self.cross_live_ready(world) {
+            return;
+        }
+        let live = super::thor_cross::live_layer(layout.body, pad, side as u8);
+        let b = live.backing;
+        gu.rect(b[0], b[1], b[2], b[3], [0.07, 0.08, 0.11, 1.0]);
+        let name = super::thor_cross::SIDE_NAME[side as usize];
+        gu.companion_text(name, live.title_at[0], live.title_at[1], 0, WHITE);
+        for cell in &live.cells {
+            self.paint_cross_cell(gu, w, cell, Some(side), false);
+        }
     }
 
     fn focus_in(&self) -> super::thor_focus::FocusIn {
@@ -4901,7 +4936,7 @@ impl Model {
 
     /// Hotbars' show_crossbar follows the companion setting, including while another tab is open.
     /// Whether Hotbars is installed is checked at most once a second. Its slots are asked of the
-    /// mod on that same cadence, and only while this tab is up.
+    /// mod on that same cadence, on every tab, so the live overlay can draw the cache. Not every frame.
     fn note_cross(&mut self, cfg: &crate::config::Config, mut w: Option<&mut super::World>, now: std::time::Instant) {
         let loaded = w.as_ref().is_some_and(|world| world.lua.mod_loaded(super::thor_cross::MOD_ID));
         if loaded && !self.cross_was_loaded {
@@ -4926,9 +4961,6 @@ impl Model {
             world.lua = host;
             self.cross_top_sent = Some(want);
         }
-        if self.tab != super::thor_logic::CROSSBAR_TAB {
-            return;
-        }
         if !slow && !self.cross_force {
             return;
         }
@@ -4938,8 +4970,44 @@ impl Model {
             return;
         };
         self.note_cross_mode(world);
-        self.note_cross_book(world);
+        // Off the Crossbar tab, skip the slot query while Hotbars itself is off. The overlay cannot show.
+        if self.tab == super::thor_logic::CROSSBAR_TAB || self.cross_on {
+            self.note_cross_book(world);
+        }
         self.cross_recast = cross_recasting(&self.cross_slots, world);
+    }
+
+    /// True when the live overlay is allowed: Hotbars installed, loaded, on, in gamepad mode, and a job is known.
+    fn cross_live_ready(&self, world: &super::World) -> bool {
+        self.cross_installed
+            && self.cross_loaded
+            && self.cross_on
+            && self.cross_pad
+            && world.stats.as_ref().and_then(|s| super::thor_cross::job_pair(s.main.0, s.sub.0)).is_some()
+    }
+
+    /// One read of the trigger layer. True when it changed, so this frame paints the overlay on or off.
+    /// The Crossbar tab does not ask here: its highlight reads the layer while that page paints.
+    /// Any other tab asks only when the overlay is allowed, so a keyboard bar or the title screen does not.
+    pub(super) fn poll_cross_held(&mut self, world: Option<&super::World>) -> bool {
+        let Some(world) = world else {
+            let changed = self.cross_held.is_some();
+            self.cross_held = None;
+            return changed;
+        };
+        if self.tab == super::thor_logic::CROSSBAR_TAB || !self.cross_live_ready(world) {
+            if self.tab != super::thor_logic::CROSSBAR_TAB {
+                let changed = self.cross_held.is_some();
+                self.cross_held = None;
+                return changed;
+            }
+            return false;
+        }
+        let ptr = world as *const super::World;
+        let next = super::thor_cross::Side::from_index(world.lua.hotbar_held(ptr).wrapping_sub(1));
+        let changed = next != self.cross_held;
+        self.cross_held = next;
+        changed
     }
 
     fn note_cross_mode(&mut self, world: &super::World) {
@@ -5379,10 +5447,12 @@ impl Model {
 
     fn cross_board(&mut self, gu: &mut GameUi, w: Option<&super::World>, body: [f32; 4]) {
         self.hits.push((body, Kind::List));
+        // One read for this tab's highlight. The overlay's read is poll_cross_held, and it does not run here.
         let held = w.and_then(|world| {
             let ptr = world as *const super::World;
             super::thor_cross::Side::from_index(world.lua.hotbar_held(ptr).wrapping_sub(1))
         });
+        self.cross_held = held;
         let (cells, heads, max) = super::thor_cross::board(body, self.scroll, self.nav_clear);
         gu.parts().0.set_clip(Some(body));
         for head in heads {
@@ -5390,7 +5460,7 @@ impl Model {
             gu.companion_text(label, head.x, head.y, 0, WHITE);
         }
         for cell in cells {
-            self.paint_cross_cell(gu, w, &cell, held);
+            self.paint_cross_cell(gu, w, &cell, held, true);
         }
         gu.parts().0.set_clip(None);
         self.page_max = max;
@@ -5403,6 +5473,7 @@ impl Model {
         w: Option<&super::World>,
         cell: &super::thor_cross::Cell,
         held: Option<super::thor_cross::Side>,
+        touch: bool,
     ) {
         let r = cell.rect;
         let side = super::thor_cross::Side::from_index(cell.index / 8);
@@ -5439,8 +5510,11 @@ impl Model {
         if held.is_some() && held != side {
             gu.rect(r[0], r[1], r[2], r[3], [0.0, 0.0, 0.0, 0.35]);
         }
-        self.hits.push((r, Kind::Cross(cell.index)));
-        self.cross_cells.push((cell.index, r));
+        // The live overlay takes no taps. They pass through to the page and the bar underneath.
+        if touch {
+            self.hits.push((r, Kind::Cross(cell.index)));
+            self.cross_cells.push((cell.index, r));
+        }
     }
 
     fn paint_cross_icon(
