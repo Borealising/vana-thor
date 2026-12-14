@@ -228,6 +228,19 @@ fn fully_inside(r: [f32; 4], clip: [f32; 4]) -> bool {
         && r[0] + r[2] <= clip[0] + clip[2] + 0.4
 }
 
+/// Top legend strip: one label chip, the height the column letters are drawn at.
+pub const LEGEND_ROW_H: f32 = crate::client::thor_map::CHIP_H;
+/// Left legend strip: the widest row number ("16") plus the chip's side padding.
+pub const LEGEND_COL_W: f32 = 2.0 * GLYPH + 4.0;
+
+/// The letter row across the top of `map` and the number column down its left edge.
+/// The picture still fills `map`. Controls sit below the row and to the right of the column.
+pub fn legend_gutters(map: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+    let top_h = LEGEND_ROW_H.min(map[3].max(0.0));
+    let left_w = LEGEND_COL_W.min(map[2].max(0.0));
+    ([map[0], map[1], map[2], top_h], [map[0], map[1], left_w, map[3]])
+}
+
 /// Map controls and the rectangle the map picture fills.
 #[derive(Clone, Copy, Debug)]
 pub struct MapLayout {
@@ -253,17 +266,19 @@ pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
     let t = layout.target;
     let g = layout.gap.max(2.0);
     let body = layout.body;
-    // The picture is the whole page. Controls float at the top-left and stop above the bar.
+    // The picture is the whole page. The letter row and the number column stay clear, and the
+    // controls float inside that, still stopping above the bar. On a tall panel the chips keep
+    // their thumb size and only move by the gutter.
     let map = body;
     let m = g.max(4.0);
-    let avail = (body[2] - m * 2.0).max(8.0);
+    let avail = (body[2] - m * 2.0 - LEGEND_COL_W).max(8.0);
     let (margin, mut bar_h) = nav_metrics(layout);
     let lh = layout.size[1] as f32;
     if bar_h + margin > lh {
         bar_h = (lh - margin).max(8.0);
     }
     let bar_top = (lh - margin - bar_h).max(body[1] + 8.0);
-    let top = body[1] + m;
+    let top = body[1] + m + LEGEND_ROW_H;
     let bottom = (bar_top - 2.0).max(top + 8.0);
     let room = (bottom - top).max(8.0);
     // Four rows. Shrink so the last one ends above the bar, and never wider than the panel.
@@ -271,7 +286,7 @@ pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
     if top + 4.0 * cell + 3.0 * g > bottom + 0.5 {
         cell = ((room - 3.0 * g) / 4.0).max(4.0);
     }
-    let x0 = body[0] + m;
+    let x0 = body[0] + m + LEGEND_COL_W;
     let mut y = top;
     let zoom = [[x0, y, cell, cell], [x0 + cell + g, y, cell, cell]];
     let level_x = x0 + 2.0 * (cell + g);
@@ -2167,9 +2182,13 @@ fn seat_labels(
     out
 }
 
-/// Top-left map controls and the floating bar. A label treats these as already taken.
+/// Legend strips, top-left map controls, and the floating bar. A label treats these as already taken,
+/// so a name does not sit on a letter, a number, a button, or the bar.
 pub fn map_label_blocks(map: &MapLayout, bar: [f32; 4]) -> Vec<[f32; 4]> {
-    let mut out = Vec::with_capacity(12);
+    let mut out = Vec::with_capacity(14);
+    let (top, left) = legend_gutters(map.map);
+    out.push(top);
+    out.push(left);
     out.extend_from_slice(&map.zoom);
     out.push(map.level);
     out.extend_from_slice(&map.filters);
@@ -3355,6 +3374,8 @@ mod tests {
         let map = map_layout(&layout);
         let bar = [10.0, 400.0, 200.0, 48.0];
         let blocks = map_label_blocks(&map, bar);
+        let (top, left) = legend_gutters(map.map);
+        assert!(blocks.contains(&top) && blocks.contains(&left));
         assert!(blocks.contains(&map.zoom[0]) && blocks.contains(&map.zoom[1]));
         assert!(blocks.contains(&map.level));
         assert!(blocks.contains(&map.filters[0]) && blocks.contains(&map.filters[3]));
@@ -3365,6 +3386,106 @@ mod tests {
         assert!(blocks.contains(&map.clear));
         assert!(blocks.contains(&bar));
         assert!(!blocks.contains(&map.map));
+    }
+
+    fn strict_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+        a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    }
+
+    fn map_controls(m: &MapLayout) -> [[f32; 4]; 12] {
+        [
+            m.zoom[0],
+            m.zoom[1],
+            m.level,
+            m.filters[0],
+            m.filters[1],
+            m.filters[2],
+            m.filters[3],
+            m.scan,
+            m.names,
+            m.pins,
+            m.draw,
+            m.clear,
+        ]
+    }
+
+    #[test]
+    fn legend_gutters_stay_clear_of_the_controls() {
+        for (px, density) in [([1240u32, 1080], 2.0), ([800u32, 480], 2.0)] {
+            let l = screen_layout(px, density);
+            let m = map_layout(&l);
+            let (top, left) = legend_gutters(m.map);
+            assert!((top[3] - LEGEND_ROW_H).abs() < 0.01, "letter row {top:?}");
+            assert!((left[2] - LEGEND_COL_W).abs() < 0.01, "number column {left:?}");
+            assert!(
+                (m.map[2] - l.body[2]).abs() < 0.01 && (m.map[3] - l.body[3]).abs() < 0.01,
+                "the picture is the page"
+            );
+            for r in map_controls(&m) {
+                assert!(!strict_overlap(r, top), "control {r:?} meets the letter row on {px:?}");
+                assert!(!strict_overlap(r, left), "control {r:?} meets the number column on {px:?}");
+            }
+        }
+        // The Thor's bottom screen keeps a thumb-sized hit and only slides by the gutter.
+        let l = screen_layout([1240, 1080], 2.0);
+        let m = map_layout(&l);
+        let margin = l.gap.max(2.0).max(4.0);
+        assert!((m.zoom[0][2] - l.target).abs() < 0.01, "zoom width {}", m.zoom[0][2]);
+        assert!((m.zoom[0][3] - l.target).abs() < 0.01, "zoom height {}", m.zoom[0][3]);
+        assert!((m.filters[0][3] - l.target).abs() < 0.01, "filter height");
+        assert!((m.names[2] - l.target).abs() < 0.01, "name width {}", m.names[2]);
+        assert!((m.zoom[0][0] - (l.body[0] + margin + LEGEND_COL_W)).abs() < 0.01);
+        assert!((m.zoom[0][1] - (l.body[1] + margin + LEGEND_ROW_H)).abs() < 0.01);
+    }
+
+    #[test]
+    fn axis_labels_miss_the_controls_and_each_other() {
+        for px in [[1240u32, 1080], [800u32, 480]] {
+            let l = screen_layout(px, 2.0);
+            let m = map_layout(&l);
+            let area = m.map;
+            let region = crate::client::map::Region {
+                zone: 104,
+                key: 0,
+                num: 0,
+                flags: 0,
+                scale: 1,
+                ki: 1,
+                file: 5,
+                ox: -264,
+                oy: -256,
+            };
+            // x2, the zoom in the owner's photo. Cells are wider than a letter and taller than a number.
+            let xf = crate::client::thor_map::xform(&region, area, 256.0, [0.0, 0.0], (0.0, 0.0));
+            let mut labels = Vec::new();
+            crate::client::thor_map::place_axes(&region, &xf, area, true, [0.0; 4], &mut labels);
+            assert!(labels.iter().any(|lab| lab.column), "letters on {px:?}");
+            assert!(labels.iter().any(|lab| !lab.column), "numbers on {px:?}");
+            let chips: Vec<[f32; 4]> = labels.iter().map(crate::client::thor_map::axis_chip).collect();
+            for i in 0..chips.len() {
+                for j in (i + 1)..chips.len() {
+                    assert!(!strict_overlap(chips[i], chips[j]), "{:?} covers {:?} on {px:?}", chips[i], chips[j]);
+                }
+                for c in map_controls(&m) {
+                    assert!(!strict_overlap(chips[i], c), "label {:?} meets control {c:?} on {px:?}", chips[i]);
+                }
+            }
+            let mut letter_x = Vec::new();
+            let mut number_y = Vec::new();
+            for lab in &labels {
+                if lab.column {
+                    letter_x.push(lab.at[0]);
+                } else {
+                    number_y.push(lab.at[1]);
+                }
+            }
+            for w in letter_x.windows(2) {
+                assert!(w[0] < w[1], "letters left to right {letter_x:?}");
+            }
+            for w in number_y.windows(2) {
+                assert!(w[0] < w[1], "numbers top to bottom {number_y:?}");
+            }
+        }
     }
 
     fn ms(t0: std::time::Instant, n: u64) -> std::time::Instant {

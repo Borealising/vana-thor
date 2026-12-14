@@ -125,37 +125,38 @@ const NUMBERS: [&str; 32] = [
     "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
 ];
 
-/// Column letters along the top of `area`, row numbers down the left. A label is kept when its cell centre
-/// is inside the area (8 px in, so a glyph is not cut in half) and on the 512-pixel picture. Pan and zoom
-/// move the centres with the picture. Letters that meet `avoid` drop below it. Row numbers that meet it
-/// stay on the left edge and drop below it too, rather than sliding out beside a wide control stack.
+/// One companion glyph, the same width `thor_logic::GLYPH` uses, so a legend chip matches the layout.
+const AXIS_GLYPH: f32 = 8.0;
+
+fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+}
+
+/// The parchment chip `draw_grid` paints for one axis label. Letters are centred on the column;
+/// numbers sit on the left edge, 8 px up from the row centre so the chip straddles that line.
+pub fn axis_chip(label: &AxisLabel) -> [f32; 4] {
+    let w = label.text.chars().count() as f32 * AXIS_GLYPH;
+    let (x, y) = if label.column { (label.at[0] - w * 0.5, label.at[1]) } else { (label.at[0], label.at[1] - 8.0) };
+    [x - 1.0, y - 1.0, w + 2.0, CHIP_H]
+}
+
+/// Column letters along the top edge, row numbers down the left, each at its own cell. A label is kept
+/// when its cell centre is inside the area (8 px in, so a glyph is not cut in half) and on the 512-pixel
+/// picture. Pan and zoom move the centres with the picture. Nothing is dropped below a control stack:
+/// the controls sit outside these strips. A column letter that would cover `square` (the current-square
+/// chip) or a label already kept is skipped, and the chip stays. A zero `square` blocks nothing.
 /// `show` is false in a room or without ground, where the game draws no grid.
-pub fn place_axes(region: &Region, xf: &Xform, area: [f32; 4], show: bool, avoid: [f32; 4], out: &mut Vec<AxisLabel>) {
+pub fn place_axes(region: &Region, xf: &Xform, area: [f32; 4], show: bool, square: [f32; 4], out: &mut Vec<AxisLabel>) {
     out.clear();
     if !show {
         return;
     }
     let (left, top, right, bottom) = (area[0] + 8.0, area[1] + 8.0, area[0] + area[2] - 8.0, area[1] + area[3] - 8.0);
-    let blocked = avoid[2] > 1.0 && avoid[3] > 1.0;
-    let (ax0, ay0) = (avoid[0], avoid[1]);
-    let (ax1, ay1) = (avoid[0] + avoid[2], avoid[1] + avoid[3]);
+    let block_square = square[2] > 1.0 && square[3] > 1.0;
+    let taken =
+        |out: &[AxisLabel], label: &AxisLabel| out.iter().any(|kept| rects_overlap(axis_chip(label), axis_chip(kept)));
     // The picture is 512 px. Cells run A–P and 1–16; Q–Z and 17–32 sit in the margin past the image.
-    for n in 0..16 {
-        let mpx = region.ox as i32 + 16 + n * 32 + 16;
-        if !on_sheet(region.ox as i32, mpx) {
-            continue;
-        }
-        let at = xf.screen(mpx as f32, region.oy as f32);
-        if at[0] < left || at[0] > right {
-            continue;
-        }
-        let mut ly = area[1] + 1.0;
-        if blocked && at[0] >= ax0 - 4.0 && at[0] <= ax1 + 4.0 {
-            ly = ly.max(ay1 + 1.0);
-        }
-        out.push(AxisLabel { text: LETTERS[n as usize], at: [at[0], ly], cell: (n, 0), column: true });
-    }
-    let mut below = ay1 + 1.0;
+    // Numbers first, so a letter that would sit on a row number yields the corner to the number.
     for n in 0..16 {
         let mpy = region.oy as i32 + 16 + n * 32 + 16;
         if !on_sheet(region.oy as i32, mpy) {
@@ -165,15 +166,26 @@ pub fn place_axes(region: &Region, xf: &Xform, area: [f32; 4], show: bool, avoid
         if at[1] < top || at[1] > bottom {
             continue;
         }
-        let lx = area[0] + 1.0;
-        let mut ly = at[1];
-        // A number that would sit on the controls stays on the left edge and drops below them.
-        // Moving it out to the right of a wide stack puts it in the middle of the map.
-        if blocked && at[1] >= ay0 - 4.0 && at[1] <= ay1 + 4.0 && lx >= ax0 - 4.0 && lx <= ax1 + 4.0 {
-            ly = below;
-            below += 16.0;
+        let label = AxisLabel { text: NUMBERS[n as usize], at: [area[0] + 1.0, at[1]], cell: (0, n), column: false };
+        if taken(out, &label) {
+            continue;
         }
-        out.push(AxisLabel { text: NUMBERS[n as usize], at: [lx, ly], cell: (0, n), column: false });
+        out.push(label);
+    }
+    for n in 0..16 {
+        let mpx = region.ox as i32 + 16 + n * 32 + 16;
+        if !on_sheet(region.ox as i32, mpx) {
+            continue;
+        }
+        let at = xf.screen(mpx as f32, region.oy as f32);
+        if at[0] < left || at[0] > right {
+            continue;
+        }
+        let label = AxisLabel { text: LETTERS[n as usize], at: [at[0], area[1] + 1.0], cell: (n, 0), column: true };
+        if (block_square && rects_overlap(axis_chip(&label), square)) || taken(out, &label) {
+            continue;
+        }
+        out.push(label);
     }
 }
 
@@ -1536,18 +1548,31 @@ mod tests {
     }
 
     #[test]
-    fn row_numbers_stay_on_the_left_when_the_controls_are_wide() {
+    fn a_square_chip_keeps_its_corner_and_drops_the_letter() {
         let r = jugner();
         let area = [0.0, 0.0, 480.0, 360.0];
-        let xf = xform(&r, area, 512.0, [0.0, 0.0], (0.0, 0.0));
-        let avoid = [0.0, 0.0, 400.0, 80.0];
+        let xf = xform(&r, area, 256.0, [0.0, 0.0], (0.0, 0.0));
         let mut labels = Vec::new();
-        place_axes(&r, &xf, area, true, avoid, &mut labels);
+        place_axes(&r, &xf, area, true, [0.0; 4], &mut labels);
+        let letter = labels.iter().find(|l| l.column).expect("a letter");
+        let name = letter.text;
+        let chip = axis_chip(letter);
+        place_axes(&r, &xf, area, true, chip, &mut labels);
+        assert!(labels.iter().all(|l| !(l.column && l.text == name)), "{name} sat on the square chip");
         let rows: Vec<_> = labels.iter().filter(|l| !l.column).collect();
         assert!(!rows.is_empty());
-        for l in rows {
-            assert!(l.at[0] < 20.0, "row {} stays on the left, at {}", l.text, l.at[0]);
-            assert!(l.at[1] >= 80.0, "row {} sits below the controls, at {}", l.text, l.at[1]);
+        for l in &rows {
+            assert!((l.at[0] - 1.0).abs() < 0.01, "row {} stays on the left edge", l.text);
+        }
+        // The old avoid rect restacked every number below the controls. They stay on their rows.
+        assert!(rows.iter().any(|l| l.at[1] < 80.0), "a number near the top is not pushed down");
+        let cols: Vec<f32> = labels.iter().filter(|l| l.column).map(|l| l.at[0]).collect();
+        for w in cols.windows(2) {
+            assert!(w[0] < w[1], "letters stay left to right {cols:?}");
+        }
+        let ys: Vec<f32> = rows.iter().map(|l| l.at[1]).collect();
+        for w in ys.windows(2) {
+            assert!(w[0] < w[1], "numbers stay top to bottom {ys:?}");
         }
     }
 

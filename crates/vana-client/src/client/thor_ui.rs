@@ -6901,24 +6901,7 @@ impl Model {
         self.refresh_guide(map.pos);
         self.draw_guide(gu, &xf, area);
         self.draw_party(gu, w, &xf, area);
-        let controls_right = placed
-            .filters
-            .iter()
-            .map(|r| r[0] + r[2])
-            .chain([
-                placed.scan[0] + placed.scan[2],
-                placed.names[0] + placed.names[2],
-                placed.clear[0] + placed.clear[2],
-                placed.level[0] + placed.level[2],
-            ])
-            .fold(placed.zoom[0][0], f32::max);
-        let avoid = [
-            placed.zoom[0][0],
-            placed.zoom[0][1],
-            (controls_right - placed.zoom[0][0]).max(1.0),
-            (placed.stack - placed.zoom[0][1]).max(1.0),
-        ];
-        self.draw_grid(gu, w, &map.region, &xf, area, avoid);
+        self.draw_grid(gu, w, &map.region, &xf, area);
         {
             let (b, _, _, _) = gu.parts();
             b.set_clip(None);
@@ -7435,7 +7418,8 @@ impl Model {
     }
 
     /// Column letters on the top edge, row numbers on the left, and the current square in the top-right.
-    /// The cell is `Region::grid`'s. The strings are the static letters and a cached square.
+    /// The cell is `Region::grid`'s. The strings are the static letters and a cached square. A letter
+    /// that would cover the square chip is not drawn.
     fn draw_grid(
         &mut self,
         gu: &mut GameUi,
@@ -7443,18 +7427,8 @@ impl Model {
         shown: &super::map::Region,
         xf: &super::thor_map::Xform,
         area: [f32; 4],
-        avoid: [f32; 4],
     ) {
         let show = w.is_some_and(|world| world.ground.is_some() && !world.room_flag);
-        super::thor_map::place_axes(shown, xf, area, show, avoid, &mut self.axis);
-        let chip = super::thor_map::paper(1.0);
-        for label in &self.axis {
-            let w = gu.text_width(label.text);
-            let (x, y) =
-                if label.column { (label.at[0] - w * 0.5, label.at[1]) } else { (label.at[0], label.at[1] - 8.0) };
-            gu.rect(x - 1.0, y - 1.0, w + 2.0, super::thor_map::CHIP_H, chip);
-            gu.companion_text_ink(label.text, x, y, 0, super::thor_map::MAP_INK);
-        }
         let key = match w {
             Some(world) => {
                 let show = world.ground.is_some() && !world.room_flag;
@@ -7470,13 +7444,27 @@ impl Model {
             self.grid_text = key.text();
             self.grid_key = key;
         }
+        let square = if self.grid_text.is_empty() {
+            [0.0; 4]
+        } else {
+            let tw = gu.text_width(&self.grid_text);
+            let at = super::thor_map::square_at(area, tw);
+            [at[0] - 3.0, at[1] - 1.0, tw + 6.0, 16.0]
+        };
+        super::thor_map::place_axes(shown, xf, area, show, square, &mut self.axis);
+        let chip = super::thor_map::paper(1.0);
+        for label in &self.axis {
+            let w = gu.text_width(label.text);
+            let (x, y) =
+                if label.column { (label.at[0] - w * 0.5, label.at[1]) } else { (label.at[0], label.at[1] - 8.0) };
+            gu.rect(x - 1.0, y - 1.0, w + 2.0, super::thor_map::CHIP_H, chip);
+            gu.companion_text_ink(label.text, x, y, 0, super::thor_map::MAP_INK);
+        }
         if self.grid_text.is_empty() {
             return;
         }
-        let tw = gu.text_width(&self.grid_text);
-        let at = super::thor_map::square_at(area, tw);
-        gu.rect(at[0] - 3.0, at[1] - 1.0, tw + 6.0, 16.0, super::thor_map::paper(1.0));
-        gu.companion_text_ink(&self.grid_text, at[0], at[1], 0, super::thor_map::MAP_INK);
+        gu.rect(square[0], square[1], square[2], square[3], super::thor_map::paper(1.0));
+        gu.companion_text_ink(&self.grid_text, square[0] + 3.0, square[1] + 1.0, 0, super::thor_map::MAP_INK);
     }
 
     fn zoom_controls(
