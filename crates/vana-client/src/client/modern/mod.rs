@@ -1734,6 +1734,20 @@ impl<'a> Panels<'a> {
             None => MARGIN,
         };
         let mut held_drag = None;
+        // The most its contents may take: on screen about the point it is held by (another panel's bottom keeps its
+        // bottom, so it grows up), else below its top.
+        let most = {
+            let fy = match &place.anchor {
+                _ if at.is_some() || held.is_some() => 0.0,
+                Some(a) if self.target(&a.to, 0).is_some() => a.from[1].clamp(0.0, 1.0),
+                _ if BOTTOM.contains(&key) => 1.0,
+                _ => 0.0,
+            };
+            let y = pos.y + fy * h;
+            let up = if fy > 0.0 { (y - screen.min.y) / fy } else { f32::INFINITY };
+            let down = if fy < 1.0 { (screen.max.y - y) / (1.0 - fy) } else { f32::INFINITY };
+            up.min(down)
+        };
         let (title, frame, alpha, fold) = (o.title, o.frame, o.alpha, o.fold.clamp(0.0, 1.0));
         // The panel with the keys in the focused frame.
         let frame = if frame == "window_normal" && self.focus == Some(id) { "window_focused" } else { frame };
@@ -1747,11 +1761,12 @@ impl<'a> Panels<'a> {
             .constrain(at.is_none() && !exact && held.is_none())
             .show(ctx, |ui| {
                 ui.multiply_opacity(vis);
-                // An area offers its contents only last frame's size: room to the screen's bottom, or a page grown taller
-                // (a scroll area in it) stays clipped at its first height.
+                // An area offers its contents only last frame's size: all the room it has, or a page grown taller (a
+                // scroll area in it) stays clipped at its first height. Measured from its top, one held by its bottom
+                // and folded had only the gap under that to grow by each frame.
                 // Not for the panels placed by their exact height (the chat window folding, the party window).
                 if o.height.is_none() && !o.resizable {
-                    ui.set_max_height((screen.max.y - pos.y).max(ui.min_rect().height()));
+                    ui.set_max_height(most.max(ui.min_rect().height()));
                 }
                 if fold < 1.0 {
                     let top = pos.y + h * (1.0 - fold);
@@ -2429,6 +2444,65 @@ mod panel_tests {
                 });
                 assert_eq!(drawn.into_inner(), [*want], "{open:?} frame {f}");
             }
+        }
+    }
+
+    /// A panel held by its bottom to one on the screen's bottom unfolds to its full height at once (its room was
+    /// measured from its top, so it grew by the gap under it each frame, a scroll bar showing).
+    #[test]
+    fn held_by_its_bottom_unfolds_at_once() {
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        layout.insert("a".into(), Place { x: 0.5, y: 0.99, ..Default::default() });
+        let held = Anchor { to: "a".into(), from: [0.0, 1.0], at: [1.0, 1.0], off: [4.0, 0.0] };
+        layout.insert("b".into(), Place { anchor: Some(held), float: true, ..Default::default() });
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let mut full = None;
+        for k in 0..8 {
+            let folded = (2..5).contains(&k);
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(k as f64 / 60.0), ..Default::default() };
+            egui_pass(&ctx, raw, |ui| {
+                m.new_frame();
+                let mut ps = PanelState::default();
+                let mut p = Panels::new(&m, ui.ctx(), None, &mut layout, &mut ps);
+                let a = p.panel("a", None, 240.0, |ui| {
+                    ui.label("a");
+                });
+                let b = p.panel("b", None, 280.0, |ui| {
+                    ui.label("heading");
+                    if !folded {
+                        let h = 26.0;
+                        let max = kit::list_height(ui, h, 5);
+                        kit::list(
+                            ui,
+                            &m,
+                            "rows",
+                            5,
+                            Some(0),
+                            false,
+                            false,
+                            h,
+                            max,
+                            |_| false,
+                            |ui, _| {
+                                ui.label("row");
+                            },
+                        );
+                    }
+                });
+                if k > 0 {
+                    let (a, b) = (a.unwrap(), b.unwrap());
+                    assert!((b.max.y - a.max.y).abs() < 0.5, "frame {k}: {b:?} by {a:?}");
+                    if k == 1 {
+                        full = Some(b.height());
+                    } else if !folded {
+                        assert_eq!(Some(b.height()), full, "frame {k}");
+                    }
+                }
+                *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+            });
         }
     }
 
