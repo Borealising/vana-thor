@@ -487,7 +487,9 @@ fn exp_bar(p: &Panels, id: &str, r: Rect, e: &ExpView) {
     let painter = p.over(id);
     let k = bar.height() / empty.size.y;
     let f = if e.next > 0 { (e.now as f32 / e.next as f32).clamp(0.0, 1.0) } else { 0.0 };
-    if m.theme.look.gauges == super::theme::Chrome::Neon && !m.art.overridden("gauges/experience_full") {
+    // A replaced fill (a mod's, the theme's) is drawn as that sprite in every style.
+    let neon = m.theme.look.gauges == super::theme::Chrome::Neon && !m.art.overridden("gauges/experience_full");
+    if neon {
         let mut q = painter.clone();
         q.multiply_opacity(a);
         let tint = e.capped.then(|| m.theme.color("experience_capped"));
@@ -495,7 +497,7 @@ fn exp_bar(p: &Panels, id: &str, r: Rect, e: &ExpView) {
     } else {
         painter.add(paint::faded(paint::nine_slice(&empty, bar, k, Color32::WHITE), a));
     }
-    if f > 0.0 && m.theme.look.gauges != super::theme::Chrome::Neon {
+    if f > 0.0 && !neon {
         let tint = if e.capped { m.theme.color("experience_capped") } else { Color32::WHITE };
         let clip = Rect::from_min_max(bar.min, pos2(bar.min.x + bar.width() * f, bar.max.y));
         painter

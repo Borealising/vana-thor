@@ -38,6 +38,12 @@ pub(super) fn draw(p: &mut Panels, v: &TopView) {
     p.retail.insert("titlewin".into(), super::Place { x: PAD / sw, y: PAD / sh, ..Default::default() });
     let alpha = if editing { 1.0 } else { v.alpha };
     let (title_up, net_up) = (v.title_up || editing, v.net_up || editing);
+    // A box not up is not where it stood last frame: what is held to it (the help line) goes by its place at once.
+    for (up, k) in [(title_up, "titlewin"), (net_up, "netstat")] {
+        if !up {
+            m.rects.borrow_mut().remove(k);
+        }
+    }
     let mut drawn = Vec::new();
     // titlewin: the title, clipped to the box; the content is drawn whatever the fade.
     if title_up {

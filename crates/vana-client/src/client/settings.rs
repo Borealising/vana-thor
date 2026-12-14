@@ -458,7 +458,8 @@ const EXTRA_TABS: [&str; 4] = ["Maps", "Timers", "Battle", "Misc."];
 const MODERN_ONLY: &[SRow] = &[
     row(
         "Theme",
-        "How the modern windows look. Themes are folders in the themes folder of the game's data (not retail).",
+        "How the modern windows look. Themes are folders or .toml files in the themes folder of vana-client's data (not \
+         retail).",
         Val::ModernTheme,
         &[],
         When::Now,

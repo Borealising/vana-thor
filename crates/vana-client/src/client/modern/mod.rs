@@ -107,10 +107,12 @@ type ScanViewKey = (Option<(u64, usize, u16)>, (f32, f32), Option<(f32, f32, f32
 
 pub struct Modern {
     pub theme: Theme,
-    /// The theme last asked for (config modern_theme), and when its files were last checked for edits.
+    /// The theme last asked for (config modern_theme).
     theme_want: String,
     /// How many times a theme was read (GameUi::skin_reread follows it).
     theme_read: u64,
+    /// The theme's problems are in the chat log (once a theme is read, in the world).
+    theme_told: bool,
     /// egui's time this frame (the chrome's light and pulse), and each panel's first and last frame shown (open
     /// animations).
     now: std::cell::Cell<f64>,
@@ -120,10 +122,15 @@ pub struct Modern {
     /// Tab groups: the members drawn last frame and this frame by host, the tab picked, and each tab's rect this frame.
     tabs_seen: std::cell::RefCell<HashMap<String, Vec<String>>>,
     tabs_now: std::cell::RefCell<HashMap<String, Vec<String>>>,
+    /// The member each group drew this frame.
+    tabs_drawn: std::cell::RefCell<HashMap<String, String>>,
+    /// The editor's outlines of closed panels in `rects`: gone once it ends (no panel stands on one then).
+    outlined: std::cell::RefCell<std::collections::HashSet<String>>,
     tab_pick: std::cell::RefCell<HashMap<String, String>>,
     tab_rects: std::cell::RefCell<Vec<(String, String, Rect)>>,
     /// Each mod HUD group's rect this frame ("hud:<mod>:<window>"), outlined by the layout editor.
     hud_groups: std::cell::RefCell<HashMap<String, Rect>>,
+    /// When the theme's files were last checked for edits.
     theme_checked: std::time::Instant,
     art: Art,
     /// The chat window's tab and whether its settings are open.
@@ -203,11 +210,8 @@ pub struct Modern {
     edge_grip: std::cell::Cell<Option<extras::EdgeDrag>>,
     /// The edge window being dragged and where the pointer holds it (its ghost follows the pointer).
     edge_ghost: std::cell::RefCell<Option<(String, Vec2)>>,
-    /// The windows that may be held by a screen edge (extras.rs edge_window), and whether one is drawn as a panel now
-    /// (its heading then leaves the drag to the panel).
+    /// The windows that may be held by a screen edge (extras.rs edge_window).
     drawers: std::cell::RefCell<std::collections::HashSet<String>>,
-    as_panel: std::cell::Cell<bool>,
-    as_tab: std::cell::Cell<bool>,
     /// The mods' windows' titles by panel id, for their tabs.
     titles: std::cell::RefCell<HashMap<String, String>>,
     /// The top bar this frame: the span its boxes take and how far faded in (the top edge's windows sit under it).
@@ -248,11 +252,14 @@ impl Modern {
             theme,
             theme_want: String::new(),
             theme_read: 0,
+            theme_told: false,
             now: Default::default(),
             appear: Default::default(),
             edit: Default::default(),
             tabs_seen: Default::default(),
             tabs_now: Default::default(),
+            tabs_drawn: Default::default(),
+            outlined: Default::default(),
             tab_pick: Default::default(),
             tab_rects: Default::default(),
             hud_groups: Default::default(),
@@ -302,8 +309,6 @@ impl Modern {
             edge_grip: Default::default(),
             edge_ghost: Default::default(),
             drawers: Default::default(),
-            as_panel: Default::default(),
-            as_tab: Default::default(),
             titles: Default::default(),
             top_bar: Default::default(),
             cursors: Default::default(),
@@ -325,14 +330,17 @@ impl Modern {
     /// A new frame for the tab groups: last frame's members kept, this frame's started.
     fn new_frame(&self) {
         *self.tabs_seen.borrow_mut() = std::mem::take(&mut *self.tabs_now.borrow_mut());
+        self.tabs_drawn.borrow_mut().clear();
         self.tab_rects.borrow_mut().clear();
     }
 
     /// Switches to theme `name` (fonts, sprites, chrome), keeping the mods' colours.
     pub fn set_theme(&mut self, ctx: &Context, name: &str) {
-        let t = Theme::named(name);
-        theme::install_fonts(ctx, &t);
-        self.art.set_theme_sprites(ctx, &t.sprites);
+        let mut t = Theme::named(name);
+        let fonts = theme::install_fonts(ctx, &t);
+        let sprites = self.art.set_theme_sprites(ctx, &t.sprites);
+        t.problems.extend(fonts.into_iter().chain(sprites));
+        self.theme_told = false;
         self.row_style.set(t.look.rows);
         self.border_style.set(t.look.frame);
         t.carry_skin(&self.theme);
@@ -360,7 +368,9 @@ impl Modern {
     fn follow_theme(&mut self, ctx: &Context, want: &str) {
         let stale = self.theme_checked.elapsed().as_secs_f32() >= 1.0 && {
             self.theme_checked = std::time::Instant::now();
-            self.theme.stale()
+            // Edited, or the theme asked for come to the themes folder since (it stood in for the root theme).
+            let found = || theme::names().iter().any(|n| n.eq_ignore_ascii_case(want));
+            self.theme.stale() || (!self.theme.name.eq_ignore_ascii_case(want) && found())
         };
         if want != self.theme_want || stale {
             self.set_theme(ctx, want);
@@ -489,6 +499,12 @@ impl Modern {
         *self.retail.borrow_mut() =
             w.retail_frames.iter().map(|r| Rect::from_min_size(pos2(r[0], r[1]), vec2(r[2], r[3]))).collect();
         pointers(self, ctx, w);
+        // What was wrong in the theme, where the player sees it.
+        if !std::mem::replace(&mut self.theme_told, true) {
+            for p in &self.theme.problems {
+                w.chat.push(format!("Theme {p}"));
+            }
+        }
         let focus = focus_panel(w);
         let mode = modes::current(w, &self.engaged_at, focus);
         let mod_windows = w.lua.mode_windows();
@@ -525,6 +541,12 @@ impl Modern {
         let own = cfg.modern_places.remove(&key);
         let had_own = own.is_some();
         let mut layout = own.or_else(|| cfg.modern_places.get(&w.name).cloned()).unwrap_or_default();
+        if !(w.ui_edit && w.modern) {
+            let mut rects = self.rects.borrow_mut();
+            for k in self.outlined.borrow_mut().drain() {
+                rects.remove(&k);
+            }
+        }
         // The running mods' windows, only while a mod window hosts a tab group.
         let mod_tabs = layout.values().any(|p| p.tab.as_deref().is_some_and(|h| h.starts_with("mod:")));
         *self.mod_keys.borrow_mut() = mod_tabs.then(|| w.lua.window_keys());
@@ -652,18 +674,32 @@ impl Modern {
         ctxmenu::draw(self, ctx, w);
         w.ctx_menu_open = self.ctx_menu.borrow().is_some() || self.chat_menu.borrow().is_some();
         keyboard::draw(&mut p, w);
-        let this = std::mem::take(&mut p.this);
-        // Where each panel is, for mods (ui.native.rect, HUD anchors), in window pixels.
+        let mut this = std::mem::take(&mut p.this);
+        // A tab group whose shown member closed after the others came drew nothing: it keeps last frame's rect, so what
+        // stands on it holds still for the frame it takes to show the next.
+        for host in self.tabs_now.borrow().keys().filter(|h| !self.tabs_drawn.borrow().contains_key(*h)) {
+            if let Some(r) = self.rects.borrow().get(host).copied() {
+                this.entry(host.clone()).or_insert(r);
+                ctx.request_repaint();
+            }
+        }
+        // Where each panel is, for mods (ui.native.rect, HUD anchors), in window pixels: not the editor's outlines of
+        // closed ones, nor its window.
+        let outlined = self.edit.borrow().outlines().clone();
         let ppp = ctx.pixels_per_point();
         let px = |r: &Rect| [r.min.x * ppp, r.min.y * ppp, r.width() * ppp, r.height() * ppp];
         let ghosts = std::mem::take(&mut *self.ghosts.borrow_mut());
         let rooms = std::mem::take(&mut p.rooms);
         w.lua.set_native_rects(
-            this.iter().map(|(k, r)| (k.clone(), px(r))).collect(),
+            this.iter()
+                .filter(|(k, _)| !outlined.contains(*k) && k.as_str() != edit::EDITOR)
+                .map(|(k, r)| (k.clone(), px(r)))
+                .collect(),
             ghosts.iter().map(|(k, r)| (k.clone(), px(r))).collect(),
         );
         w.lua.set_native_rooms(rooms.iter().map(|(k, r)| (k.clone(), px(r))).collect());
         *self.rects.borrow_mut() = this;
+        *self.outlined.borrow_mut() = outlined;
         if changed {
             cfg.modern_places.insert(w.name.clone(), layout.clone());
         }
@@ -1555,6 +1591,25 @@ impl<'a> Panels<'a> {
         pick.filter(|p| present.contains(p)).or_else(|| present.first().cloned())
     }
 
+    /// Whether member `id`, come to draw, is the one `host`'s group shows this frame: the one active_tab names, or the
+    /// first after it when that one was passed over (closed: it came before `id` last frame and has not now).
+    fn draws_tab(&self, host: &str, id: &str) -> bool {
+        if let Some(d) = self.m.tabs_drawn.borrow().get(host) {
+            return d == id;
+        }
+        let Some(a) = self.active_tab(host) else { return true };
+        let draws = a == id || {
+            let (seen, now) = (self.m.tabs_seen.borrow(), self.m.tabs_now.borrow());
+            let at = |k: &str| seen.get(host).and_then(|v| v.iter().position(|x| x == k));
+            let came = now.get(host).is_some_and(|v| v.contains(&a));
+            !came && matches!((at(&a), at(id)), (Some(i), Some(j)) if i < j)
+        };
+        if draws {
+            self.m.tabs_drawn.borrow_mut().insert(host.to_string(), id.to_string());
+        }
+        draws
+    }
+
     /// A panel's place moved by `d` points (kept on its side of the screen).
     fn translate(&mut self, id: &str, d: Vec2) {
         let s = self.ctx.content_rect();
@@ -1603,7 +1658,7 @@ impl<'a> Panels<'a> {
         let host = if o.at.is_none() { self.host(id) } else { None };
         if let Some(hst) = &host {
             self.m.tabs_now.borrow_mut().entry(hst.clone()).or_default().push(id.to_string());
-            if self.active_tab(hst).is_some_and(|a| a != id) {
+            if !self.draws_tab(hst, id) {
                 return None;
             }
         }
@@ -1679,10 +1734,10 @@ impl<'a> Panels<'a> {
         let frame = if frame == "window_normal" && self.focus == Some(id) { "window_focused" } else { frame };
         // A panel at a fixed point may stand partly off screen (the Timers slid in).
         let shown = egui::Area::new(Id::unique(("modern panel", id)))
-            .order(if id == "uiedit" { Order::Foreground } else { Order::Middle })
+            .order(if id == edit::EDITOR { Order::Foreground } else { Order::Middle })
             .current_pos(pos)
             // The editor's window moves under the editor too (where it is kept: edit.rs toolbar).
-            .movable((at.is_none() && !self.editing && held.is_none()) || id == "uiedit")
+            .movable((at.is_none() && !self.editing && held.is_none()) || id == edit::EDITOR)
             .interactable(!o.inert || self.editing)
             .constrain(at.is_none() && !exact && held.is_none())
             .show(ctx, |ui| {
@@ -1844,7 +1899,7 @@ impl<'a> Panels<'a> {
         if let Some(fh) = o.full {
             self.rooms.insert(id.to_string(), zoom * Rect::from_min_max(pos2(r.min.x, r.max.y - fh), r.max));
         }
-        if id == "uiedit" && shown.response.dragged() {
+        if id == edit::EDITOR && shown.response.dragged() {
             m.edit.borrow_mut().at = Some(shown.response.rect.min);
         }
         if at.is_some() {
@@ -2326,6 +2381,53 @@ mod panel_tests {
     use super::*;
     use crate::client::egui_pass;
 
+    /// A group whose shown tab closes is drawn that frame by the next member to come.
+    #[test]
+    fn a_closed_tab_hands_the_group_on_at_once() {
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        layout.insert("a".into(), Place { x: 0.3, y: 0.3, ..Default::default() });
+        for k in ["m", "b"] {
+            layout.insert(k.into(), Place { tab: Some("a".into()), ..Default::default() });
+        }
+        m.tab_pick.borrow_mut().insert("a".into(), "m".into());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        for f in 0..4 {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(f as f64 * 0.5), ..Default::default() };
+            egui_pass(&ctx, raw, |ui| {
+                m.new_frame();
+                let mut ps = PanelState::default();
+                let mut p = Panels::new(&m, ui.ctx(), None, &mut layout, &mut ps);
+                // "m" is shown until it closes in the last frame.
+                let ids: &[&str] = if f < 3 { &["a", "m", "b"] } else { &["a", "b"] };
+                let drawn: Vec<&str> = ids
+                    .iter()
+                    .filter(|id| {
+                        p.panel(id, None, 200.0, |ui| {
+                            ui.label("x");
+                        })
+                        .is_some()
+                    })
+                    .copied()
+                    .collect();
+                let want: &[&str] = if f == 0 {
+                    &["a", "m", "b"]
+                } else if f < 3 {
+                    &["m"]
+                } else {
+                    &["b"]
+                };
+                // The first frame no member was seen yet: each is alone.
+                if f > 0 {
+                    assert_eq!(drawn, want, "frame {f}");
+                }
+                *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+            });
+        }
+    }
+
     /// A panel held by its right corner stands right the frame its width changes (a tab of another width).
     #[test]
     fn held_by_the_right_follows_its_width_at_once() {
@@ -2377,7 +2479,8 @@ mod panel_tests {
         assert_eq!((p.anchor, p.x), (None, 0.4));
     }
 
-    /// The layout editor joins a panel let go by another's edge, and outside it a drag on the joined panel moves both.
+    /// The top bar saved lower: a top-edge tab hangs under it, it takes no clicks outside the editor, the help line
+    /// stands by the title's place the frame the title hides, and the editor's window opens under it and moves.
     #[test]
     fn top_bar_lower_down_and_the_editor_window() {
         let ctx = egui::Context::default();
@@ -2396,6 +2499,7 @@ mod panel_tests {
             net_up: true,
             ..Default::default()
         };
+        let title_up = std::cell::Cell::new(true);
         let frame = |layout: &mut Layout, editing: bool, t: f64, events: Vec<egui::Event>| {
             let raw = egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
             let mut out = HashMap::new();
@@ -2404,7 +2508,7 @@ mod panel_tests {
                 let mut ps = PanelState { chat_font: 14.0, ..Default::default() };
                 let mut p = Panels::new(&m, ui.ctx(), None, layout, &mut ps);
                 p.editing = editing;
-                topbar::draw(&mut p, &view);
+                topbar::draw(&mut p, &crate::client::hudtop::TopView { title_up: title_up.get(), ..view.clone() });
                 extras::edge_sample(&mut p, "regime", "Training", true);
                 if editing {
                     m.edit.borrow_mut().hide_closed = true;
@@ -2438,6 +2542,17 @@ mod panel_tests {
         t += 0.5;
         frame(&mut layout, false, t, vec![egui::Event::PointerMoved(on_bar)]);
         assert!(!ctx.is_pointer_over_egui(), "the top bar took the pointer");
+        // The title hides: the help line stands where the title stood, that same frame.
+        let title = rects["titlewin"];
+        title_up.set(false);
+        t += 0.5;
+        let help = frame(&mut layout, false, t, vec![])["helpwind"];
+        assert!((help.min.x - title.min.x).abs() < 8.0, "{help:?} at {title:?}");
+        title_up.set(true);
+        for _ in 0..2 {
+            t += 0.5;
+            rects = frame(&mut layout, false, t, vec![]);
+        }
         // The editor's window opens under the bar, and a drag on its text moves it.
         for _ in 0..3 {
             t += 0.1;
@@ -2469,6 +2584,7 @@ mod panel_tests {
         assert!((moved - vec2(-50.0, 200.0)).length() < 2.0, "{moved:?}");
     }
 
+    /// The layout editor joins a panel let go by another's edge, and outside it a drag on the joined panel moves both.
     #[test]
     fn editor_joins_and_groups_move() {
         let ctx = egui::Context::default();

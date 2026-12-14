@@ -646,6 +646,9 @@ struct SavedPlace {
     edge: u8,
 }
 
+/// The modern UI's theme when the config names none.
+pub const DEFAULT_THEME: &str = "Neon";
+
 /// The edge windows a dock once named: those docks were never drawn (the panel stood at its place), so they are dropped.
 const DOCK_REFUSED: [&str; 7] =
     ["timers", "minimap", "widescan", "regime", "timers_recasts", "timers_buffs", "timers_debuffs"];
@@ -901,7 +904,7 @@ impl Default for Config {
             modern_ui: false,
             modern_scale: 60,
             modern_opacity: 0.85,
-            modern_theme: "Neon".into(),
+            modern_theme: DEFAULT_THEME.into(),
             modern_places: Default::default(),
             modern_chat_font: 15.0,
             modern_folded: Default::default(),

@@ -477,7 +477,7 @@ impl GameUi {
             views: Vec::new(),
             batch: UiBatch::default(),
             modern_frame: None,
-            skin_theme: "Neon".into(),
+            skin_theme: crate::config::DEFAULT_THEME.into(),
             skin_read: 0,
             retro_style: None,
             skin_on: false,

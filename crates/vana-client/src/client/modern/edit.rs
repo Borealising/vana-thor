@@ -43,6 +43,9 @@ const SNAP_PX: f32 = 18.0;
 const GAP: f32 = 4.0;
 const GRID: f32 = 8.0;
 
+/// The editor's window, a panel by this id.
+pub(super) const EDITOR: &str = "uiedit";
+
 /// The editor's state between frames: the drag going on, the grid, whether closed panels show.
 #[derive(Default)]
 pub struct State {
@@ -61,6 +64,13 @@ pub struct State {
     pub(super) at: Option<Pos2>,
     /// The editor was on last frame.
     was_on: bool,
+}
+
+impl State {
+    /// The closed panels outlined this frame.
+    pub(super) fn outlines(&self) -> &std::collections::HashSet<String> {
+        &self.ghosts
+    }
 }
 
 struct Drag {
@@ -254,7 +264,7 @@ fn snap(p: &Panels, id: &str, r: Rect) -> Option<(Anchor, Vec2)> {
     let mut best: Option<(f32, Anchor, Vec2)> = None;
     for (to, t) in &p.this {
         // A tab group's member stands under its host's id too: the host is the one to hold to.
-        if to == id || member(p, to) || p.fixed.contains(to) || to == "uiedit" || p.rests_on(to, id) {
+        if to == id || member(p, to) || p.fixed.contains(to) || to == EDITOR || p.rests_on(to, id) {
             continue;
         }
         for k in [0.0, 0.5, 1.0] {
@@ -268,7 +278,9 @@ fn snap(p: &Panels, id: &str, r: Rect) -> Option<(Anchor, Vec2)> {
                 let want = point(*t, at) + dir;
                 let d = want - point(r, from);
                 let dist = d.length();
-                if dist < reach && best.as_ref().is_none_or(|b| dist < b.0) {
+                // The nearest; at one distance, by id (the panels come in no set order).
+                let nearer = |b: &(f32, Anchor, Vec2)| dist < b.0 - 0.01 || (dist <= b.0 + 0.01 && *to < b.1.to);
+                if dist < reach && best.as_ref().is_none_or(nearer) {
                     let a = Anchor { to: to.clone(), from, at, off: [dir.x, dir.y] };
                     best = Some((dist, a, d));
                 }
@@ -287,13 +299,20 @@ fn member(p: &Panels, id: &str) -> bool {
 /// panel's group (or the panel itself), and the band.
 fn merge_target(p: &Panels, id: &str, at: Pos2) -> Option<(String, Rect)> {
     let band_h: f32 = 40.0;
-    p.this.iter().find_map(|(to, t)| {
+    // Of panels overlapping there, the one on top.
+    let depth = |to: &str| {
+        let layer = egui::LayerId::new(Order::Middle, Id::unique(("modern panel", to)));
+        p.ctx.memory(|m| m.layer_ids().position(|l| l == layer))
+    };
+    let mut hits: Vec<(&String, &Rect)> = p.this.iter().collect();
+    hits.sort_by_key(|(to, _)| std::cmp::Reverse(depth(to)));
+    hits.into_iter().find_map(|(to, t)| {
         let band = Rect::from_min_max(t.min, pos2(t.max.x, t.min.y + band_h.min(t.height())));
         let host = p.host(to).unwrap_or_else(|| to.clone());
         let ok = to != id
             && !member(p, to)
             && !p.fixed.contains(to)
-            && to != "uiedit"
+            && to != EDITOR
             && host != id
             && !p.rests_on(to, id)
             && band.contains(at);
@@ -436,7 +455,7 @@ fn toolbar(
     // Under the top bar (always shown in the editor) until dragged.
     let under = m.top_bar.get().map_or(s.min.y + 54.0, |(bar, _)| bar.max.y + 8.0);
     let at = m.edit.borrow().at.unwrap_or(pos2(s.center().x - width / 2.0, under));
-    let h = m.rects.borrow().get("uiedit").map_or(0.0, |r| r.height());
+    let h = m.rects.borrow().get(EDITOR).map_or(0.0, |r| r.height());
     let at = pos2(at.x.clamp(s.min.x, (s.max.x - width).max(s.min.x)), at.y.clamp(s.min.y, (s.max.y - h).max(s.min.y)));
     let (grid, hide, only) = {
         let e = m.edit.borrow();
@@ -447,7 +466,7 @@ fn toolbar(
     let mut modes_changed = false;
     let note = format!("mode now: {}", MODES[mode as usize].1);
     let title = Title { icon: None, text: "Edit Layout", note: Some(&note), name: false };
-    p.panel_at("uiedit", Some(title), width, at, |ui| {
+    p.panel_at(EDITOR, Some(title), width, at, |ui| {
         // A drag on its text moves the window, never selects the text.
         ui.style_mut().interaction.selectable_labels = false;
         ui.label(
@@ -578,7 +597,7 @@ fn overlay(
     let mut ids: Vec<(String, Rect)> = p
         .this
         .iter()
-        .filter(|(id, _)| !p.fixed.contains(*id) && id.as_str() != "uiedit" && !member(p, id))
+        .filter(|(id, _)| !p.fixed.contains(*id) && id.as_str() != EDITOR && !member(p, id))
         .map(|(k, r)| (k.clone(), *r))
         .collect();
     ids.sort_by(|a, b| a.0.cmp(&b.0));
@@ -894,7 +913,7 @@ pub fn draw(
     let (pressed, mut changed, field) = toolbar(p, open, cfg, mode, &away, abouts);
     changed |= overlay(p, cfg, mods, &moded, abouts);
     // The editor's window over the outlines and the links.
-    p.ctx.move_to_top(egui::LayerId::new(Order::Foreground, Id::unique(("modern panel", "uiedit"))));
+    p.ctx.move_to_top(egui::LayerId::new(Order::Foreground, Id::unique(("modern panel", EDITOR))));
     only_list(p, field);
     (pressed, changed)
 }

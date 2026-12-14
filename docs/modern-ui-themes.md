@@ -17,7 +17,7 @@ the Retro themes' window style).
 
 ## Making a theme
 
-Themes on disk live in the `themes` folder of the game's data (`~/.local/share/vana-client/themes` on Linux;
+Themes on disk live in the `themes` folder of vana-client's data (`~/.local/share/vana-client/themes` on Linux;
 `VANA_THEMES_DIR` points elsewhere). A theme is either a folder holding `theme.toml` and the fonts and PNGs it uses,
 or a single `NAME.toml`. Its name is the folder's or file's name.
 

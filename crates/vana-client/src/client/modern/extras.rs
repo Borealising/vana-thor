@@ -94,8 +94,8 @@ fn timers_panel(p: &mut Panels, w: &mut World) {
         let title = if win.title.is_empty() { SECTIONS[k].to_string() } else { win.title.clone() };
         let heading = format!("{} ({n})", if win.heading.is_empty() { &title } else { &win.heading });
         m.set_title(key, &title);
-        let toggle = edge_window(p, key, WIDTH, true, folded, &title, |ui, side, fixed, body| {
-            let toggle = flyout_header(ui, m, &heading, side).clicked();
+        let toggle = edge_window(p, key, WIDTH, true, folded, &title, |ui, held, fixed, body| {
+            let toggle = flyout_header(ui, m, &heading, held).clicked();
             if !body {
                 return toggle;
             }
@@ -229,9 +229,9 @@ fn mod_edges(p: &mut Panels, w: &mut World) {
             clicks.push(super::modwin::Click::Docked(dock));
         }
         m.set_title(&key, &label);
-        let toggle = edge_window_up(p, &key, width, win.resize, folded, &label, grow, |ui, side, fixed, body| {
+        let toggle = edge_window_up(p, &key, width, win.resize, folded, &label, grow, |ui, held, fixed, body| {
             let heading = if win.heading.is_empty() { &label } else { &win.heading };
-            let toggle = flyout_header(ui, m, heading, side).clicked();
+            let toggle = flyout_header(ui, m, heading, held).clicked();
             if !body {
                 return toggle;
             }
@@ -466,6 +466,15 @@ pub(super) enum Side {
     Bottom,
 }
 
+/// How an edge window's contents stand: its side, and whether it is a panel (free, held to another window: its drag
+/// is the panel's) or a tab of a group (the tab is its heading).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Held {
+    pub side: Side,
+    pub panel: bool,
+    pub tab: bool,
+}
+
 impl Side {
     /// Held by the top or the bottom: it slides sideways and folds to a tab across the edge.
     fn across(self) -> bool {
@@ -514,7 +523,7 @@ pub(super) fn edge_window(
     resize: bool,
     folded: bool,
     label: &str,
-    add: impl FnOnce(&mut Ui, Side, bool, bool) -> bool,
+    add: impl FnOnce(&mut Ui, Held, bool, bool) -> bool,
 ) -> bool {
     edge_window_up(p, key, width, resize, folded, label, 0.0, add)
 }
@@ -530,7 +539,7 @@ fn edge_window_up(
     folded: bool,
     label: &str,
     grow: f32,
-    add: impl FnOnce(&mut Ui, Side, bool, bool) -> bool,
+    add: impl FnOnce(&mut Ui, Held, bool, bool) -> bool,
 ) -> bool {
     let (m, ctx) = (p.m, p.ctx);
     m.drawers.borrow_mut().insert(key.to_string());
@@ -659,7 +668,7 @@ fn edge_window_up(
                 ui.set_max_height(h - margin.sum().y);
             }
             ui.visuals_mut().override_text_color = Some(m.theme.color("text"));
-            toggle = add(ui, side, fixed.is_some(), true);
+            toggle = add(ui, Held { side, panel: false, tab: false }, fixed.is_some(), true);
         });
         if let Some(g) = m.edge_grip.take() {
             moved = Some(g);
@@ -746,9 +755,9 @@ fn as_panel(
     resize: bool,
     folded: bool,
     grow: f32,
-    add: impl FnOnce(&mut Ui, Side, bool, bool) -> bool,
+    add: impl FnOnce(&mut Ui, Held, bool, bool) -> bool,
 ) -> bool {
-    let (m, screen) = (p.m, p.ctx.content_rect());
+    let screen = p.ctx.content_rect();
     let mut place = p.place(key);
     // Grown up: its bottom stays where it was.
     if grow != 0.0 && !folded && place.anchor.is_none() && p.host(key).is_none() {
@@ -766,12 +775,11 @@ fn as_panel(
     let width = if resize && sized.w > 0.0 { sized.w } else { width };
     let (resize, fixed) = (resize && !folded, resize && !folded && sized.h > 0.0);
     let mut toggle = false;
-    m.as_panel.set(true);
-    m.as_tab.set(tabbed);
+    let held = Held { side, panel: true, tab: tabbed };
     let show = super::Show { size: vec2(width, 0.0), resizable: resize, ..Default::default() };
     p.show(key, show, |ui, room| {
         if !fixed {
-            toggle = add(ui, side, false, !folded);
+            toggle = add(ui, held, false, !folded);
             return;
         }
         // The height set, less what stands above (the group's tabs).
@@ -781,11 +789,9 @@ fn as_panel(
         ui.allocate_ui_with_layout(vec2(ui.available_width(), h), layout, |ui| {
             ui.set_min_height(h);
             ui.set_max_height(h);
-            toggle = add(ui, side, true, true);
+            toggle = add(ui, held, true, true);
         });
     });
-    m.as_panel.set(false);
-    m.as_tab.set(false);
     toggle
 }
 
@@ -813,8 +819,8 @@ pub(super) fn edge_hold(m: &super::Modern, place: &super::Place, r: Rect, screen
 /// An edge window with a heading and two lines, open or folded (modern-shot --top-edge).
 pub(super) fn edge_sample(p: &mut Panels, key: &str, title: &str, folded: bool) {
     let m = p.m;
-    edge_window(p, key, WIDTH, true, folded, title, |ui, side, _, body| {
-        let t = flyout_header(ui, m, "Garlaige Citadel", side).clicked();
+    edge_window(p, key, WIDTH, true, folded, title, |ui, held, _, body| {
+        let t = flyout_header(ui, m, "Garlaige Citadel", held).clicked();
         if body {
             ui.label("Siege Bat 3/4");
             ui.label("Borer Beetle 2/2");
@@ -1102,17 +1108,17 @@ pub(super) fn edge_frame_shape(
 
 /// An edge window's heading: the title, and a chevron toward the edge (a click folds it there): on the inner side of
 /// a side edge's, at the right of the top's or the bottom's. A drag moves the window.
-fn flyout_header(ui: &mut Ui, m: &super::Modern, text: &str, side: Side) -> egui::Response {
-    flyout_heading(ui, m, text, FontId::new(m.theme.small + 1.0, FontFamily::Name(super::STRONG.into())), side)
+fn flyout_header(ui: &mut Ui, m: &super::Modern, text: &str, held: Held) -> egui::Response {
+    flyout_heading(ui, m, text, FontId::new(m.theme.small + 1.0, FontFamily::Name(super::STRONG.into())), held)
 }
 
-fn flyout_heading(ui: &mut Ui, m: &super::Modern, text: &str, font: FontId, side: Side) -> egui::Response {
+fn flyout_heading(ui: &mut Ui, m: &super::Modern, text: &str, font: FontId, held: Held) -> egui::Response {
     // In a tab group the tab is its heading.
-    if m.as_tab.get() {
+    if held.tab {
         return ui.allocate_exact_size(Vec2::ZERO, Sense::hover()).1;
     }
     // As a panel its drag is the panel's.
-    let panel = m.as_panel.get();
+    let (panel, side) = (held.panel, held.side);
     let sense = if panel { Sense::click() } else { Sense::click_and_drag() };
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), sense);
     if !panel {
@@ -1398,10 +1404,10 @@ fn minimap_panel(p: &mut Panels, w: &mut World) {
     let label = if win.heading.is_empty() { title.clone() } else { win.heading.clone() };
     let folded = p.folded.get("minimap").copied().unwrap_or(false);
     let mut wheel = 0.0f32;
-    let toggle = edge_window(p, "minimap", d + 30.0, false, folded, &title, |ui, side, _, body| {
+    let toggle = edge_window(p, "minimap", d + 30.0, false, folded, &title, |ui, held, _, body| {
         // The heading: the zone and grid, the fold chevron; dragged it moves the window.
         let hresp =
-            flyout_heading(ui, m, &label, FontId::new(m.theme.small, FontFamily::Name(super::STRONG.into())), side);
+            flyout_heading(ui, m, &label, FontId::new(m.theme.small, FontFamily::Name(super::STRONG.into())), held);
         if !body {
             return hresp.clicked();
         }
@@ -1477,7 +1483,7 @@ fn minimap_panel(p: &mut Panels, w: &mut World) {
         ui.painter().rect_stroke(area, 2.0, Stroke::new(1.5, m.theme.color("bronze")), egui::StrokeKind::Outside);
         // The resize grip on a corner away from the edge (the bottom one, the top one on the bottom edge): three short
         // diagonals; a drag resizes it, square.
-        let (corner, sx, sy) = match side {
+        let (corner, sx, sy) = match held.side {
             Side::Right => (pos2(area.min.x, area.max.y), 1.0, 1.0),
             Side::Bottom => (pos2(area.max.x, area.min.y), -1.0, -1.0),
             _ => (pos2(area.max.x, area.max.y), -1.0, 1.0),
@@ -1681,13 +1687,13 @@ fn widescan_panel(p: &mut Panels, w: &mut World) {
     let mut show_all = false;
     let mut cancel = false;
     let mut scan = false;
-    let toggle = edge_window(p, "widescan", 290.0, true, folded, "Wide Scan", |ui, side, fixed, body| {
+    let toggle = edge_window(p, "widescan", 290.0, true, folded, "Wide Scan", |ui, held, fixed, body| {
         let count = if filtered {
             format!("Wide Scan ({} of {all})", rows.len())
         } else {
             format!("Wide Scan ({})", rows.len())
         };
-        let hresp = flyout_header(ui, m, &count, side);
+        let hresp = flyout_header(ui, m, &count, held);
         if !body {
             return hresp.clicked();
         }
@@ -1951,8 +1957,8 @@ mod tests {
                 let keys: &[&str] = if k <= 6 { &["timers_recasts", "timers_buffs"] } else { &["timers_buffs"] };
                 for key in keys {
                     // Folded: as a tab it shows all the same.
-                    edge_window(&mut p, key, 250.0, true, k <= 6, key, |ui, side, _, body| {
-                        let t = flyout_header(ui, mm, "Buffs (14)", side).clicked();
+                    edge_window(&mut p, key, 250.0, true, k <= 6, key, |ui, held, _, body| {
+                        let t = flyout_header(ui, mm, "Buffs (14)", held).clicked();
                         if body {
                             ui.label("Nine");
                         }
