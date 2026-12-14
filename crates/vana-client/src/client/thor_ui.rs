@@ -830,6 +830,9 @@ pub struct Model {
     cancel_was: bool,
     /// This B press already closed the sheet or answered a server menu. Held B stays out of the game.
     cancel_eaten: bool,
+    /// When a touch last closed a companion overlay. Android Back inside
+    /// [`thor_logic::BACK_AFTER_TOUCH_MS`] stays on the companion.
+    touch_closed: Option<std::time::Instant>,
     /// A map press that started in the bottom edge band of a shrunk bar. Pan waits until the
     /// gesture is a swipe, or it has gone sideways or down.
     edge_hold: bool,
@@ -1207,6 +1210,7 @@ impl Model {
             nav_clear: 0.0,
             cancel_was: false,
             cancel_eaten: false,
+            touch_closed: None,
             edge_hold: false,
             #[cfg(test)]
             reclaim_n: 0,
@@ -2173,11 +2177,16 @@ impl Model {
         let p = thor_logic::to_layout(pos, screen, layout);
         // The down already chose the control. A roll inside the slop must not switch to the key under the lift.
         let kind = self.press.take().or_else(|| self.resolve(p, screen, w.as_deref()));
+        let covered = self.back_open().top().is_some();
         if kind.is_none() && self.tab == 0 && self.help.is_none() && !self.menu_open {
             self.tap_map(p, w.as_deref());
         }
         if let Some(kind) = kind {
             self.act(kind, w, span);
+        }
+        // The gesture that closed the overlay can also arrive as Android Back on the top display.
+        if covered && self.back_open().top().is_none() {
+            self.touch_closed = Some(now);
         }
     }
 
@@ -2953,20 +2962,55 @@ impl Model {
         true
     }
 
-    /// Back closes the More sheet. A server menu drawn over the sheet takes it. With the sheet
-    /// closed, Back belongs to the game (the software keyboard, the chat line, an event).
-    pub(super) fn system_back(&mut self, w: Option<&mut super::World>) -> bool {
-        if !self.nav_sheet {
-            return false;
+    /// Layers Android Back closes. A server menu is read from the world when one was passed.
+    fn back_open(&self) -> thor_logic::BackLayers {
+        thor_logic::BackLayers {
+            menu: self.server_menu,
+            sheet: self.nav_sheet,
+            card: self.help.is_some() || self.gear.is_some(),
+            picker: self.picker_open() || matches!(self.ask, Some(super::thor_page::Ask::ZoneForMob)),
+            pins: self.pins_open,
+            cross: self.cross_edit != 0,
         }
+    }
+
+    /// One Back press: the menu's Escape, or the same dismiss as that layer's own close control.
+    fn dismiss_back(&mut self, layer: thor_logic::BackLayer, w: Option<&mut super::World>) {
+        self.hits_stale = true;
+        match layer {
+            thor_logic::BackLayer::Menu => self.menu_key(w, egui::Key::Escape),
+            thor_logic::BackLayer::Sheet => {
+                let _ = self.close_nav_sheet();
+            }
+            thor_logic::BackLayer::Card => {
+                self.help = None;
+                self.gear = None;
+            }
+            thor_logic::BackLayer::Picker => self.picker_back(),
+            thor_logic::BackLayer::Pins => {
+                self.pins_open = false;
+                self.commit_pin_name();
+            }
+            thor_logic::BackLayer::Cross => self.cross_bar(w, 1),
+        }
+    }
+
+    /// Android Back. True when the companion took it: an open overlay closes, or a touch closed
+    /// one within [`thor_logic::BACK_AFTER_TOUCH_MS`]. False sends the press to the game.
+    pub(super) fn system_back(&mut self, w: Option<&mut super::World>) -> bool {
         if w.is_some() {
             self.note_server_menu(w.as_deref());
         }
-        if self.server_menu {
-            self.menu_key(w, egui::Key::Escape);
-            return true;
+        let since =
+            self.touch_closed.map(|t| std::time::Instant::now().saturating_duration_since(t).as_millis() as u64);
+        match thor_logic::route_back(self.back_open(), since) {
+            thor_logic::BackRoute::Game => false,
+            thor_logic::BackRoute::Swallow => true,
+            thor_logic::BackRoute::Close(layer) => {
+                self.dismiss_back(layer, w);
+                true
+            }
         }
-        self.close_nav_sheet()
     }
 
     /// The sheet has B, and so does the rest of the press that closed it. A server menu does not.
@@ -14103,7 +14147,9 @@ mod tests {
         m.cancel_eaten = false;
         assert!(!m.eat_cancel(true, None), "B reaches the game when the sheet is closed");
         assert!(!m.blocks_pad_cancel());
-        assert!(!m.system_back(None), "Back reaches the old path when the sheet is closed");
+        assert!(m.system_back(None), "a server menu takes Back when the sheet is closed");
+        m.server_menu = false;
+        assert!(!m.system_back(None), "Back reaches the game when nothing on the companion is open");
         m.nav_sheet = true;
         m.server_menu = false;
         m.cancel_was = false;
@@ -14112,6 +14158,51 @@ mod tests {
         assert!(m.blocks_pad_cancel(), "mods do not see a fresh B while it is still held");
         assert!(!m.eat_cancel(false, None), "the release is not a press to strip");
         assert!(!m.blocks_pad_cancel());
+    }
+
+    #[test]
+    fn android_back_closes_an_open_overlay_and_a_touch_close_keeps_the_next_press() {
+        let mut m = Model::new();
+        m.ask = Some(thor_page::Ask::Zones);
+        assert!(m.system_back(None), "an open picker consumes Back");
+        assert!(m.ask.is_none(), "that Back closes the picker");
+
+        m.ask = Some(thor_page::Ask::ZoneForMob);
+        assert!(m.system_back(None));
+        assert_eq!(m.ask, Some(thor_page::Ask::Zones), "the zone step stays inside the picker");
+        m.ask = None;
+        m.zone_for_mob = false;
+
+        m.help = Some((1, 0, 0, false));
+        m.gear = Some(3);
+        assert!(m.system_back(None));
+        assert!(m.help.is_none() && m.gear.is_none(), "help and the item card close together");
+
+        m.pins_open = true;
+        assert!(m.system_back(None));
+        assert!(!m.pins_open);
+
+        m.cross_edit = 2;
+        assert!(m.system_back(None));
+        assert_eq!(m.cross_edit, 1, "one Back leaves the category list");
+        assert!(m.system_back(None));
+        assert_eq!(m.cross_edit, 0);
+
+        assert!(!m.system_back(None), "nothing open: Back reaches the game");
+
+        m.ask = Some(thor_page::Ask::Zones);
+        m.press = Some(Kind::GmBack);
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        m.type_unmoved([0.0, 0.0], std::time::Instant::now(), None, &mut span, [80, 80], [80, 80], &mut cfg);
+        assert!(m.ask.is_none(), "the tap closed the picker");
+        assert!(m.touch_closed.is_some());
+        assert!(m.system_back(None), "Back in that moment does not reach the game");
+
+        let past =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_millis(thor_logic::BACK_AFTER_TOUCH_MS));
+        m.touch_closed = Some(past.expect("the clock can step back 250 ms"));
+        assert!(!m.system_back(None), "a Back after the window reaches the game");
     }
 
     #[test]

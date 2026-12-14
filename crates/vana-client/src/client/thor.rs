@@ -164,7 +164,8 @@ impl Shared {
     }
 }
 
-/// Back closes the More sheet. With the sheet closed, Back belongs to the game.
+/// Back closes an open companion overlay, and a touch that just closed one keeps this press too.
+/// With nothing open, Back belongs to the game.
 #[cfg(target_os = "android")]
 pub(super) fn system_back(world: &mut super::World) -> bool {
     shared().model.system_back(Some(world))

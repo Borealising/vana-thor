@@ -1896,6 +1896,96 @@ pub fn chip_gesture(held_ms: u64, drifted: bool, overflow_scrolling: bool) -> Ch
     if drifted || overflow_scrolling { ChipGesture::Ignore } else { ChipGesture::Menu }
 }
 
+/// After a touch closes a companion overlay, Android Back stays on the companion for this long.
+/// The same gesture can arrive again as a key on the top display; that copy must not open the chat keyboard.
+pub const BACK_AFTER_TOUCH_MS: u64 = 250;
+
+/// A companion layer Android Back can close. Earlier variants are drawn on top of later ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackLayer {
+    /// A server menu, including one a camps page opened. Back is that menu's Escape.
+    Menu,
+    /// The More sheet.
+    Sheet,
+    /// Help, or an item card.
+    Card,
+    /// A GM picker, including the zone list inside a monster picker.
+    Picker,
+    /// The map pins list.
+    Pins,
+    /// Crossbar categories, or the slot list under them.
+    Cross,
+}
+
+/// Which of those layers are open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackLayers {
+    pub menu: bool,
+    pub sheet: bool,
+    pub card: bool,
+    pub picker: bool,
+    pub pins: bool,
+    pub cross: bool,
+}
+
+impl BackLayers {
+    pub const fn none() -> Self {
+        Self { menu: false, sheet: false, card: false, picker: false, pins: false, cross: false }
+    }
+
+    /// The layer a Back press closes. None when the companion has nothing over the page.
+    pub fn top(self) -> Option<BackLayer> {
+        if self.menu {
+            Some(BackLayer::Menu)
+        } else if self.sheet {
+            Some(BackLayer::Sheet)
+        } else if self.card {
+            Some(BackLayer::Card)
+        } else if self.picker {
+            Some(BackLayer::Picker)
+        } else if self.pins {
+            Some(BackLayer::Pins)
+        } else if self.cross {
+            Some(BackLayer::Cross)
+        } else {
+            None
+        }
+    }
+
+    /// That layer, dismissed. A menu over the sheet leaves the sheet.
+    pub fn close(self, layer: BackLayer) -> Self {
+        let mut next = self;
+        match layer {
+            BackLayer::Menu => next.menu = false,
+            BackLayer::Sheet => next.sheet = false,
+            BackLayer::Card => next.card = false,
+            BackLayer::Picker => next.picker = false,
+            BackLayer::Pins => next.pins = false,
+            BackLayer::Cross => next.cross = false,
+        }
+        next
+    }
+}
+
+/// Where one Android Back press goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackRoute {
+    /// Close this layer. The game does not see the press.
+    Close(BackLayer),
+    /// A touch closed a layer less than [`BACK_AFTER_TOUCH_MS`] ago. Swallow the press.
+    Swallow,
+    /// Nothing is open. The game takes the press.
+    Game,
+}
+
+/// `since_touch_ms` is how long ago a touch closed a layer. None means a touch did not.
+pub fn route_back(open: BackLayers, since_touch_ms: Option<u64>) -> BackRoute {
+    if let Some(layer) = open.top() {
+        return BackRoute::Close(layer);
+    }
+    if since_touch_ms.is_some_and(|ms| ms < BACK_AFTER_TOUCH_MS) { BackRoute::Swallow } else { BackRoute::Game }
+}
+
 /// Button rects for a chip, left to right. `n` is 3 (Edit, Pin or Unpin, Cancel) or 2 (Undo, Cancel).
 /// The row sits under the chip when it fits in `bounds`, otherwise above it, and it is shifted so
 /// every button stays inside the companion. A chip on the right or the bottom is still tappable.
@@ -2571,6 +2661,33 @@ pub fn watch_loot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn back_routing_closes_an_open_overlay_and_keeps_a_recent_touch_close() {
+        let layers = [
+            (BackLayers { menu: true, ..BackLayers::none() }, BackLayer::Menu),
+            (BackLayers { sheet: true, ..BackLayers::none() }, BackLayer::Sheet),
+            (BackLayers { card: true, ..BackLayers::none() }, BackLayer::Card),
+            (BackLayers { picker: true, ..BackLayers::none() }, BackLayer::Picker),
+            (BackLayers { pins: true, ..BackLayers::none() }, BackLayer::Pins),
+            (BackLayers { cross: true, ..BackLayers::none() }, BackLayer::Cross),
+        ];
+        for (open, layer) in layers {
+            assert_eq!(route_back(open, None), BackRoute::Close(layer), "{layer:?} consumes Back");
+            assert_eq!(route_back(open, Some(0)), BackRoute::Close(layer), "an open layer wins over a recent close");
+            let closed = open.close(layer);
+            assert!(closed.top().is_none(), "{layer:?} is gone after the press");
+        }
+        let over = BackLayers { menu: true, sheet: true, ..BackLayers::none() };
+        assert_eq!(route_back(over, None), BackRoute::Close(BackLayer::Menu));
+        assert_eq!(over.close(BackLayer::Menu).top(), Some(BackLayer::Sheet), "the sheet waits under the menu");
+
+        let clear = BackLayers::none();
+        assert_eq!(route_back(clear, Some(0)), BackRoute::Swallow);
+        assert_eq!(route_back(clear, Some(BACK_AFTER_TOUCH_MS - 1)), BackRoute::Swallow);
+        assert_eq!(route_back(clear, Some(BACK_AFTER_TOUCH_MS)), BackRoute::Game);
+        assert_eq!(route_back(clear, None), BackRoute::Game);
+    }
 
     fn inside_panel(r: [f32; 4], l: &ScreenLayout) -> bool {
         let (w, h) = (l.size[0] as f32, l.size[1] as f32);
