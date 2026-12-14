@@ -1223,12 +1223,13 @@ impl GameUi {
     }
 
     /// `companion_text` at `scale`. A centered label stays centered when the glyphs shrink.
+    /// The Time card's clock uses a scale above 1, up to 1.5. Other labels stay at 1 or below.
     pub fn companion_text_scaled(&mut self, s: &str, x: f32, y: f32, align: u8, color: [u8; 4], scale: f32) {
         self.companion_line(s, x, y, align, color, scale, false);
     }
 
     fn companion_line(&mut self, s: &str, x: f32, y: f32, align: u8, color: [u8; 4], scale: f32, ink: bool) {
-        let scale = if scale.is_finite() { scale.clamp(0.45, 1.0) } else { 1.0 };
+        let scale = if scale.is_finite() { scale.clamp(0.45, 1.5) } else { 1.0 };
         let was = self.companion;
         let was_scale = self.companion_scale;
         let was_ink = self.companion_ink;

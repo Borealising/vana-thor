@@ -679,6 +679,10 @@ pub struct Config {
     /// before this field existed. Off leaves it out of the row.
     #[serde(default = "default_on")]
     pub thor_time_tab: bool,
+    /// Which departure group the Time tab shows. 0 all, 1 ferries, 2 airships, 3 manaclipper.
+    /// A missing key is all. The chips on the tab write this.
+    #[serde(default)]
+    pub thor_time_group: u8,
     /// The companion's Progress tab. On, the tab is in the row. Default on, including a config saved
     /// before this field existed. Off leaves it out of the row.
     #[serde(default = "default_on")]
@@ -1266,6 +1270,7 @@ impl Default for Config {
             second_screen_user: false,
             thor_gm_tab: false,
             thor_time_tab: true,
+            thor_time_group: 0,
             thor_progress_tab: true,
             thor_treasure_tab: true,
             thor_open_treasure: true,
@@ -2156,6 +2161,18 @@ mod tests {
         assert!(!off.thor_time_tab);
         let back: Config = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
         assert!(!back.thor_time_tab);
+    }
+
+    /// The Time tab's departure filter. A config saved before the field existed shows every route.
+    #[test]
+    fn time_group_defaults_to_all() {
+        assert_eq!(Config::default().thor_time_group, 0);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.thor_time_group, 0);
+        let ferries: Config = serde_json::from_str(r#"{"thor_time_group": 1}"#).unwrap();
+        assert_eq!(ferries.thor_time_group, 1);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&ferries).unwrap()).unwrap();
+        assert_eq!(back.thor_time_group, 1);
     }
 
     /// The Progress tab is on unless the setting says off, including a config saved before the field existed.

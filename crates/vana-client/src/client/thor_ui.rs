@@ -232,6 +232,8 @@ enum Kind {
     ListSec(u8),
     /// 0 shows every row of a checklist, 1 only the missing ones.
     ListShow(u8),
+    /// A Time tab departure group. 0 all, 1 ferries, 2 airships, 3 manaclipper.
+    TimeGroup(u8),
     /// Opens one quest or mission. The index is into the loaded book.
     QuestOpen(u16),
     /// Starts the guide line. The index is into `quest_go` from the last paint.
@@ -485,10 +487,13 @@ pub struct Model {
     gm_tab: bool,
     /// Config `thor_time_tab`. Off, the Time tab is not in the row.
     time_tab: bool,
-    /// The minute the cached Time lines were built for. Not part of [`Self::stamp`]: other tabs must not
-    /// redraw when the clock ticks.
-    time_key: u64,
-    time_lines: Vec<super::thor_time::Line>,
+    /// Config `thor_time_group`. Which departure chip is on. The clock minute is not in [`Self::stamp`]:
+    /// other tabs must not redraw when it ticks. The open Time tab mixes that minute in on its own.
+    time_group: u8,
+    /// Set when a filter chip is tapped, so the choice is written once.
+    time_group_tapped: bool,
+    /// Filter chips from the last paint, for the pad.
+    time_chips: Vec<(u8, [f32; 4])>,
     /// Config `thor_progress_tab`. Off, the Progress tab is not in the row.
     progress_tab: bool,
     /// Config `thor_treasure_tab`. Off, the Treasure tab is not in the row.
@@ -972,8 +977,9 @@ impl Model {
             web_focus: false,
             gm_tab: false,
             time_tab: true,
-            time_key: 0,
-            time_lines: Vec::new(),
+            time_group: 0,
+            time_group_tapped: false,
+            time_chips: Vec::new(),
             progress_tab: true,
             treasure_tab: true,
             loot_watch: super::thor_logic::LootWatch::new(),
@@ -1287,6 +1293,7 @@ impl Model {
         let pick = self.pool_at.map(|p| p.slot as u64 ^ (p.item as u64) << 8 ^ p.start as u64).unwrap_or(0);
         h = fold(h, pick);
         h = fold(h, self.rules_open as u64);
+        h = fold(h, self.time_group as u64);
         let mut note = 0u64;
         for b in self.loot_note.bytes().take(120) {
             note = note.wrapping_mul(131).wrapping_add(b as u64);
@@ -1514,6 +1521,9 @@ impl Model {
         self.expire_chip_undo(now);
         self.note_gm_tab(cfg.thor_gm_tab);
         self.note_time_tab(cfg.thor_time_tab);
+        if !self.time_group_tapped {
+            self.time_group = super::thor_time::normalize_group(cfg.thor_time_group);
+        }
         self.note_progress_tab(cfg.thor_progress_tab);
         self.note_treasure_tab(cfg.thor_treasure_tab);
         self.note_bestiary_tab(cfg.thor_bestiary_tab);
@@ -1566,12 +1576,27 @@ impl Model {
         self.persist_names(cfg);
         self.persist_habitats(cfg);
         self.persist_guide(cfg);
+        self.persist_time_group(cfg);
         self.note_cross(cfg, w.as_deref_mut(), now);
         self.take_cross(cfg, w.as_deref_mut());
         let held = self.tick_hold(now, w.as_deref_mut(), cfg);
         // After this frame's taps, so a press aimed at the page underneath is not retargeted onto Treasure.
         self.note_pool_open(cfg.thor_open_treasure, w.as_deref_mut());
         held
+    }
+
+    /// Writes a tapped Time filter. Tests skip the file so they cannot replace the player's config.
+    fn persist_time_group(&mut self, cfg: &mut crate::config::Config) {
+        if !std::mem::take(&mut self.time_group_tapped) {
+            return;
+        }
+        cfg.thor_time_group = self.time_group;
+        if cfg!(test) {
+            return;
+        }
+        if let Err(e) = cfg.save() {
+            log::warn!("thor: saving the time filter: {e:#}");
+        }
     }
 
     /// Writes a tapped guide setting. Tests skip the file so they cannot replace the player's config.
@@ -3669,6 +3694,15 @@ impl Model {
             Kind::CrossBar(i) => self.cross_bar(w.as_deref_mut(), i),
             Kind::CrossRow(i) => self.cross_pick(w.as_deref_mut(), i),
             Kind::CrossCover => {}
+            Kind::TimeGroup(id) => {
+                let id = super::thor_time::normalize_group(id);
+                if self.time_group != id {
+                    self.time_group = id;
+                    self.time_group_tapped = true;
+                    self.scroll = 0.0;
+                    self.hits_stale = true;
+                }
+            }
             Kind::List | Kind::Zoom(_) | Kind::Status | Kind::MapPinDone => {}
         }
     }
@@ -5902,31 +5936,116 @@ impl Model {
         self.button(gu, chrome.rules, &label, Kind::LootRules);
     }
 
-    /// Vana'diel time, weather and the fixed hours. The lines are rebuilt when the minute changes.
+    /// Vana'diel time in a card, then departures soonest first. The list scrolls clear of the pill.
     fn time_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         let body = layout.body;
-        let t = layout.target;
-        self.hits.push((body, Kind::List));
         let now = time_now(w);
-        let key = super::thor_time::minute_key(&now);
-        if self.time_lines.is_empty() || self.time_key != key {
-            self.time_key = key;
-            self.time_lines = super::thor_time::lines(&now);
+        let full = now.vana.is_some();
+        let chips = super::thor_time::group_chips();
+        let labels: Vec<&str> = chips.iter().map(|(_, s)| *s).collect();
+        let geom = super::thor_time::time_geom(body, layout.target, &labels, full);
+        let card = super::thor_time::clock_card(&now);
+        let rows = super::thor_time::vana_minute(&now)
+            .map(|m| super::thor_time::departures(m, self.time_group))
+            .unwrap_or_default();
+        let guilds = if full && self.time_group == super::thor_time::GROUP_ALL {
+            super::thor_time::guild_lines(&now)
+        } else {
+            Vec::new()
+        };
+        self.hits.push((geom.list, Kind::List));
+        self.paint_time_card(gu, geom.card);
+        self.paint_time_head(gu, &geom, &card, full);
+        self.time_chips.clear();
+        for (i, &(id, label)) in chips.iter().enumerate() {
+            let r = geom.chips[i];
+            let on = self.time_group == id;
+            self.key_face(gu, r, label, Kind::TimeGroup(id), if on { YELLOW } else { WHITE });
+            self.time_chips.push((id, r));
         }
-        gu.parts().0.set_clip(Some(body));
+        gu.parts().0.set_clip(Some(geom.list));
         let scroll = self.scroll;
-        let row = (t * 0.72).max(16.0);
-        let mut cy = 0.0_f32;
-        for line in &self.time_lines {
-            if row_in(body, cy, row, scroll) {
-                let y = body[1] + cy - scroll + (row - 16.0).max(0.0) / 2.0;
-                gu.companion_text(&line.text, body[0] + 4.0, y, 0, line.ink);
+        let row = geom.row_h;
+        for (i, row_d) in rows.iter().enumerate() {
+            let cy = i as f32 * row;
+            if row_in(geom.list, cy, row, scroll) {
+                let y = geom.list[1] + cy - scroll + (row - 16.0).max(0.0) / 2.0;
+                let ink = if i == 0 { YELLOW } else { WHITE };
+                self.paint_departure(gu, &geom, row_d.name, super::thor_time::wait_text(row_d.wait), y, ink);
             }
-            cy += row;
+        }
+        if !guilds.is_empty() {
+            let origin = super::thor_time::guild_origin(rows.len(), row);
+            for (i, line) in guilds.iter().enumerate() {
+                let cy = origin + i as f32 * row;
+                if row_in(geom.list, cy, row, scroll) {
+                    let y = geom.list[1] + cy - scroll + (row - 16.0).max(0.0) / 2.0;
+                    let label = fit_label(gu, &line.text, (geom.list[2] - 8.0).max(1.0));
+                    gu.companion_text(&label, geom.list[0] + 4.0, y, 0, line.ink);
+                }
+            }
         }
         gu.parts().0.set_clip(None);
-        self.page_max = (cy + self.nav_clear - body[3]).max(0.0);
+        let content = super::thor_time::list_content_h(rows.len(), guilds.len(), row);
+        self.page_max = super::thor_time::time_scroll(content, geom.list[3], self.nav_clear);
         self.scroll = self.scroll.clamp(0.0, self.page_max);
+    }
+
+    fn paint_time_card(&mut self, gu: &mut GameUi, r: [f32; 4]) {
+        let fill = [0.14, 0.16, 0.22, 0.72];
+        let edge = [0.72, 0.68, 0.55, 0.9];
+        gu.rect(r[0], r[1], r[2].max(1.0), r[3].max(1.0), fill);
+        let b = 1.0;
+        gu.rect(r[0], r[1], r[2].max(1.0), b, edge);
+        gu.rect(r[0], r[1] + r[3] - b, r[2].max(1.0), b, edge);
+        gu.rect(r[0], r[1], b, r[3].max(1.0), edge);
+        gu.rect(r[0] + r[2] - b, r[1], b, r[3].max(1.0), edge);
+    }
+
+    fn paint_time_head(
+        &mut self,
+        gu: &mut GameUi,
+        geom: &super::thor_time::TimeGeom,
+        card: &super::thor_time::ClockCard,
+        full: bool,
+    ) {
+        // The waiting line sits in a one-line card. The date uses the larger clock only once the time is in.
+        let scale = if full { super::thor_time::WHEN_SCALE } else { 1.0 };
+        let room = geom.left[2].max(1.0);
+        let wide = gu.text_width(&card.when) * scale;
+        let (shown, scale) =
+            if wide <= room { (card.when.clone(), scale) } else { (fit_label(gu, &card.when, room), 1.0) };
+        let ink = if full { WHITE } else { GREY };
+        gu.companion_text_scaled(&shown, geom.left[0], geom.when_y, 0, ink, scale);
+        if !card.day.is_empty() {
+            let day = fit_label(gu, &card.day, room);
+            gu.companion_text(&day, geom.left[0], geom.day_y, 0, card.day_ink);
+        }
+        let right = geom.right[2].max(1.0);
+        for (text, y) in [(&card.moon, geom.moon_y), (&card.weather, geom.weather_y), (&card.local, geom.local_y)] {
+            if text.is_empty() {
+                continue;
+            }
+            let label = fit_label(gu, text, right);
+            gu.companion_text(&label, geom.right[0], y, 0, WHITE);
+        }
+    }
+
+    fn paint_departure(
+        &mut self,
+        gu: &mut GameUi,
+        geom: &super::thor_time::TimeGeom,
+        name: &str,
+        when: String,
+        y: f32,
+        ink: [u8; 4],
+    ) {
+        let name = fit_label(gu, name, geom.name_w);
+        gu.companion_text(&name, geom.name_x, y, 0, ink);
+        let room = (geom.time_w - 4.0).max(1.0);
+        let when = if gu.text_width(&when) <= room { when } else { fit_label(gu, &when, room) };
+        let tx = geom.time_x + geom.time_w - gu.text_width(&when) - 4.0;
+        gu.companion_text(&when, tx.max(geom.time_x), y, 0, ink);
     }
 
     fn page_widgets(
@@ -5939,6 +6058,13 @@ impl Model {
         // A server prompt, the help card, or the collapsed Menu returns before the page's list.
         // Buttons from the page underneath would take the tap and the pad.
         let page_open = ws.iter().any(|w| w.id == super::thor_focus::Wid::List);
+        if page.tab == super::thor_logic::TIME_TAB && page_open {
+            for &(id, rect) in &self.time_chips {
+                if rect[2] > 1.0 && rect[3] > 1.0 {
+                    ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Time(id), rect });
+                }
+            }
+        }
         if page.tab == super::thor_logic::PROGRESS_TAB && page_open {
             let sec = self.open_section();
             if sec == 0 {
@@ -11007,6 +11133,7 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::GmFallback => 45 << 16,
         Wid::Guide(id, sub) => 49u64 << 32 | (id as u64) << 8 | sub as u64,
         Wid::Prog(i) => 50 << 16 | i as u64,
+        Wid::Time(i) => 62 << 16 | i as u64,
         Wid::QuestStep(id, sub) => 51u64 << 32 | (id as u64) << 8 | sub as u64,
         Wid::Pool(i) => 52 << 16 | i as u64,
         Wid::Loot(i) => 53 << 16 | i as u64,
@@ -11075,6 +11202,7 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Guide(id, 0) => Kind::GuideStar(id),
         Wid::Guide(id, _) => Kind::GuideGo(id),
         // 0..7 are section slots. 5 was Maps; pressing it opens Guides. 8 and 9 stay the filters.
+        Wid::Time(i) => Kind::TimeGroup(i),
         Wid::Prog(i) if i < 8 => Kind::ListSec(i),
         Wid::Prog(8) => Kind::ListShow(0),
         Wid::Prog(9) => Kind::ListShow(1),

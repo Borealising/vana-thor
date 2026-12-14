@@ -108,6 +108,8 @@ pub enum Wid {
     /// Sections are 0..4 and 6..7 (5 was Maps and opens Guides). 8 all, 9 missing,
     /// 10 current, 11 missions, 12 completed, 13 back, 14 pin, 15 fold.
     Prog(u8),
+    /// A Time tab departure filter. 0 all, 1 ferries, 2 airships, 3 manaclipper.
+    Time(u8),
     /// One quest row. `sub` 0 opens it, 1 is its Guide button.
     QuestStep(u16, u8),
     /// One treasure-pool row. The index is the pool slot.
