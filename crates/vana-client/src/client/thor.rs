@@ -80,8 +80,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "android")]
 use std::time::{Duration, Instant};
 
+/// A finger, a fling, or a held crossbar layer. The same gap as the trigger read.
 #[cfg(target_os = "android")]
-const ACTIVE: Duration = Duration::from_millis(33);
+const ACTIVE: Duration = super::thor_cross::READ_GAP;
 /// The world moved (mobs walking, bars ticking) but nobody is touching the panel: 10 Hz is plenty for dots.
 #[cfg(target_os = "android")]
 const MOVING: Duration = Duration::from_millis(100);
@@ -337,12 +338,23 @@ pub(super) fn after_frame(
         g.hot_until = Some(now + Duration::from_millis(400));
     }
     let pending = touch_pending() || ime_pending();
-    let hot = g.hot_until.is_some_and(|t| now < t);
     // A finger still down (held Backspace) is touched, even after the 400 ms hot window.
     // A fling animates like a held finger (ACTIVE pacing), and only while it moves.
     let finger = g.model.finger_down() || g.model.flinging();
+    // One trigger read per READ_GAP, only while the overlay is allowed. Not every game frame.
+    // A change paints on this frame, so the diamonds appear and disappear with the triggers.
+    // The world reference stays inside the arm. Binding it across the match does not live long enough.
+    let held_changed = match phase {
+        Phase::World(w) => g.model.poll_cross_held(Some(w.as_ref())),
+        _ => g.model.poll_cross_held(None),
+    };
+    // Off the Crossbar tab a held layer keeps the active interval, so recast text on the overlay ticks.
+    let overlay_held = g.model.cross_held.is_some() && g.model.tab != super::thor_logic::CROSSBAR_TAB;
+    let hot = g.hot_until.is_some_and(|t| now < t);
     // The game calls this every frame. Skip the entity walk until this companion frame is actually due.
-    if !pending && !hot && !finger {
+    // A trigger change does not wait: the overlay has to match the buttons on this frame.
+    // A held layer does not take the idle skip: the countdown has to repaint on the active interval.
+    if !pending && !hot && !finger && !held_changed && !overlay_held {
         if let Some(view) = g.view.as_ref()
             && let Some(at) = view.presented
         {
@@ -366,8 +378,11 @@ pub(super) fn after_frame(
         g.model.note_region_tables(ui.region_groups().len(), ui.map_regions().len());
     }
     let hash = state_hash(phase, &g.model, span_now, region, screen, g.density) ^ view_key(g.view.as_ref());
-    let dirty = pending || hot || finger || g.view.as_ref().is_none_or(|v| v.hash != Some(hash));
-    let interval = if pending || hot || finger {
+    let dirty = pending || hot || finger || held_changed || g.view.as_ref().is_none_or(|v| v.hash != Some(hash));
+    // Zero so a trigger press or release is drawn on this frame, once the read has seen it.
+    let interval = if held_changed {
+        Duration::ZERO
+    } else if pending || hot || finger || overlay_held {
         ACTIVE
     } else if dirty {
         MOVING
@@ -453,13 +468,15 @@ pub(super) fn after_frame(
     let hashed = state_hash(phase, &g.model, span, region, screen, g.density) ^ view_key(g.view.as_ref());
     let flinging = g.model.flinging();
     let held = g.model.finger_down();
+    let triggers = g.model.cross_held.is_some();
+    let overlay_tick = triggers && tab_now != super::thor_logic::CROSSBAR_TAB;
     let gesturing = g.model.pinching() || held;
     {
         let view = g.view.as_mut().unwrap();
         view.hash = Some(hashed);
         view.presented = Some(Instant::now());
         let zoomed = (span - span_now).abs() > 0.01;
-        view.idle = !(dirty || tab_now != tab0 || zoomed || held || flinging);
+        view.idle = !(dirty || tab_now != tab0 || zoomed || held || flinging || overlay_tick);
         if zoomed {
             view.span_dirty = true;
         }
@@ -481,8 +498,11 @@ pub(super) fn after_frame(
     push_wiki(&wiki);
     push_ime(ime);
     answer_ime(&ime_answers);
-    let next =
-        if dirty || tab_now != tab0 || (span - span_now).abs() > 0.01 || held || flinging { ACTIVE } else { IDLE };
+    let next = if dirty || tab_now != tab0 || (span - span_now).abs() > 0.01 || held || flinging || triggers {
+        ACTIVE
+    } else {
+        IDLE
+    };
     Some(Instant::now() + next)
 }
 
@@ -710,6 +730,8 @@ fn state_hash(
     // Only what the open tab draws. A mob walking off the map, or anywhere while another tab is up,
     // must not keep the panel dirty (that holds it at 10 Hz).
     let mut h = (model.tab as u64) << 56 | (span.round() as u64) ^ model.stamp();
+    // A press or release dirties every tab. The stamp folds the same bit; this is the one the frame loop names.
+    h = mix(h, model.cross_held.map(|side| side as u64 + 1).unwrap_or(0));
     h ^= WIKI_EXTERNAL.load(Ordering::Relaxed) as u64;
     h ^= density.to_bits() as u64;
     let Phase::World(w) = phase else { return h ^ 0x9e37 };
@@ -765,8 +787,8 @@ fn state_hash(
             mix(mix(mix(h, w.bestiary.generation() ^ w.bestiary.mark() << 32), stamp), w.pos_zone as u64)
         }
         super::thor_logic::CROSSBAR_TAB => {
-            let world = &**w as *const super::World;
-            let mut h = mix(h, w.lua.hotbar_held(world) as u64);
+            // The held layer is in the hash above. poll_cross_held fills it on this tab too, while the editor is closed.
+            let mut h = h;
             h = mix(h, (w.my_pet != 0) as u64);
             if let Some(s) = w.stats.as_ref() {
                 h = mix(h, s.main.0 as u64);

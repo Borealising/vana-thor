@@ -4548,6 +4548,18 @@ fn load_settings(
     out
 }
 
+/// `pad_held`'s word. Nil and anything else are no layer. The bytes are not copied into a String.
+fn pad_held_code(value: &mlua::Value) -> u8 {
+    let mlua::Value::String(text) = value else { return 0 };
+    let bytes = text.as_bytes();
+    match bytes.as_ref() {
+        b"lt" => 1,
+        b"rt" => 2,
+        b"lr" => 3,
+        _ => 0,
+    }
+}
+
 impl Host {
     /// The Extras pages of the running mods: their declared settings that buttons and sliders can show (bool, enum,
     /// int and number).
@@ -4718,16 +4730,43 @@ impl Host {
     }
 
     /// The layer Hotbars will fire: 1 LT, 2 RT, 3 both, 0 when it will not (off, keyboard, a menu, or not its press).
+    /// One call of `pad_held` with no arguments. The word is matched as bytes: no JSON value and no result list.
     pub(super) fn hotbar_held(&self, w: *const World) -> u8 {
         if !self.mod_loaded("hotbar") {
             return 0;
         }
-        let Ok(vals) = self.call_provided(w, "hotbar", "pad_held", &[]) else { return 0 };
-        match vals.first().and_then(|v| v.as_str()) {
-            Some("lt") => 1,
-            Some("rt") => 2,
-            Some("lr") => 3,
-            _ => 0,
+        let Some(k) = self.named("hotbar") else { return 0 };
+        let vm = &self.vms[k];
+        if vm.suspended.is_some() {
+            return 0;
+        }
+        let func: mlua::Function = {
+            let Ok(st) = vm.st.try_borrow() else { return 0 };
+            if st.suspended {
+                return 0;
+            }
+            let Some(key) = st.provided.iter().find(|p| p.0 == "pad_held") else { return 0 };
+            let Ok(func) = vm.lua.registry_value::<mlua::Function>(&key.1) else { return 0 };
+            func
+        };
+        let lent = vm.lua.app_data_ref::<api::WorldRef>().is_none();
+        if lent {
+            vm.lua.set_app_data(api::WorldRef(w));
+        }
+        let (armed, prev) = match vm.st.try_borrow_mut() {
+            Ok(mut s) => (true, s.deadline.replace(std::time::Instant::now() + vm::FILTER_CAP)),
+            Err(_) => (false, None),
+        };
+        let result = func.call::<mlua::Value>(());
+        if armed && let Ok(mut s) = vm.st.try_borrow_mut() {
+            s.deadline = prev;
+        }
+        if lent {
+            vm.lua.remove_app_data::<api::WorldRef>();
+        }
+        match result {
+            Ok(value) => pad_held_code(&value),
+            Err(_) => 0,
         }
     }
 

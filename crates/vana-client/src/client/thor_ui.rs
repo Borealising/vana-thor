@@ -251,6 +251,8 @@ enum Kind {
     CrossBar(u8),
     /// One row of the Crossbar picker.
     CrossRow(u16),
+    /// The live overlay's card. A tap here does not reach the control underneath.
+    CrossCover,
 }
 
 /// One row of the crossbar picker. Built when a category opens, then drawn as-is.
@@ -529,7 +531,7 @@ pub struct Model {
     beast_head: String,
     beast_note: String,
     beast_rows: Vec<(bool, String)>,
-    /// When Hotbars was last asked for its slots. Not every frame, and the slots only while this tab is open.
+    /// When Hotbars was last asked for its slots. Not every frame. The live overlay uses the same cache.
     cross_at: Option<std::time::Instant>,
     /// A mix of that answer. A same-length edit still changes it. The dirty hash uses this and does not stat.
     pub(super) cross_stamp: u64,
@@ -569,6 +571,18 @@ pub struct Model {
     cross_cat: u8,
     cross_picks: Vec<CrossPick>,
     cross_cells: Vec<(u8, [f32; 4])>,
+    /// The trigger layer Hotbars will fire. None when the triggers are up, the slot editor is open,
+    /// or the live overlay is not allowed. One read fills this for the overlay and the Crossbar tab.
+    pub(super) cross_held: Option<super::thor_cross::Side>,
+    /// When `hotbar_held` last ran. The next read waits [`super::thor_cross::READ_GAP`].
+    cross_poll_at: Option<std::time::Instant>,
+    /// The live overlay drew this frame. The wiki page and the Android text box stay hidden while it is set.
+    cross_cover: bool,
+    /// The overlay card, in layout units. A tap inside it is swallowed; a tap outside still lands.
+    cross_cover_rect: Option<[f32; 4]>,
+    /// How many times a trigger read was taken. The cadence test checks this.
+    #[cfg(test)]
+    cross_reads: u32,
     cross_rows: Vec<(u16, [f32; 4])>,
     cross_bars: Vec<(u8, [f32; 4])>,
     cross_who: String,
@@ -1013,6 +1027,12 @@ impl Model {
             cross_cat: 0,
             cross_picks: Vec::new(),
             cross_cells: Vec::new(),
+            cross_held: None,
+            cross_poll_at: None,
+            cross_cover: false,
+            cross_cover_rect: None,
+            #[cfg(test)]
+            cross_reads: 0,
             cross_rows: Vec::new(),
             cross_bars: Vec::new(),
             cross_who: String::new(),
@@ -1261,6 +1281,9 @@ impl Model {
         }
         h = fold(fold(h, note), self.beast_family as u64);
         h = fold(h, self.cross_edit_bits());
+        if let Some(side) = self.cross_held {
+            h = fold(h, side as u64 + 1);
+        }
         h ^= self.trail.len() as u64 ^ (self.swipe_alts.len() as u64) << 4 ^ (self.swiping as u64) << 8;
         h ^= (self.swipe_hold.len() as u64) << 12;
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
@@ -1835,7 +1858,14 @@ impl Model {
             self.chip_drift = true;
         }
         let drawing = was_primary && self.inking();
-        if was_primary && click && self.pinch.is_none() && moved && !self.edge_hold {
+        // A drag that started on the overlay card does not scroll or fling the page under it.
+        if was_primary
+            && click
+            && self.pinch.is_none()
+            && moved
+            && !self.edge_hold
+            && self.press != Some(Kind::CrossCover)
+        {
             if drawing {
                 self.stroke_to(thor_logic::to_layout(pos, screen, layout));
             } else {
@@ -2717,6 +2747,9 @@ impl Model {
     }
 
     fn hit(&self, p: [f32; 2]) -> Option<Kind> {
+        if let Some(kind) = self.cover_at(p) {
+            return Some(kind);
+        }
         if let Some((_, k)) = self.chip_buttons.iter().rev().find(|(r, _)| in_rect(p, *r)) {
             return Some(*k);
         }
@@ -2727,8 +2760,16 @@ impl Model {
             .map(|(_, k)| *k)
     }
 
+    /// The overlay card, when the last paint drew one. Checked before the page, including a stale hit list.
+    fn cover_at(&self, p: [f32; 2]) -> Option<Kind> {
+        self.cross_cover_rect.filter(|r| in_rect(p, *r)).map(|_| Kind::CrossCover)
+    }
+
     /// Painted hits, or the layout this batch has already changed.
     fn resolve(&mut self, p: [f32; 2], screen: [u32; 2], w: Option<&super::World>) -> Option<Kind> {
+        if let Some(kind) = self.cover_at(p) {
+            return Some(kind);
+        }
         let layout = thor_logic::screen_for(screen, self.density, self.shown());
         if let Some(k) = self.menu_touch(p, &layout, w) {
             return Some(k);
@@ -3179,6 +3220,8 @@ impl Model {
         self.draw_on = false;
         self.tab = t;
         self.cross_edit = 0;
+        // The poll for this frame already ran. A layer it still held would flash the overlay on the new tab.
+        self.clear_cross_held();
         self.cross_pair = None;
         self.cross_picks.clear();
         self.cross_list_note = "";
@@ -3575,6 +3618,7 @@ impl Model {
                 if self.cross_edit == 0 {
                     self.cross_slot = i;
                     self.cross_edit = 1;
+                    self.clear_cross_held();
                     self.cross_pair = w.as_deref().and_then(|world| {
                         world.stats.as_ref().and_then(|s| super::thor_cross::job_pair(s.main.0, s.sub.0))
                     });
@@ -3585,6 +3629,7 @@ impl Model {
             }
             Kind::CrossBar(i) => self.cross_bar(w.as_deref_mut(), i),
             Kind::CrossRow(i) => self.cross_pick(w.as_deref_mut(), i),
+            Kind::CrossCover => {}
             Kind::List | Kind::Zoom(_) | Kind::Status | Kind::MapPinDone => {}
         }
     }
@@ -4164,11 +4209,13 @@ impl Model {
     /// The Android text box on the Keyboard tab. `in_world`: there is a chat line to type into. Outside the game
     /// world the box is shown disabled and lines are refused (the text stays in it).
     pub fn take_ime(&self, screen: [u32; 2], layout: [u32; 2], menu: bool, in_world: bool) -> ImeCmd {
+        // Hiding the box (setImeField show=false) only sets GONE. The EditText keeps its text.
         let show = self.tab == 4
             && self.android_kb
             && self.ask.is_none()
             && !(self.menu_open && menu)
             && self.help.is_none()
+            && !self.cross_cover
             && self.ime_rect[3] >= 1.0;
         if !show {
             return ImeCmd::default();
@@ -4312,6 +4359,7 @@ impl Model {
             && !(self.menu_open && menu)
             && self.help.is_none()
             && !self.server_menu
+            && !self.cross_cover
             && self.web[3] >= 1.0;
         let url = self.wiki_url.take().unwrap_or_default();
         let cmd = WikiCmd {
@@ -4396,6 +4444,40 @@ impl Model {
         }
         if self.hand {
             self.draw_hand(gu, layout);
+        }
+        self.draw_cross_live(gu, w, layout, bar.occlude);
+    }
+
+    /// The held layer, over every tab except Crossbar (that tab already highlights it). A tap on the
+    /// card is swallowed; a tap outside it still reaches the page and the bar. It is gone on the frame
+    /// the triggers come up.
+    fn draw_cross_live(
+        &mut self,
+        gu: &mut GameUi,
+        w: Option<&super::World>,
+        layout: &thor_logic::ScreenLayout,
+        pad: f32,
+    ) {
+        self.cross_cover = false;
+        self.cross_cover_rect = None;
+        if self.tab == super::thor_logic::CROSSBAR_TAB {
+            return;
+        }
+        let Some(side) = self.cross_held else { return };
+        let Some(world) = w else { return };
+        if !self.cross_live_ready(world) {
+            return;
+        }
+        let live = super::thor_cross::live_layer(layout.body, pad, side as u8);
+        self.cross_cover = true;
+        self.cross_cover_rect = Some(live.backing);
+        self.hits.push((live.backing, Kind::CrossCover));
+        let b = live.backing;
+        gu.rect(b[0], b[1], b[2], b[3], [0.07, 0.08, 0.11, 1.0]);
+        let name = super::thor_cross::SIDE_NAME[side as usize];
+        gu.companion_text(name, live.title_at[0], live.title_at[1], 0, WHITE);
+        for cell in &live.cells {
+            self.paint_cross_cell(gu, w, cell, Some(side), false);
         }
     }
 
@@ -4901,14 +4983,10 @@ impl Model {
 
     /// Hotbars' show_crossbar follows the companion setting, including while another tab is open.
     /// Whether Hotbars is installed is checked at most once a second. Its slots are asked of the
-    /// mod on that same cadence, and only while this tab is up.
+    /// mod on that same cadence, on every tab, so the live overlay can draw the cache. Not every frame.
     fn note_cross(&mut self, cfg: &crate::config::Config, mut w: Option<&mut super::World>, now: std::time::Instant) {
         let loaded = w.as_ref().is_some_and(|world| world.lua.mod_loaded(super::thor_cross::MOD_ID));
-        if loaded && !self.cross_was_loaded {
-            self.cross_top_sent = None;
-        }
-        self.cross_was_loaded = loaded;
-        self.cross_loaded = loaded;
+        self.note_cross_loaded(loaded);
         let slow = self.cross_at.is_none_or(|t| now.saturating_duration_since(t).as_secs() >= 1);
         if slow {
             self.cross_at = Some(now);
@@ -4926,7 +5004,9 @@ impl Model {
             world.lua = host;
             self.cross_top_sent = Some(want);
         }
-        if self.tab != super::thor_logic::CROSSBAR_TAB {
+        // No character: drop the previous job's mode and slots now, not on the one-second cache.
+        if w.is_none() {
+            self.drop_cross_world();
             return;
         }
         if !slow && !self.cross_force {
@@ -4934,12 +5014,84 @@ impl Model {
         }
         self.cross_force = false;
         let Some(world) = w.as_deref() else {
-            self.cross_recast = false;
             return;
         };
         self.note_cross_mode(world);
-        self.note_cross_book(world);
+        // Off the Crossbar tab, skip the slot query while Hotbars itself is off. The overlay cannot show.
+        if self.tab == super::thor_logic::CROSSBAR_TAB || self.cross_on {
+            self.note_cross_book(world);
+        }
         self.cross_recast = cross_recasting(&self.cross_slots, world);
+    }
+
+    /// True when the live overlay is allowed: Hotbars installed, loaded, on, in gamepad mode, and a job is known.
+    fn cross_live_ready(&self, world: &super::World) -> bool {
+        self.cross_installed
+            && self.cross_loaded
+            && self.cross_on
+            && self.cross_pad
+            && world.stats.as_ref().and_then(|s| super::thor_cross::job_pair(s.main.0, s.sub.0)).is_some()
+    }
+
+    /// One read of the trigger layer, at most every [`super::thor_cross::READ_GAP`], and only while the
+    /// overlay is allowed. True when the layer changed. The Crossbar tab uses this same read.
+    pub(super) fn poll_cross_held(&mut self, world: Option<&super::World>) -> bool {
+        self.poll_cross_held_at(world, std::time::Instant::now())
+    }
+
+    fn poll_cross_held_at(&mut self, world: Option<&super::World>, now: std::time::Instant) -> bool {
+        // Editing, logged out, or the overlay not allowed: no read, and no layer left over.
+        let Some(world) = world else { return self.clear_cross_held() };
+        if self.cross_edit != 0 || !self.cross_live_ready(world) {
+            return self.clear_cross_held();
+        }
+        if !self.take_cross_read(now) {
+            return false;
+        }
+        let ptr = world as *const super::World;
+        let next = super::thor_cross::Side::from_index(world.lua.hotbar_held(ptr).wrapping_sub(1));
+        let changed = next != self.cross_held;
+        self.cross_held = next;
+        changed
+    }
+
+    /// True when this instant may call `hotbar_held`. A second call inside the gap does not move the clock.
+    fn take_cross_read(&mut self, now: std::time::Instant) -> bool {
+        if self.cross_poll_at.is_some_and(|t| now.saturating_duration_since(t) < super::thor_cross::READ_GAP) {
+            return false;
+        }
+        self.cross_poll_at = Some(now);
+        #[cfg(test)]
+        {
+            self.cross_reads = self.cross_reads.wrapping_add(1);
+        }
+        true
+    }
+
+    fn clear_cross_held(&mut self) -> bool {
+        self.cross_held.take().is_some()
+    }
+
+    /// Hotbars just loaded or unloaded. A fresh load refreshes slots this frame. An unload drops the held layer.
+    fn note_cross_loaded(&mut self, loaded: bool) {
+        if loaded && !self.cross_was_loaded {
+            self.cross_top_sent = None;
+            self.cross_force = true;
+        }
+        if !loaded {
+            self.clear_cross_held();
+        }
+        self.cross_was_loaded = loaded;
+        self.cross_loaded = loaded;
+    }
+
+    /// Logged out, or not in the world yet. The last character's bar must not linger.
+    fn drop_cross_world(&mut self) {
+        self.cross_on = false;
+        self.cross_pad = false;
+        self.clear_cross_slots();
+        self.clear_cross_held();
+        self.cross_recast = false;
     }
 
     fn note_cross_mode(&mut self, world: &super::World) {
@@ -5158,11 +5310,15 @@ impl Model {
                 self.cross_picks.clear();
                 self.cross_list_note = "";
                 self.cross_edit = if self.cross_edit == 2 { 1 } else { 0 };
+                if self.cross_edit != 0 {
+                    self.clear_cross_held();
+                }
             }
             8 => self.write_cross(w, &super::thor_cross::Put::Clear),
             n => {
                 self.cross_cat = n;
                 self.cross_edit = 2;
+                self.clear_cross_held();
                 self.scroll = 0.0;
                 self.fill_cross_picks(w.as_deref());
             }
@@ -5262,9 +5418,14 @@ impl Model {
         let line = 18.0_f32;
         let mut top = body[1];
         let status = cross_status(w, self);
-        let status = fit_label(gu, status, (body[2] - 8.0).max(1.0));
-        gu.companion_text(&status, body[0] + 4.0, top + 1.0, 0, WHITE);
+        let max_w = (body[2] - 8.0).max(1.0);
+        let [first, second] = super::thor_cross::wrap_two(status, max_w, |s| gu.text_width(s));
+        gu.companion_text(&first, body[0] + 4.0, top + 1.0, 0, WHITE);
         top += line;
+        if !second.is_empty() {
+            gu.companion_text(&second, body[0] + 4.0, top + 1.0, 0, WHITE);
+            top += line;
+        }
         if !self.cross_note.is_empty() {
             let note = fit_label(gu, &self.cross_note, (body[2] - 8.0).max(1.0));
             gu.companion_text(&note, body[0] + 4.0, top + 1.0, 0, YELLOW);
@@ -5379,10 +5540,8 @@ impl Model {
 
     fn cross_board(&mut self, gu: &mut GameUi, w: Option<&super::World>, body: [f32; 4]) {
         self.hits.push((body, Kind::List));
-        let held = w.and_then(|world| {
-            let ptr = world as *const super::World;
-            super::thor_cross::Side::from_index(world.lua.hotbar_held(ptr).wrapping_sub(1))
-        });
+        // The same read as the overlay. This page does not ask Hotbars again.
+        let held = self.cross_held;
         let (cells, heads, max) = super::thor_cross::board(body, self.scroll, self.nav_clear);
         gu.parts().0.set_clip(Some(body));
         for head in heads {
@@ -5390,7 +5549,7 @@ impl Model {
             gu.companion_text(label, head.x, head.y, 0, WHITE);
         }
         for cell in cells {
-            self.paint_cross_cell(gu, w, &cell, held);
+            self.paint_cross_cell(gu, w, &cell, held, true);
         }
         gu.parts().0.set_clip(None);
         self.page_max = max;
@@ -5403,6 +5562,7 @@ impl Model {
         w: Option<&super::World>,
         cell: &super::thor_cross::Cell,
         held: Option<super::thor_cross::Side>,
+        touch: bool,
     ) {
         let r = cell.rect;
         let side = super::thor_cross::Side::from_index(cell.index / 8);
@@ -5439,8 +5599,11 @@ impl Model {
         if held.is_some() && held != side {
             gu.rect(r[0], r[1], r[2], r[3], [0.0, 0.0, 0.0, 0.35]);
         }
-        self.hits.push((r, Kind::Cross(cell.index)));
-        self.cross_cells.push((cell.index, r));
+        // The cells themselves are not buttons on the overlay. The card hit swallows taps that land on it.
+        if touch {
+            self.hits.push((r, Kind::Cross(cell.index)));
+            self.cross_cells.push((cell.index, r));
+        }
     }
 
     fn paint_cross_icon(
@@ -10955,6 +11118,7 @@ pub(super) fn quest_titles(w: Option<&super::World>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::thor_cross;
     use super::super::thor_page;
     use super::thor_logic;
     use super::{ImeLine, Kind, Mark, Model, PickAct, PickChoice, Touch, dot_shown, menu_hit, nm_ink};
@@ -11136,6 +11300,99 @@ mod tests {
         m.help = None;
         m.server_menu = true;
         assert!(!m.take_wiki([100, 100], [100, 100], false).show, "a server menu hides the wiki page");
+    }
+
+    /// The trigger read is not taken twice inside 33 ms. The clock does not move on the refused call.
+    #[test]
+    fn a_trigger_read_is_not_taken_twice_inside_33_ms() {
+        let mut m = Model::new();
+        let t0 = std::time::Instant::now();
+        assert!(m.take_cross_read(t0));
+        assert!(!m.take_cross_read(t0 + std::time::Duration::from_millis(32)));
+        assert_eq!(m.cross_reads, 1);
+        assert!(m.take_cross_read(t0 + thor_cross::READ_GAP));
+        assert_eq!(m.cross_reads, 2);
+    }
+
+    /// A tab change, the slot editor, an unload, and leaving the world each drop the held layer.
+    #[test]
+    fn cross_held_clears_on_tab_change_edit_and_unload() {
+        let mut m = Model::new();
+        m.cross_held = Some(thor_cross::Side::Lt);
+        m.tab = thor_logic::CROSSBAR_TAB;
+        m.change_tab(0, None);
+        assert!(m.cross_held.is_none(), "a tab change drops the held layer");
+
+        m.cross_held = Some(thor_cross::Side::Rt);
+        m.cross_bar(None, 2);
+        assert_eq!(m.cross_edit, 2);
+        assert!(m.cross_held.is_none(), "opening the editor drops the held layer");
+
+        m.cross_held = Some(thor_cross::Side::Both);
+        m.cross_loaded = true;
+        m.cross_was_loaded = true;
+        m.note_cross_loaded(false);
+        assert!(m.cross_held.is_none(), "an unload drops the held layer");
+        assert!(!m.cross_loaded);
+
+        m.cross_held = Some(thor_cross::Side::Lt);
+        m.cross_edit = 1;
+        assert!(m.poll_cross_held_at(None, std::time::Instant::now()));
+        assert!(m.cross_held.is_none(), "leaving the world drops the held layer");
+
+        m.cross_force = false;
+        m.cross_top_sent = Some(false);
+        m.note_cross_loaded(true);
+        assert!(m.cross_force, "a fresh Hotbars load refreshes slots this frame");
+        assert!(m.cross_top_sent.is_none());
+    }
+
+    /// No world drops the previous character's mode and slots on this pass, not a second later.
+    #[test]
+    fn leaving_the_world_clears_the_crossbar_cache() {
+        let mut m = Model::new();
+        let now = std::time::Instant::now();
+        m.cross_at = Some(now);
+        m.cross_on = true;
+        m.cross_pad = true;
+        m.cross_who = "old".into();
+        m.cross_held = Some(thor_cross::Side::Lt);
+        let cfg = crate::config::Config::default();
+        m.note_cross(&cfg, None, now);
+        assert!(!m.cross_on);
+        assert!(!m.cross_pad);
+        assert!(m.cross_who.is_empty());
+        assert!(m.cross_held.is_none());
+    }
+
+    /// While the overlay is up the wiki page is hidden, and it comes back when the layer is released.
+    #[test]
+    fn the_wiki_hides_while_the_overlay_is_held() {
+        let mut m = Model::new();
+        m.tab = 5;
+        m.web = [0.0, 0.0, 100.0, 80.0];
+        assert!(m.take_wiki([200, 100], [200, 100], false).show);
+        m.cross_cover = true;
+        assert!(!m.take_wiki([200, 100], [200, 100], false).show);
+        m.cross_cover = false;
+        assert!(m.take_wiki([200, 100], [200, 100], false).show);
+
+        m.tab = 4;
+        m.android_kb = true;
+        m.ime_rect = [0.0, 0.0, 80.0, 24.0];
+        assert!(m.take_ime([200, 100], [200, 100], false, true).show);
+        m.cross_cover = true;
+        assert!(!m.take_ime([200, 100], [200, 100], false, true).show, "the Android box hides with the overlay");
+    }
+
+    /// A tap on the card does not hit the control under it. A tap outside the card still does.
+    #[test]
+    fn a_tap_on_the_overlay_card_does_not_reach_the_control_under_it() {
+        let mut m = Model::new();
+        m.hits.push(([0.0, 0.0, 80.0, 20.0], Kind::Tab(1)));
+        m.cross_cover_rect = Some([10.0, 30.0, 40.0, 40.0]);
+        assert!(matches!(m.hit([20.0, 40.0]), Some(Kind::CrossCover)));
+        assert!(matches!(m.hit([5.0, 5.0]), Some(Kind::Tab(1))));
     }
 
     #[test]

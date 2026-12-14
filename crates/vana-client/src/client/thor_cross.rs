@@ -308,6 +308,58 @@ fn read_settings(path: &Path) -> Option<serde_json::Value> {
 /// What the Crossbar tab says while the triggers belong to Hotbars.
 pub const HOLD: &str = "Hold LT, RT, or both, then a button. Those triggers belong to the crossbar.";
 
+/// How often the companion reads the held triggers. A held overlay repaints on the same gap.
+pub const READ_GAP: std::time::Duration = std::time::Duration::from_millis(33);
+
+/// At most two lines, each no wider than `max_w`. One line when `text` already fits.
+/// Words stay whole unless a single word is wider than `max_w`.
+pub fn wrap_two(text: &str, max_w: f32, mut measure: impl FnMut(&str) -> f32) -> [String; 2] {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() {
+        return [String::new(), String::new()];
+    }
+    let full = words.join(" ");
+    if !max_w.is_finite() || max_w <= 0.0 || measure(&full) <= max_w {
+        return [full, String::new()];
+    }
+    // The longest first line that still leaves a second line inside the width.
+    let mut best = 0usize;
+    for i in 1..words.len() {
+        let a = words[..i].join(" ");
+        let b = words[i..].join(" ");
+        if measure(&a) <= max_w && measure(&b) <= max_w {
+            best = i;
+        }
+    }
+    if best > 0 {
+        return [words[..best].join(" "), words[best..].join(" ")];
+    }
+    let mut i = 1usize;
+    while i < words.len() && measure(&words[..i].join(" ")) <= max_w {
+        i += 1;
+    }
+    let i = i.saturating_sub(1).max(1);
+    let first =
+        if measure(words[0]) <= max_w { words[..i].join(" ") } else { cut_width(words[0], max_w, &mut measure) };
+    let rest = if i < words.len() { words[i..].join(" ") } else { String::new() };
+    [first, cut_width(&rest, max_w, &mut measure)]
+}
+
+fn cut_width(text: &str, max_w: f32, measure: &mut impl FnMut(&str) -> f32) -> String {
+    if text.is_empty() || measure(text) <= max_w {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        if measure(&out) > max_w {
+            out.pop();
+            break;
+        }
+    }
+    out
+}
+
 /// The installed mod declares the companion's game-screen switch. The catalogue's Hotbars does not.
 pub fn has_crossbar_setting() -> bool {
     let path = crate::config::mods_dir().join(MOD_ID).join("mod.toml");
@@ -394,11 +446,75 @@ pub struct AbilFacts {
     pub pet: bool,
 }
 
+/// Gap between diamond cells. The board and the live overlay share it.
+const CELL_GAP: f32 = 3.0;
+/// Up, right, down, left. [`BUTTONS`] is this order, then the face buttons.
+const DIAMOND_SPOTS: [(f32, f32); 4] = [(1.0, 0.0), (2.0, 1.0), (1.0, 2.0), (0.0, 1.0)];
+
+/// The index a Crossbar hit stores (`Kind::Cross`). Layer 0 is LT, 1 is RT, 2 is both.
+/// `button` is 0..8 in [`BUTTONS`] order: the d-pad, then the face buttons.
+pub fn slot_index(layer: u8, button: u8) -> u8 {
+    layer.min(2).saturating_mul(8).saturating_add(button.min(7))
+}
+
 /// One diamond. `rect` is clipped to `body`.
 #[derive(Clone, Copy, Debug)]
 pub struct Cell {
     pub index: u8,
     pub rect: [f32; 4],
+}
+
+/// One held layer: an opaque card and its eight slots, centred above the floating bar.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveLayer {
+    pub backing: [f32; 4],
+    pub cells: [Cell; 8],
+    /// Where the layer name sits, at the top of the diamonds.
+    pub title_at: [f32; 2],
+}
+
+/// The layer `layer` (0 LT, 1 RT, 2 both) as two diamonds. D-pad on the left, face buttons on the right.
+/// `pad` is the bar's clearance (what scrolling pages store as `nav_clear`). The card stays inside `body`
+/// and above that clearance. Cell indices are [`slot_index`].
+pub fn live_layer(body: [f32; 4], pad: f32, layer: u8) -> LiveLayer {
+    let layer = layer.min(2);
+    let gap = CELL_GAP;
+    let margin = 4.0_f32;
+    let head = 16.0_f32;
+    let room_w = body[2].max(1.0);
+    let room_h = (body[3] - pad.max(0.0)).max(1.0);
+    let max_w = ((room_w - gap * 5.0 - margin * 2.0) / 6.0).max(1.0);
+    let max_h = ((room_h - head - gap * 2.0 - margin * 2.0) / 3.0).max(1.0);
+    let cell = max_w.min(max_h).min(72.0);
+    let diamond = cell * 3.0 + gap * 2.0;
+    let row_w = diamond * 2.0 + gap;
+    let block_h = head + diamond;
+    let left = body[0] + (room_w - row_w).max(0.0) / 2.0;
+    let top = body[1] + (room_h - block_h).max(0.0) / 2.0;
+    let mut cells = [Cell { index: 0, rect: [0.0; 4] }; 8];
+    for diamond_i in 0..2 {
+        let dx = left + diamond_i as f32 * (diamond + gap);
+        for k in 0..4 {
+            let (sx, sy) = DIAMOND_SPOTS[k];
+            let button = (diamond_i * 4 + k) as u8;
+            let rect = [dx + sx * (cell + gap), top + head + sy * (cell + gap), cell, cell];
+            cells[button as usize] = Cell { index: slot_index(layer, button), rect };
+        }
+    }
+    let backing = [left - margin, top - margin, row_w + margin * 2.0, block_h + margin * 2.0];
+    let room = [body[0], body[1], room_w, room_h];
+    let backing = clamp_rect(backing, room);
+    LiveLayer { backing, cells, title_at: [left, top] }
+}
+
+fn clamp_rect(r: [f32; 4], room: [f32; 4]) -> [f32; 4] {
+    let x1 = room[0] + room[2];
+    let y1 = room[1] + room[3];
+    let x = r[0].clamp(room[0], (x1 - 1.0).max(room[0]));
+    let y = r[1].clamp(room[1], (y1 - 1.0).max(room[1]));
+    let w = r[2].min(x1 - x).max(1.0);
+    let h = r[3].min(y1 - y).max(1.0);
+    [x, y, w, h]
 }
 
 /// A layer's title, at that layer's own top-left, not at whichever cell happens to be visible.
@@ -414,7 +530,7 @@ pub struct Head {
 /// `pad` is empty space after the last layer, so those cells can scroll clear of the bar.
 /// Cells and titles that miss `body` are left out; a cell that only partly meets it is clipped to `body`.
 pub fn board(body: [f32; 4], scroll: f32, pad: f32) -> (Vec<Cell>, Vec<Head>, f32) {
-    let gap = 3.0_f32;
+    let gap = CELL_GAP;
     let head = 16.0_f32;
     let margin = 4.0_f32;
     let inner_w = (body[2] - margin * 2.0).max(1.0);
@@ -429,7 +545,6 @@ pub fn board(body: [f32; 4], scroll: f32, pad: f32) -> (Vec<Cell>, Vec<Head>, f3
     // `pad` is the bar. The last cells can scroll clear of it, and no further when they already sit above it.
     let max = (total + pad.max(0.0) - body[3]).max(0.0);
     let scroll = scroll.clamp(0.0, max);
-    let spots: [(f32, f32); 4] = [(1.0, 0.0), (2.0, 1.0), (1.0, 2.0), (0.0, 1.0)];
     let mut cells = Vec::with_capacity(24);
     let mut heads = Vec::with_capacity(3);
     for layer in 0..3 {
@@ -441,8 +556,8 @@ pub fn board(body: [f32; 4], scroll: f32, pad: f32) -> (Vec<Cell>, Vec<Head>, f3
         for diamond_i in 0..2 {
             let dx = left + diamond_i as f32 * (diamond + gap);
             for k in 0..4 {
-                let (sx, sy) = spots[k];
-                let index = (layer * 8 + diamond_i * 4 + k) as u8;
+                let (sx, sy) = DIAMOND_SPOTS[k];
+                let index = slot_index(layer as u8, (diamond_i * 4 + k) as u8);
                 let rect = [dx + sx * (cell + gap), top + head + sy * (cell + gap), cell, cell];
                 if let Some(rect) = clip_to(rect, body) {
                     // A cell that scrolls is at least 32. A sliver of one is not a hit target; scroll to it.
@@ -727,5 +842,70 @@ mod tests {
         let file = path.file_name().unwrap().to_string_lossy();
         assert!(file.contains(&long), "a long world name is not cut: {file}");
         assert!(!file.contains('雪'), "a non-ascii character is dropped, as the host's file name does");
+    }
+
+    /// The live card sits in the companion body above the bar, at the Thor panel and a small one.
+    /// Slot indices are `layer * 8 + button`, the same index `Kind::Cross` stores.
+    #[test]
+    fn the_live_overlay_fits_above_the_bar_and_maps_slots() {
+        let sizes = [[1240u32, 1080], [800, 480]];
+        for px in sizes {
+            let layout = super::super::thor_logic::screen_layout(px, 2.0);
+            let bar =
+                super::super::thor_logic::nav_geom(&layout, &super::super::thor_logic::DEFAULT_NAV_PINS, 5, false, 0);
+            let nav_clear = bar.occlude;
+            let body = layout.body;
+            let floor = body[1] + body[3] - nav_clear;
+            for layer in 0..3u8 {
+                let live = live_layer(body, nav_clear, layer);
+                let b = live.backing;
+                assert!(b[0] >= body[0] - 0.1 && b[1] >= body[1] - 0.1, "{px:?} backing origin {b:?}");
+                assert!(b[0] + b[2] <= body[0] + body[2] + 0.1, "{px:?} backing right {b:?}");
+                assert!(b[1] + b[3] <= floor + 0.1, "{px:?} backing {b:?} crosses nav_clear {nav_clear}");
+                assert_eq!(live.cells.len(), 8);
+                for i in 0..8 {
+                    let a = live.cells[i].rect;
+                    assert_eq!(live.cells[i].index, slot_index(layer, i as u8));
+                    assert_eq!(live.cells[i].index, layer * 8 + i as u8);
+                    assert!(a[0] >= b[0] - 0.1 && a[1] >= b[1] - 0.1, "{a:?} outside {b:?}");
+                    assert!(a[0] + a[2] <= b[0] + b[2] + 0.1 && a[1] + a[3] <= b[1] + b[3] + 0.1);
+                    for c in live.cells.iter().skip(i + 1) {
+                        let d = c.rect;
+                        let overlap = a[0] < d[0] + d[2] - 0.4
+                            && d[0] < a[0] + a[2] - 0.4
+                            && a[1] < d[1] + d[3] - 0.4
+                            && d[1] < a[1] + a[3] - 0.4;
+                        assert!(!overlap, "{px:?} {a:?} {d:?}");
+                    }
+                }
+            }
+        }
+        let tall = [0.0, 40.0, 420.0, 520.0];
+        let (board_cells, _, _) = board(tall, 0.0, 0.0);
+        for layer in 0..3u8 {
+            let live = live_layer(tall, 0.0, layer);
+            let from_board: Vec<u8> = board_cells.iter().filter(|c| c.index / 8 == layer).map(|c| c.index).collect();
+            let from_live: Vec<u8> = live.cells.iter().map(|c| c.index).collect();
+            assert_eq!(from_live, from_board, "layer {layer} does not match the board");
+        }
+    }
+
+    /// The Crossbar tab's first line is two lines at the Thor panel, and neither runs past the body.
+    #[test]
+    fn the_hold_line_wraps_inside_the_thor_body() {
+        let layout = super::super::thor_logic::screen_layout([1240, 1080], 2.0);
+        let max_w = (layout.body[2] - 8.0).max(1.0);
+        // Companion labels use the game font's advances. 8 is a wide latin glyph, and that width
+        // already makes this sentence miss the Thor body on one line.
+        let measure = |s: &str| s.chars().count() as f32 * 8.0;
+        assert!(measure(HOLD) > max_w, "one line does not fit the Thor body");
+        let [a, b] = wrap_two(HOLD, max_w, measure);
+        assert!(!a.is_empty() && !b.is_empty(), "HOLD takes two lines");
+        assert!(measure(&a) <= max_w, "{a} wider than {max_w}");
+        assert!(measure(&b) <= max_w, "{b} wider than {max_w}");
+        assert_eq!(
+            format!("{a} {b}").split_whitespace().collect::<Vec<_>>(),
+            HOLD.split_whitespace().collect::<Vec<_>>()
+        );
     }
 }

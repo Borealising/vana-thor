@@ -691,10 +691,13 @@ pub struct Config {
     /// before this field existed. Off leaves it out of the row.
     #[serde(default = "default_on")]
     pub thor_bestiary_tab: bool,
-    /// Draw Hotbars' crossbar on the game screen as well as on the Crossbar tab. Default on.
-    /// Off asks the mod to hide that window. LT and RT still run the slots.
-    #[serde(default = "default_on")]
+    /// Draw Hotbars' crossbar on the game screen. Off by default: the held layer is drawn on the companion.
+    /// On asks the mod to show that window as well. LT and RT still run the slots either way.
+    #[serde(default)]
     pub thor_crossbar_top: bool,
+    /// The one-time change that turns a saved game-screen crossbar off. A choice made after it stays.
+    #[serde(default)]
+    pub thor_crossbar_top_migrated: bool,
     /// vana-thor: the one-time Android frame-limit change (300 -> 60) has run. A limit picked after it stays.
     #[serde(default)]
     pub thor_fps_migrated: bool,
@@ -1262,7 +1265,8 @@ impl Default for Config {
             thor_progress_tab: true,
             thor_treasure_tab: true,
             thor_bestiary_tab: true,
-            thor_crossbar_top: true,
+            thor_crossbar_top: false,
+            thor_crossbar_top_migrated: true,
             thor_fps_migrated: true,
             thor_nav_pins: default_nav_pins(),
             thor_nav_shrunk: false,
@@ -1537,6 +1541,7 @@ impl Config {
         c.migrate_dof();
         c.migrate_material_maps();
         c.migrate_bump_default();
+        c.migrate_crossbar_top();
         c.follow_applied_version();
         // vana-thor: a config saved with upstream's 300 default renders uncapped on a 60 Hz handheld. Once.
         if cfg!(target_os = "android") && !c.thor_fps_migrated {
@@ -1633,6 +1638,21 @@ impl Config {
     /// Material Maps from before its strengths were dropped: Medium (2) and High (3) are On (1), Low's strength.
     pub fn migrate_material_maps(&mut self) {
         self.material_maps = self.material_maps.min(1);
+    }
+
+    /// A config that saved the game-screen crossbar on (the old default) turns it off, once.
+    /// A choice made after that stays. True only on the call that turns a saved true off.
+    pub fn migrate_crossbar_top(&mut self) -> bool {
+        if self.thor_crossbar_top_migrated {
+            return false;
+        }
+        self.thor_crossbar_top_migrated = true;
+        if self.thor_crossbar_top {
+            self.thor_crossbar_top = false;
+            log::info!("game-screen crossbar off (vana-thor, once)");
+            return true;
+        }
+        false
     }
 
     /// The Shadows level the older keys stand for: the nearest to the Real character shadows (`actor_shadows` on, by
@@ -2163,14 +2183,37 @@ mod tests {
         assert!(!off.thor_bestiary_tab);
     }
 
-    /// The game-screen crossbar stays on unless the setting says off, including a config saved before the field existed.
+    /// The game-screen crossbar is off. A saved true is turned off once; a choice after that stays.
     #[test]
-    fn crossbar_top_defaults_on() {
-        assert!(Config::default().thor_crossbar_top);
-        let old: Config = serde_json::from_str("{}").unwrap();
-        assert!(old.thor_crossbar_top);
-        let off: Config = serde_json::from_str(r#"{"thor_crossbar_top": false}"#).unwrap();
-        assert!(!off.thor_crossbar_top);
+    fn crossbar_top_defaults_off_and_migrates_a_saved_true_once() {
+        assert!(!Config::default().thor_crossbar_top);
+        assert!(Config::default().thor_crossbar_top_migrated);
+        let missing: Config = serde_json::from_str("{}").unwrap();
+        assert!(!missing.thor_crossbar_top);
+        assert!(!missing.thor_crossbar_top_migrated);
+        let mut saved: Config = serde_json::from_str(r#"{"thor_crossbar_top":true}"#).unwrap();
+        assert!(saved.thor_crossbar_top);
+        assert!(saved.migrate_crossbar_top());
+        assert!(!saved.thor_crossbar_top);
+        assert!(saved.thor_crossbar_top_migrated);
+        saved.thor_crossbar_top = true;
+        assert!(!saved.migrate_crossbar_top());
+        assert!(saved.thor_crossbar_top, "a choice after the migration stays");
+        let mut already_off: Config = serde_json::from_str(r#"{"thor_crossbar_top":false}"#).unwrap();
+        assert!(!already_off.migrate_crossbar_top());
+        assert!(!already_off.thor_crossbar_top);
+        assert!(already_off.thor_crossbar_top_migrated);
+
+        let path = std::env::temp_dir().join(format!("thor-crossbar-top-{}", std::process::id()));
+        std::fs::write(&path, r#"{"thor_crossbar_top":true}"#).unwrap();
+        let loaded = Config::load_from(&path);
+        assert!(!loaded.thor_crossbar_top);
+        assert!(loaded.thor_crossbar_top_migrated);
+        std::fs::write(&path, r#"{"thor_crossbar_top":true,"thor_crossbar_top_migrated":true}"#).unwrap();
+        let again = Config::load_from(&path);
+        assert!(again.thor_crossbar_top);
+        assert!(again.thor_crossbar_top_migrated);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// The quest pin line is on unless the setting says off, including a config saved before the field existed.
