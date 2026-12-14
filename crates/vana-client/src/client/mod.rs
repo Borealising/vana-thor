@@ -7279,19 +7279,20 @@ fn near_camera_fade(p: Vec3, eye: Vec3, (big, small): (f32, f32)) -> f32 {
 /// Zone NPC names (FUN_10093bd0): file 0x1a40 + zone (0x150db + zone from 256), 0x20-byte records of
 /// name (24 bytes; the client clears +0x18) and u32 server id at +0x1c.
 fn npc_names(index: &DatIndex, zone: u16) -> HashMap<u32, String> {
+    read_npc_names(index, zone).unwrap_or_default()
+}
+
+/// `npc_names`, or why the zone's file could not be read (ours: `event-run --json` fails on it).
+pub(crate) fn read_npc_names(index: &DatIndex, zone: u16) -> anyhow::Result<HashMap<u32, String>> {
     let id = if zone < 0x100 { 0x1a40 + zone as u32 } else { 0x150db + zone as u32 };
-    let Ok(d) = index.read(id) else { return HashMap::new() };
-    d.as_chunks::<0x20>()
-        .0
-        .iter()
-        .filter_map(|r| {
-            let id = u32::from_le_bytes(r[0x1c..0x20].try_into().ok()?);
-            let name = &r[..r[..0x18].iter().position(|&b| b == 0).unwrap_or(0x18)];
-            (id != 0).then(|| (id, String::from_utf8_lossy(name).into_owned()))
-        })
-        // FUN_1008a930 takes the first record with the id.
-        .rev()
-        .collect()
+    let d = index.read(id)?;
+    let names = d.as_chunks::<0x20>().0.iter().filter_map(|r| {
+        let id = u32::from_le_bytes(r[0x1c..0x20].try_into().ok()?);
+        let name = &r[..r[..0x18].iter().position(|&b| b == 0).unwrap_or(0x18)];
+        (id != 0).then(|| (id, String::from_utf8_lossy(name).into_owned()))
+    });
+    // FUN_1008a930 takes the first record with the id.
+    Ok(names.rev().collect())
 }
 
 /// The modern UI's one-line names get a space after every colon ("Door:House" -> "Door: House"); retail's target
@@ -8475,6 +8476,13 @@ struct AreaSwitch {
     home_sub: Option<subarea::SubArea>,
     /// The zone's doors (states and flags; the event's commands stay in use) meanwhile.
     home_doors: Option<doors::Doors>,
+}
+
+impl AreaSwitch {
+    /// An event's area is shown, asked for or loading, or the zone's own scene is still set aside for one.
+    fn active(&self) -> bool {
+        self.want.is_some() || self.loading || self.shown.is_some() || self.home.is_some()
+    }
 }
 
 struct World {
@@ -13461,7 +13469,20 @@ impl App {
                     world.self_moves.clear();
                     // A rest machine starts afresh in the new zone (rest.rs).
                     world.rests.clear();
-                    let current = world.zone == Some(zone) && world.scene == Some(scene);
+                    // Retail loads the zone's area at every zone-in, the one already loaded too: FUN_10094190 calls
+                    // FUN_1018c970 with the map number the 0x00A gave (u16 @0x42, or the one @0xAA on its other
+                    // branch), and FUN_1018cad0 under it frees what is loaded (FUN_1018cbf0) and loads with no test
+                    // for the id (30261102_0). Skipping the load for the zone and scene we already have is ours. It
+                    // must not be taken while an event's area (ops 0x34 / 0x35) stands in for the zone's: an event
+                    // that ended or was released in mid-scene leaves its area up, and the zone-in is what brings
+                    // the zone back.
+                    let swapped = world.area.active();
+                    if swapped {
+                        log::info!("zone-in: an event's area is up; loading zone {zone} again");
+                        // A load still in flight is dropped when it lands (Task::AreaLoaded tests `want`).
+                        world.area.want = None;
+                    }
+                    let current = world.zone == Some(zone) && world.scene == Some(scene) && !swapped;
                     let pending = world.loading == Some(zone) && world.loading_scene == scene;
                     if !current && !pending {
                         world.loading = Some(zone);
@@ -24851,6 +24872,20 @@ pub(crate) fn egui_pass(ctx: &egui::Context, raw: egui::RawInput, ui: impl FnMut
 
 #[cfg(test)]
 mod tests {
+    /// A zone-in into the zone already loaded may keep the scene only while no event area is involved: one shown,
+    /// asked for or loading sends the zone-in through the load, as retail's does every time.
+    #[test]
+    fn event_area_ends_the_same_zone_shortcut() {
+        use super::AreaSwitch;
+        assert!(!AreaSwitch::default().active());
+        assert!(AreaSwitch { shown: Some(584), ..Default::default() }.active());
+        assert!(AreaSwitch { want: Some(584), ..Default::default() }.active());
+        assert!(AreaSwitch { loading: true, ..Default::default() }.active());
+        assert!(AreaSwitch { home: Some((None, None, None, None)), ..Default::default() }.active());
+        // The op's wait having ended says nothing about what is shown.
+        assert!(!AreaSwitch { done: true, ..Default::default() }.active());
+    }
+
     /// The zone-in walk's sends as a retail capture has them after c2s 0x00F: 0x0DB kind 1, 0x112 kind 0, 0x05A; again
     /// at the next zone-in, within the conquest gate's 120 s and with no reply to either request.
     #[test]

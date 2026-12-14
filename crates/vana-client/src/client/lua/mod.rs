@@ -697,6 +697,20 @@ impl Host {
         }
     }
 
+    /// For the tests of what the client raises: a host that takes events as a started one does.
+    #[cfg(test)]
+    pub fn listening() -> Self {
+        let mut host = Host::default();
+        host.started = true;
+        host
+    }
+
+    /// For the same tests: the events raised since the last call.
+    #[cfg(test)]
+    pub fn take_raised(&mut self) -> Vec<(&'static str, Vec<serde_json::Value>)> {
+        std::mem::take(&mut self.events)
+    }
+
     /// The mods' `event_start` (a Lua API of ours; retail has no such thing): an event (cutscene, NPC talk) is loaded
     /// and its script begins, so game.event() is non-nil from now. `id`, `zone` and `actor` are the start packet's
     /// EventPara, EventNum and UniqueNo (s2c 0x032 / 0x033 / 0x034, or the 0x00A's for a zone-in event).
@@ -3193,6 +3207,62 @@ mod tests {
         }
         let seen: Vec<String> = vm.lua.globals().get("SEEN").unwrap();
         assert_eq!(seen, vec!["start 1500 257 17830030", "end 1500 257 true"]);
+    }
+
+    /// message / message_end: a handler gets what was said as a table (a missing speaker or event is nil), and the
+    /// same table again with how the message ended.
+    #[test]
+    fn message_and_its_end_reach_the_mods() {
+        let mut host = Host::default();
+        host.started = true;
+        let said = serde_json::json!({
+            "serial": 7, "id": 8317, "zone": 261, "event": 34, "speaker": "Balamor", "speaker_id": 0x0110_51fd,
+            "text": "Cross my heart and hope to die!\u{266a}", "waiting": true, "kind": "event",
+        });
+        let narrated = serde_json::json!({
+            "serial": 8, "id": 12, "zone": 261, "event": null, "speaker": null, "speaker_id": null,
+            "text": "The wind howls.", "waiting": false, "kind": "system",
+        });
+        host.raise("message", vec![said.clone()]);
+        host.raise("message_end", vec![said, "confirm".into()]);
+        host.raise("message", vec![narrated.clone()]);
+        host.raise("message_end", vec![narrated, "timed".into()]);
+        let vm = Vm::new(
+            manifest::Manifest { id: "t".into(), ..Default::default() },
+            PathBuf::from("."),
+            vm::Source::Dir(PathBuf::from(".")),
+        )
+        .unwrap();
+        api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
+        vm.lua
+            .load(
+                r#"
+                SEEN = {}
+                events.on("message", function(m)
+                  SEEN[#SEEN + 1] = ("%d %d %d %s %s %s %s %s: %s"):format(m.serial, m.id, m.zone, tostring(m.event),
+                    tostring(m.speaker), tostring(m.speaker_id), tostring(m.waiting), m.kind, m.text)
+                end)
+                events.on("message_end", function(m, how)
+                  SEEN[#SEEN + 1] = ("end %d %s"):format(m.serial, how)
+                end)
+            "#,
+            )
+            .exec()
+            .unwrap();
+        for (name, args) in std::mem::take(&mut host.events) {
+            let vals: Vec<mlua::Value> = args.iter().map(|a| api::to_lua(&vm.lua, a).unwrap()).collect();
+            vm.emit(name, mlua::MultiValue::from_iter(vals));
+        }
+        let seen: Vec<String> = vm.lua.globals().get("SEEN").unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                "7 8317 261 34 Balamor 17846781 true event: Cross my heart and hope to die!\u{266a}",
+                "end 7 confirm",
+                "8 12 261 nil nil nil false system: The wind howls.",
+                "end 8 timed",
+            ]
+        );
     }
 
     /// hud.portrait: its actor is wanted once however many show it, a later entity moves it, none is an error.
