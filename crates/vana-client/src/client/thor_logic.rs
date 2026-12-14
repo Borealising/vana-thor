@@ -1913,6 +1913,14 @@ pub enum BackLayer {
     Picker,
     /// The map pins list.
     Pins,
+    /// Loot Rules, over the treasure pool.
+    Rules,
+    /// A map dot or pin card.
+    Popup,
+    /// The action row under a quick-command chip.
+    Chip,
+    /// The collapsed tab Menu.
+    Collapsed,
     /// Crossbar categories, or the slot list under them.
     Cross,
 }
@@ -1925,12 +1933,27 @@ pub struct BackLayers {
     pub card: bool,
     pub picker: bool,
     pub pins: bool,
+    pub rules: bool,
+    pub popup: bool,
+    pub chip: bool,
+    pub collapsed: bool,
     pub cross: bool,
 }
 
 impl BackLayers {
     pub const fn none() -> Self {
-        Self { menu: false, sheet: false, card: false, picker: false, pins: false, cross: false }
+        Self {
+            menu: false,
+            sheet: false,
+            card: false,
+            picker: false,
+            pins: false,
+            rules: false,
+            popup: false,
+            chip: false,
+            collapsed: false,
+            cross: false,
+        }
     }
 
     /// The layer a Back press closes. None when the companion has nothing over the page.
@@ -1945,6 +1968,14 @@ impl BackLayers {
             Some(BackLayer::Picker)
         } else if self.pins {
             Some(BackLayer::Pins)
+        } else if self.rules {
+            Some(BackLayer::Rules)
+        } else if self.popup {
+            Some(BackLayer::Popup)
+        } else if self.chip {
+            Some(BackLayer::Chip)
+        } else if self.collapsed {
+            Some(BackLayer::Collapsed)
         } else if self.cross {
             Some(BackLayer::Cross)
         } else {
@@ -1961,6 +1992,10 @@ impl BackLayers {
             BackLayer::Card => next.card = false,
             BackLayer::Picker => next.picker = false,
             BackLayer::Pins => next.pins = false,
+            BackLayer::Rules => next.rules = false,
+            BackLayer::Popup => next.popup = false,
+            BackLayer::Chip => next.chip = false,
+            BackLayer::Collapsed => next.collapsed = false,
             BackLayer::Cross => next.cross = false,
         }
         next
@@ -2670,6 +2705,10 @@ mod tests {
             (BackLayers { card: true, ..BackLayers::none() }, BackLayer::Card),
             (BackLayers { picker: true, ..BackLayers::none() }, BackLayer::Picker),
             (BackLayers { pins: true, ..BackLayers::none() }, BackLayer::Pins),
+            (BackLayers { rules: true, ..BackLayers::none() }, BackLayer::Rules),
+            (BackLayers { popup: true, ..BackLayers::none() }, BackLayer::Popup),
+            (BackLayers { chip: true, ..BackLayers::none() }, BackLayer::Chip),
+            (BackLayers { collapsed: true, ..BackLayers::none() }, BackLayer::Collapsed),
             (BackLayers { cross: true, ..BackLayers::none() }, BackLayer::Cross),
         ];
         for (open, layer) in layers {
@@ -2681,6 +2720,10 @@ mod tests {
         let over = BackLayers { menu: true, sheet: true, ..BackLayers::none() };
         assert_eq!(route_back(over, None), BackRoute::Close(BackLayer::Menu));
         assert_eq!(over.close(BackLayer::Menu).top(), Some(BackLayer::Sheet), "the sheet waits under the menu");
+        let rules = BackLayers { sheet: true, rules: true, ..BackLayers::none() };
+        assert_eq!(rules.top(), Some(BackLayer::Sheet), "the More sheet is drawn over Loot Rules");
+        let card = BackLayers { pins: true, popup: true, ..BackLayers::none() };
+        assert_eq!(card.top(), Some(BackLayer::Pins), "the pins list is drawn over a map card");
 
         let clear = BackLayers::none();
         assert_eq!(route_back(clear, Some(0)), BackRoute::Swallow);

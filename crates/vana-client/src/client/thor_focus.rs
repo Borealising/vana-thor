@@ -1045,7 +1045,15 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         thor_logic::CHAT_TAB => chat_widgets(&mut out, &page_layout, page),
         thor_logic::GM_TAB => gm_widgets(&mut out, &page_layout, page),
         thor_logic::CAMPS_TAB => camp_widgets(&mut out, &page_layout, page, spots),
-        thor_logic::TIME_TAB => push(&mut out, Wid::List, page_layout.body),
+        thor_logic::TIME_TAB => {
+            // The departure table, not the whole page. The header card and the group chips sit above
+            // this rect, so the pad can step onto a chip. `full` is the in-world card; without a clock
+            // the chips are higher still and stay outside it.
+            let chips = super::thor_time::group_chips();
+            let labels: Vec<&str> = chips.iter().map(|(_, label)| *label).collect();
+            let geom = super::thor_time::time_geom(page_layout.body, page_layout.target, &labels, true);
+            push(&mut out, Wid::List, geom.list);
+        }
         thor_logic::PROGRESS_TAB => push(&mut out, Wid::List, page_layout.body),
         thor_logic::TREASURE_TAB => {
             if page.rules_open {
@@ -1881,5 +1889,35 @@ mod tests {
         let mut g = Gate::new();
         g.note_exit_holds(&[], [0.2, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0);
         assert_eq!(g.mods_axes([0.04, 0.0, 0.0, 0.0, 0.0, 0.0], true, 0.0)[0], 0.04);
+    }
+
+    #[test]
+    fn the_time_list_starts_under_the_group_chips() {
+        let layout = thor_logic::screen_layout([1240, 1080], 2.5);
+        let page = FocusIn { tab: thor_logic::TIME_TAB, ..FocusIn::default() };
+        let shown = thor_logic::Shown {
+            gm: page.gm_tab,
+            time: page.time_tab,
+            progress: page.progress_tab,
+            treasure: page.treasure_tab,
+            bestiary: page.bestiary_tab,
+        };
+        let (pins, pin_n) = thor_logic::visible_pins(&page.nav_pins, page.nav_n, shown);
+        let bar = thor_logic::nav_geom(&layout, &pins, pin_n, page.nav_shrunk, page.tab);
+        let page_layout = thor_logic::page_for(&layout, page.tab, bar.occlude);
+        let chips = super::super::thor_time::group_chips();
+        let labels: Vec<&str> = chips.iter().map(|(_, label)| *label).collect();
+        let geom = super::super::thor_time::time_geom(page_layout.body, page_layout.target, &labels, true);
+        let mut ws = widgets(&layout, &page);
+        let list = ws.iter().find(|w| w.id == Wid::List).expect("the departure table").rect;
+        assert!((list[1] - geom.list[1]).abs() < 0.6, "list {list:?} geom {:?}", geom.list);
+        assert!(list[1] > page_layout.body[1] + 8.0, "the table is not the whole page");
+        for (i, r) in geom.chips.iter().enumerate() {
+            assert!(r[1] + r[3] <= list[1] + 0.6, "chip {i} sits in the list");
+            ws.push(Widget { id: Wid::Time(i as u8), rect: *r });
+        }
+        let from = ws.iter().position(|w| w.id == Wid::List).unwrap();
+        let up = step(&ws, from, Dir::Up).expect("a chip is above the table");
+        assert!(matches!(ws[up].id, Wid::Time(_)), "up from the table landed on {:?}", ws[up].id);
     }
 }

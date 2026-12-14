@@ -1685,7 +1685,6 @@ impl Model {
     }
 
     /// A click is in progress. A pinch clears this, the same way a second moving finger used to.
-    #[cfg(any(test, target_os = "android"))]
     pub(super) fn finger_down(&self) -> bool {
         self.down_at.is_some()
     }
@@ -2463,6 +2462,20 @@ impl Model {
             self.gear = None;
             return false;
         }
+        if self.rules_open {
+            self.close_rules();
+            return false;
+        }
+        if self.popup.is_some() {
+            self.popup = None;
+            self.hits_stale = true;
+            return false;
+        }
+        if self.chip_action.is_some() {
+            self.close_chip_menu();
+            self.hits_stale = true;
+            return false;
+        }
         if self.search_on {
             self.search_on = false;
             return false;
@@ -2809,8 +2822,13 @@ impl Model {
             .map(|(_, k)| *k)
     }
 
-    /// The overlay card, when the last paint drew one. Checked before the page, including a stale hit list.
+    /// The overlay card, when a trigger layer is still held. A rect left from the last paint does not
+    /// swallow a tap after the triggers come up, or after a tab change cleared the hold.
     fn cover_at(&self, p: [f32; 2]) -> Option<Kind> {
+        // The Crossbar tab highlights the held layer itself and does not keep this card.
+        if self.cross_held.is_none() || self.tab == super::thor_logic::CROSSBAR_TAB {
+            return None;
+        }
         self.cross_cover_rect.filter(|r| in_rect(p, *r)).map(|_| Kind::CrossCover)
     }
 
@@ -2970,6 +2988,10 @@ impl Model {
             card: self.help.is_some() || self.gear.is_some(),
             picker: self.picker_open() || matches!(self.ask, Some(super::thor_page::Ask::ZoneForMob)),
             pins: self.pins_open,
+            rules: self.rules_open,
+            popup: self.popup.is_some(),
+            chip: self.chip_action.is_some(),
+            collapsed: self.menu_open,
             cross: self.cross_edit != 0,
         }
     }
@@ -2991,6 +3013,10 @@ impl Model {
                 self.pins_open = false;
                 self.commit_pin_name();
             }
+            thor_logic::BackLayer::Rules => self.close_rules(),
+            thor_logic::BackLayer::Popup => self.popup = None,
+            thor_logic::BackLayer::Chip => self.close_chip_menu(),
+            thor_logic::BackLayer::Collapsed => self.menu_open = false,
             thor_logic::BackLayer::Cross => self.cross_bar(w, 1),
         }
     }
@@ -3302,6 +3328,8 @@ impl Model {
             return;
         }
         self.hits_stale = true;
+        // The lift must not run the control from the page we left. Treasure can open under a finger.
+        self.press = None;
         if self.tab == 4 && t != 4 {
             self.keep_ask();
         }
@@ -3702,13 +3730,11 @@ impl Model {
                 self.rules_open = true;
                 self.help = None;
                 self.scroll = 0.0;
+                self.pool_rows.clear();
+                self.rule_rows.clear();
                 self.hits_stale = true;
             }
-            Kind::RulesBack => {
-                self.rules_open = false;
-                self.scroll = 0.0;
-                self.hits_stale = true;
-            }
+            Kind::RulesBack => self.close_rules(),
             Kind::Beast(i) => {
                 self.beast_key = u64::MAX;
                 self.scroll = 0.0;
@@ -4776,10 +4802,23 @@ impl Model {
         }
     }
 
+    /// Drops the Loot Rules sheet and the hit rows from whichever page was under it.
+    fn close_rules(&mut self) {
+        self.rules_open = false;
+        self.scroll = 0.0;
+        self.pool_rows.clear();
+        self.rule_rows.clear();
+        self.hits_stale = true;
+    }
+
     /// Opens Treasure when a drop arrives, and goes back when the pool is empty, unless the player
     /// picked a tab. Typing, or a picker on another page, holds the switch until that closes.
-    fn note_pool_open(&mut self, open: bool, mut w: Option<&mut super::World>) {
-        let Some(world) = w.as_deref() else { return };
+    fn note_pool_open(&mut self, open: bool, w: Option<&mut super::World>) {
+        let Some(world) = w.as_deref() else {
+            // A logged-out watch must not carry the previous character's return tab.
+            self.loot_watch = super::thor_logic::LootWatch::new();
+            return;
+        };
         let mut drops = [super::thor_logic::PoolDrop { slot: 0, item: 0, start: 0 }; 10];
         let mut n = 0usize;
         for (i, slot) in world.treasure.iter().enumerate().take(drops.len()) {
@@ -4797,21 +4836,33 @@ impl Model {
             blocked,
             &drops[..n],
         );
-        // A new drop shows the pool: the rules sheet and an open item card would hide the row.
+        self.apply_loot_tab(step, w);
+    }
+
+    /// Closes a sheet the new drop would hide, then moves. A held trigger stays held: this frame's
+    /// poll already ran, and clearing it blanks the overlay until the next read.
+    fn apply_loot_tab(&mut self, step: super::thor_logic::LootStep, w: Option<&mut super::World>) {
         if step.show_pool && (self.rules_open || self.help.is_some()) {
-            self.rules_open = false;
+            self.close_rules();
             self.help = None;
-            self.scroll = 0.0;
-            self.hits_stale = true;
         }
         if step.tab == self.tab {
             return;
         }
+        let held = self.cross_held;
+        let cover = self.cross_cover;
+        let rect = self.cross_cover_rect;
         let t = if super::thor_logic::tab_visible(step.tab, self.shown()) { step.tab } else { 0 };
-        self.change_tab(t, w.as_deref_mut());
+        self.change_tab(t, w);
+        if held.is_some() {
+            self.cross_held = held;
+            self.cross_cover = cover;
+            self.cross_cover_rect = rect;
+        }
     }
 
-    /// Chat line, the software keyboard, the Android keyboard, a prompt, or a picker or popup on another page.
+    /// Chat line, the software keyboard, a finger still down, or an overlay the player is using.
+    /// On Treasure those overlays hold the empty-pool return until they close.
     fn pool_blocked(&self, w: Option<&super::World>) -> bool {
         if w.is_some_and(|world| world.typing || world.swkbd.is_some())
             || self.ime_page_up()
@@ -4820,19 +4871,27 @@ impl Model {
             || self.finding()
             || self.ask.is_some()
             || self.pin_edit.is_some()
+            || self.finger_down()
+            || self.press.is_some()
+        {
+            return true;
+        }
+        // Drawn over the page on every tab, including Treasure. An empty pool waits for them.
+        if self.server_menu
+            || self.nav_sheet
+            || self.rules_open
+            || self.help.is_some()
+            || self.popup.is_some()
+            || self.pins_open
+            || self.menu_open
+            || self.chip_action.is_some()
         {
             return true;
         }
         if self.tab == super::thor_logic::TREASURE_TAB {
             return false;
         }
-        self.picker_open()
-            || self.popup.is_some()
-            || self.help.is_some()
-            || self.gear.is_some()
-            || self.cross_edit != 0
-            || self.server_menu
-            || self.nav_sheet
+        self.picker_open() || self.gear.is_some() || self.cross_edit != 0
     }
 
     fn note_loot(&mut self, _cfg: &crate::config::Config, w: Option<&super::World>) {
@@ -5228,6 +5287,9 @@ impl Model {
         }
         let ptr = world as *const super::World;
         let next = super::thor_cross::Side::from_index(world.lua.hotbar_held(ptr).wrapping_sub(1));
+        if next.is_none() {
+            return self.clear_cross_held();
+        }
         let changed = next != self.cross_held;
         self.cross_held = next;
         changed
@@ -5247,6 +5309,8 @@ impl Model {
     }
 
     fn clear_cross_held(&mut self) -> bool {
+        self.cross_cover = false;
+        self.cross_cover_rect = None;
         self.cross_held.take().is_some()
     }
 
@@ -6132,14 +6196,20 @@ impl Model {
             }
         }
         if page.tab == super::thor_logic::TREASURE_TAB && page_open {
-            for &(index, rect) in &self.pool_rows {
-                if rect[2] > 1.0 && rect[3] > 1.0 {
-                    ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Pool(index), rect });
+            // The sheet and the pool are not on screen together. A row from the other one would
+            // take a second tap in this batch.
+            if !page.rules_open {
+                for &(index, rect) in &self.pool_rows {
+                    if rect[2] > 1.0 && rect[3] > 1.0 {
+                        ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Pool(index), rect });
+                    }
                 }
             }
-            for &(id, rect) in &self.rule_rows {
-                if rect[2] > 1.0 && rect[3] > 1.0 {
-                    ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Rule(id), rect });
+            if page.rules_open {
+                for &(id, rect) in &self.rule_rows {
+                    if rect[2] > 1.0 && rect[3] > 1.0 {
+                        ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Rule(id), rect });
+                    }
                 }
             }
         }
@@ -11177,7 +11247,7 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::GmFallback => 45 << 16,
         Wid::Guide(id, sub) => 49u64 << 32 | (id as u64) << 8 | sub as u64,
         Wid::Prog(i) => 50 << 16 | i as u64,
-        Wid::Time(i) => 62 << 16 | i as u64,
+        Wid::Time(i) => 64 << 16 | i as u64,
         Wid::QuestStep(id, sub) => 51u64 << 32 | (id as u64) << 8 | sub as u64,
         Wid::Pool(i) => 52 << 16 | i as u64,
         Wid::Loot(i) => 53 << 16 | i as u64,
@@ -11245,8 +11315,8 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::GmFallback => Kind::GmFallback,
         Wid::Guide(id, 0) => Kind::GuideStar(id),
         Wid::Guide(id, _) => Kind::GuideGo(id),
-        // 0..7 are section slots. 5 was Maps; pressing it opens Guides. 8 and 9 stay the filters.
         Wid::Time(i) => Kind::TimeGroup(i),
+        // 0..7 are section slots. 5 was Maps; pressing it opens Guides. 8 and 9 stay the filters.
         Wid::Prog(i) if i < 8 => Kind::ListSec(i),
         Wid::Prog(8) => Kind::ListShow(0),
         Wid::Prog(9) => Kind::ListShow(1),
@@ -11656,9 +11726,12 @@ mod tests {
     fn cross_held_clears_on_tab_change_edit_and_unload() {
         let mut m = Model::new();
         m.cross_held = Some(thor_cross::Side::Lt);
+        m.cross_cover = true;
+        m.cross_cover_rect = Some([1.0, 2.0, 3.0, 4.0]);
         m.tab = thor_logic::CROSSBAR_TAB;
         m.change_tab(0, None);
         assert!(m.cross_held.is_none(), "a tab change drops the held layer");
+        assert!(!m.cross_cover && m.cross_cover_rect.is_none(), "the card rect goes with the hold");
 
         m.cross_held = Some(thor_cross::Side::Rt);
         m.cross_bar(None, 2);
@@ -11727,9 +11800,21 @@ mod tests {
     fn a_tap_on_the_overlay_card_does_not_reach_the_control_under_it() {
         let mut m = Model::new();
         m.hits.push(([0.0, 0.0, 80.0, 20.0], Kind::Tab(1)));
+        m.cross_held = Some(thor_cross::Side::Lt);
         m.cross_cover_rect = Some([10.0, 30.0, 40.0, 40.0]);
         assert!(matches!(m.hit([20.0, 40.0]), Some(Kind::CrossCover)));
         assert!(matches!(m.hit([5.0, 5.0]), Some(Kind::Tab(1))));
+        m.clear_cross_held();
+        assert!(m.cross_held.is_none() && m.cross_cover_rect.is_none() && !m.cross_cover);
+        m.hits.push(([10.0, 30.0, 80.0, 40.0], Kind::Tab(2)));
+        m.cross_cover_rect = Some([10.0, 30.0, 40.0, 40.0]);
+        assert!(
+            matches!(m.hit([20.0, 40.0]), Some(Kind::Tab(2))),
+            "a rect without a held layer does not swallow the control under it"
+        );
+        m.tab = thor_logic::CROSSBAR_TAB;
+        m.cross_held = Some(thor_cross::Side::Lt);
+        assert!(matches!(m.hit([20.0, 40.0]), Some(Kind::Tab(2))), "the Crossbar tab does not keep the overlay card");
     }
 
     #[test]
@@ -14206,6 +14291,175 @@ mod tests {
     }
 
     #[test]
+    fn back_closes_loot_rules_a_map_card_and_the_chip_row() {
+        let mut m = Model::new();
+        m.tab = thor_logic::TREASURE_TAB;
+        m.rules_open = true;
+        m.scroll = 24.0;
+        m.pool_rows.push((0, [0.0, 0.0, 40.0, 20.0]));
+        assert!(m.system_back(None));
+        assert!(!m.rules_open && m.scroll == 0.0 && m.pool_rows.is_empty(), "Back closes Loot Rules");
+        assert!(!m.system_back(None));
+
+        m.popup = Some(super::MapPopup {
+            name: "Goblin".into(),
+            extra: String::new(),
+            at: [0.0; 2],
+            id: 1,
+            monster: true,
+            nm: false,
+            x: 1.0,
+            z: 2.0,
+        });
+        assert!(m.system_back(None));
+        assert!(m.popup.is_none(), "Back closes a map card");
+
+        m.menu_open = true;
+        assert!(m.system_back(None));
+        assert!(!m.menu_open, "Back closes the collapsed Menu");
+
+        m.chip_action = Some(super::ChipAction { cmd: "/sit".into(), from_pin: true, anchor: [0.0, 0.0, 40.0, 20.0] });
+        m.chip_buttons.push(([0.0, 0.0, 40.0, 20.0], Kind::ChipDismiss));
+        assert!(m.system_back(None));
+        assert!(m.chip_action.is_none() && m.chip_buttons.is_empty(), "Back closes the chip row");
+
+        m.rules_open = true;
+        m.scroll = 8.0;
+        assert!(!m.pad_back(), "pad B closes Loot Rules");
+        assert!(!m.rules_open && m.scroll == 0.0);
+
+        m.rules_open = true;
+        m.press = Some(Kind::RulesBack);
+        m.touch_closed = None;
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        m.type_unmoved([0.0, 0.0], std::time::Instant::now(), None, &mut span, [80, 80], [80, 80], &mut cfg);
+        assert!(!m.rules_open);
+        assert!(m.touch_closed.is_some(), "the sheet's own Back keeps the next Android Back");
+    }
+
+    #[test]
+    fn a_finger_or_an_open_sheet_holds_the_treasure_switch() {
+        let mut m = Model::new();
+        m.tab = thor_logic::TREASURE_TAB;
+        assert!(!m.pool_blocked(None), "an idle Treasure page still returns when the pool empties");
+        m.rules_open = true;
+        assert!(m.pool_blocked(None));
+        m.rules_open = false;
+        m.nav_sheet = true;
+        assert!(m.pool_blocked(None), "the More sheet blocks on Treasure");
+        m.nav_sheet = false;
+        m.server_menu = true;
+        assert!(m.pool_blocked(None), "a server menu blocks on Treasure");
+        m.server_menu = false;
+        m.help = Some((1, 0, 0, false));
+        assert!(m.pool_blocked(None));
+        m.help = None;
+        m.popup = Some(super::MapPopup {
+            name: "A".into(),
+            extra: String::new(),
+            at: [0.0; 2],
+            id: 1,
+            monster: false,
+            nm: false,
+            x: 0.0,
+            z: 0.0,
+        });
+        assert!(m.pool_blocked(None));
+        m.popup = None;
+
+        m.tab = 0;
+        m.pins_open = true;
+        assert!(m.pool_blocked(None), "the pins list holds an auto-open");
+        m.pins_open = false;
+        m.menu_open = true;
+        assert!(m.pool_blocked(None));
+        m.menu_open = false;
+        m.chip_action = Some(super::ChipAction { cmd: "/sit".into(), from_pin: false, anchor: [0.0; 4] });
+        assert!(m.pool_blocked(None));
+        m.chip_action = None;
+
+        m.down_at = Some(std::time::Instant::now());
+        assert!(m.pool_blocked(None), "a finger still down holds the switch");
+        m.down_at = None;
+        m.press = Some(Kind::Cross(1));
+        assert!(m.pool_blocked(None));
+        m.change_tab(thor_logic::TREASURE_TAB, None);
+        assert!(m.press.is_none(), "the lift must not run the control from the page we left");
+    }
+
+    #[test]
+    fn loot_rules_and_the_pool_do_not_share_hit_rows() {
+        let mut m = Model::new();
+        m.tab = thor_logic::TREASURE_TAB;
+        m.pool_rows.push((0, [4.0, 40.0, 80.0, 24.0]));
+        m.rule_rows.push((1, [4.0, 80.0, 80.0, 24.0]));
+        let layout = thor_logic::screen_for([1240, 1080], 2.5, m.shown());
+        let open = |m: &Model| {
+            let page = m.focus_in();
+            m.page_widgets(&layout, &page, &[])
+        };
+        let pool = open(&m);
+        assert!(pool.iter().any(|w| w.id == Wid::Pool(0)));
+        assert!(pool.iter().all(|w| !matches!(w.id, Wid::Rule(_))));
+        m.rules_open = true;
+        let rules = open(&m);
+        assert!(rules.iter().any(|w| w.id == Wid::Rule(1)));
+        assert!(rules.iter().all(|w| !matches!(w.id, Wid::Pool(_))));
+
+        let mut span = 1.0;
+        m.act(Kind::RulesBack, None, &mut span);
+        assert!(!m.rules_open);
+        assert!(m.pool_rows.is_empty() && m.rule_rows.is_empty());
+        assert_eq!(m.scroll, 0.0);
+
+        m.pool_rows.push((0, [4.0, 40.0, 80.0, 24.0]));
+        m.rule_rows.push((1, [4.0, 80.0, 80.0, 24.0]));
+        m.scroll = 30.0;
+        m.act(Kind::LootRules, None, &mut span);
+        assert!(m.rules_open);
+        assert!(m.pool_rows.is_empty() && m.rule_rows.is_empty());
+        assert_eq!(m.scroll, 0.0);
+    }
+
+    #[test]
+    fn leaving_the_world_forgets_the_treasure_return_tab() {
+        let mut m = Model::new();
+        let drop = [thor_logic::PoolDrop { slot: 0, item: 9, start: 1 }];
+        assert_eq!(
+            thor_logic::watch_loot(&mut m.loot_watch, 0, true, true, false, &drop).tab,
+            thor_logic::TREASURE_TAB
+        );
+        m.note_pool_open(true, None);
+        assert_eq!(
+            thor_logic::watch_loot(&mut m.loot_watch, thor_logic::TREASURE_TAB, true, true, false, &[]).tab,
+            thor_logic::TREASURE_TAB,
+            "a logged-out watch does not carry the previous character's tab"
+        );
+    }
+
+    #[test]
+    fn an_auto_open_keeps_a_held_trigger_layer() {
+        let mut m = Model::new();
+        m.tab = 0;
+        m.treasure_tab = true;
+        m.rules_open = true;
+        m.scroll = 12.0;
+        m.rule_rows.push((2, [0.0, 0.0, 10.0, 10.0]));
+        m.pool_rows.push((0, [0.0, 20.0, 10.0, 10.0]));
+        m.cross_held = Some(thor_cross::Side::Lt);
+        m.cross_cover = true;
+        m.cross_cover_rect = Some([8.0, 12.0, 40.0, 30.0]);
+        m.apply_loot_tab(thor_logic::LootStep { tab: thor_logic::TREASURE_TAB, show_pool: true }, None);
+        assert_eq!(m.tab, thor_logic::TREASURE_TAB);
+        assert!(!m.rules_open && m.rule_rows.is_empty() && m.pool_rows.is_empty());
+        assert_eq!(m.cross_held, Some(thor_cross::Side::Lt));
+        assert!(m.cross_cover);
+        assert_eq!(m.cross_cover_rect, Some([8.0, 12.0, 40.0, 30.0]));
+        assert!(matches!(m.cover_at([10.0, 20.0]), Some(Kind::CrossCover)));
+    }
+
+    #[test]
     fn a_rolling_tap_at_density_3_types_its_key() {
         let mut m = Model::new();
         m.note_density(3.0);
@@ -14661,6 +14915,9 @@ mod tests {
         assert_ne!(super::wid_bits(Wid::Guide(400, 0)), super::wid_bits(Wid::Prog(0)));
         assert_ne!(super::wid_bits(Wid::QuestStep(256, 0)), super::wid_bits(Wid::QuestStep(0, 1)));
         assert_ne!(super::wid_bits(Wid::QuestStep(1, 0)), super::wid_bits(Wid::Guide(1, 0)));
+        assert_ne!(super::wid_bits(Wid::Time(0)), super::wid_bits(Wid::LootRules));
+        assert_eq!(super::wid_bits(Wid::Time(0)) >> 16, 64);
+        assert_eq!(super::wid_bits(Wid::LootRules) >> 16, 62);
         assert_eq!(super::star_glyph(true), "★");
         assert_eq!(super::star_glyph(false), "☆");
         assert_eq!(super::button_w("All", 0.0), 0.0);
