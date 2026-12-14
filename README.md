@@ -21,7 +21,7 @@ The bottom screen has these tabs:
 
 | Tab | Shows |
 |---|---|
-| **Map** | The zone map from the game's files (including map packs installed through Settings → Mods), north up and centred on you, with your facing, party members, your target and nearby mobs and NPCs. Notable monsters (NMs) are labelled by name. Pinch or +/- to zoom; filters for players, NPCs, mobs and NMs. Wide Scan results are drawn too, with an optional **Auto Wide Scan** (off by default, see below). |
+| **Map** | The zone map from the game's files (including map packs installed through Settings → Mods), north up and centred on you, with your facing, party members, your target and nearby mobs and NPCs. Notable monsters (NMs) are labelled by name. Pinch to zoom. A tools button in the corner opens a sheet with +/−, filters for players, NPCs, mobs and NMs, Wide Scan, names, pins and drawing. The zoom factor shows in a corner when it is not ×1. Wide Scan results are drawn too, with an optional **Auto Wide Scan** (off by default, see below). |
 | **Gear** | Equipped slots as icons in the retail 4×4 grid; tap a slot for the item's description. Beside it, the status panel: jobs, HP/MP, attributes, attack, defence and elemental resistances, and the matching equipment set's name. |
 | **Party** | Your target, and every party member's HP, MP and TP on retail gauges. Members in another zone are dimmed. |
 | **Items** | Each unlocked bag (inventory, mog safe, storage, locker, satchel, sack, case, wardrobes) with used/max, a gil total and the item list; tap an item for its description. A Sort button uses the client's own sort. |
@@ -48,7 +48,7 @@ The **GM** tab is off until Companion settings → GM tab is turned on, includin
 
 <table>
 <tr>
-<td align="center" width="33%"><img src="docs/screenshots/thor/map.png" alt="Map tab: zone map with zoom and filter buttons" width="100%"><br><sub><b>Map</b>: the zone map, centred on you, with zoom and the PC / NPC / Mob / NM filters</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/map.png" alt="Map tab: zone map with a tools button" width="100%"><br><sub><b>Map</b>: the zone map, centred on you. The tools button opens zoom, filters, scan, names, pins and drawing</sub></td>
 <td align="center" width="33%"><img src="docs/screenshots/thor/gear.png" alt="Gear tab: equipment grid beside jobs, HP, MP, attributes and resistances" width="100%"><br><sub><b>Gear</b>: equipped slots and the status panel</sub></td>
 <td align="center" width="33%"><img src="docs/screenshots/thor/gear-detail.png" alt="Gear tab with an item description open for the main weapon" width="100%"><br><sub><b>Gear</b>: tap a slot for the item's description</sub></td>
 </tr>
@@ -90,7 +90,7 @@ Also:
 
 ### Auto Wide Scan
 
-The Map tab's **Scan** button can run Wide Scan by itself every 15 or 20 seconds while the Map tab is showing (never
+The Map tab's **Scan** control, on the tools sheet, can run Wide Scan by itself every 15 or 20 seconds while the Map tab is showing (never
 during events, zoning, tracking, or with the app in the background). That sends the Wide Scan request to the server
 without you pressing anything. **Some servers treat automatic scanning as botting**, so it is off for a new
 install; check your server's rules before you turn it on. An existing setting is kept.

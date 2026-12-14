@@ -177,6 +177,12 @@ enum Kind {
     MapDraw,
     /// Clears this zone's freehand lines.
     MapClear,
+    /// Opens the map tools sheet.
+    MapTools,
+    /// Closes that sheet: Close, or a tap on the map around the card.
+    MapToolsClose,
+    /// The sheet's empty card. A tap here stays on the sheet.
+    MapToolsGrab,
     /// One pin in the list. The second value is 0 rename, 1 recolour, 2 delete.
     MapPin(u8, u8),
     /// The pins list, off a row. A drag scrolls it.
@@ -735,6 +741,8 @@ pub struct Model {
     stroke_n: u32,
     draw_on: bool,
     draw_ink: u8,
+    /// The tools sheet is over the map.
+    map_tools: bool,
     pins_open: bool,
     pins_scroll: f32,
     pins_max: f32,
@@ -1145,6 +1153,7 @@ impl Model {
             stroke_n: 0,
             draw_on: false,
             draw_ink: 2,
+            map_tools: false,
             pins_open: false,
             pins_scroll: 0.0,
             pins_max: 0.0,
@@ -1343,7 +1352,10 @@ impl Model {
         let note_up = self.map_note_until.is_some_and(|t| std::time::Instant::now() < t);
         h ^= (note_up as u64) << 15;
         h ^= self.map_pins.len() as u64 ^ (self.strokes.len() as u64) << 8 ^ (self.stroke_n as u64) << 16;
-        h ^= (self.draw_on as u64) << 1 ^ (self.pins_open as u64) << 2 ^ (self.pin_edit.is_some() as u64) << 3;
+        h ^= (self.draw_on as u64) << 1
+            ^ (self.pins_open as u64) << 2
+            ^ (self.pin_edit.is_some() as u64) << 3
+            ^ (self.map_tools as u64) << 4;
         h ^= self.pin_name.len() as u64 ^ (self.map_note.len() as u64) << 8 ^ (self.pins_scroll as u32 as u64) << 20;
         if let Some(t) = &self.track {
             h ^= t.how as u64 ^ (t.id as u64) << 8 ^ (t.known as u64) << 4;
@@ -2210,7 +2222,12 @@ impl Model {
 
     /// The map picture is up. A menu, a help card, or a gear card covers it.
     fn map_pinch(&self) -> bool {
-        self.tab == 0 && !self.menu_open && self.help.is_none() && self.gear.is_none() && !self.nav_sheet
+        self.tab == 0
+            && !self.menu_open
+            && self.help.is_none()
+            && self.gear.is_none()
+            && !self.nav_sheet
+            && !self.map_tools
     }
 
     /// On the map picture, a finger that was still when its partner landed can start the pinch by sliding.
@@ -2450,6 +2467,11 @@ impl Model {
     fn pad_back(&mut self) -> bool {
         if self.nav_sheet {
             self.nav_sheet = false;
+            self.hits_stale = true;
+            return false;
+        }
+        if self.map_tools {
+            self.map_tools = false;
             self.hits_stale = true;
             return false;
         }
@@ -2884,6 +2906,12 @@ impl Model {
                 return Some(Kind::Close);
             }
         }
+        if id.is_none() && self.map_tools && self.tab == 0 {
+            let card = thor_logic::map_tools(&layout).card;
+            if !in_rect(p, card) {
+                return Some(Kind::MapToolsClose);
+            }
+        }
         let id = id?;
         use super::thor_focus::Wid;
         match id {
@@ -2988,6 +3016,7 @@ impl Model {
             card: self.help.is_some() || self.gear.is_some(),
             picker: self.picker_open() || matches!(self.ask, Some(super::thor_page::Ask::ZoneForMob)),
             pins: self.pins_open,
+            maptools: self.map_tools,
             rules: self.rules_open,
             popup: self.popup.is_some(),
             chip: self.chip_action.is_some(),
@@ -3013,6 +3042,7 @@ impl Model {
                 self.pins_open = false;
                 self.commit_pin_name();
             }
+            thor_logic::BackLayer::MapTools => self.map_tools = false,
             thor_logic::BackLayer::Rules => self.close_rules(),
             thor_logic::BackLayer::Popup => self.popup = None,
             thor_logic::BackLayer::Chip => self.close_chip_menu(),
@@ -3340,6 +3370,7 @@ impl Model {
         self.pins_open = false;
         self.pin_edit = None;
         self.draw_on = false;
+        self.map_tools = false;
         self.tab = t;
         self.rules_open = false;
         self.cross_edit = 0;
@@ -3571,21 +3602,39 @@ impl Model {
                 self.hits_stale = true;
             }
             Kind::Filter(i) => self.filters ^= 1 << i,
+            Kind::MapTools => {
+                self.hits_stale = true;
+                self.pins_open = false;
+                self.commit_pin_name();
+                self.map_tools = true;
+            }
+            Kind::MapToolsClose => {
+                self.map_tools = false;
+                self.hits_stale = true;
+            }
+            Kind::MapToolsGrab => {}
             Kind::MapNames => {
                 self.show_names = !self.show_names;
                 self.names_tapped = true;
             }
             Kind::MapPins => {
+                // The list opens as before. The sheet closes first, so the map takes the list.
+                self.map_tools = false;
                 self.pins_open = !self.pins_open;
                 if !self.pins_open {
                     self.commit_pin_name();
                 }
+                self.hits_stale = true;
             }
             Kind::MapDraw => {
                 if self.draw_on {
                     self.finish_stroke();
                 }
                 self.draw_on = !self.draw_on;
+                if self.draw_on {
+                    self.map_tools = false;
+                }
+                self.hits_stale = true;
             }
             Kind::MapClear => {
                 self.finish_stroke();
@@ -4670,6 +4719,8 @@ impl Model {
             nav_n: self.nav_n,
             nav_shrunk: self.nav_shrunk,
             nav_sheet: self.nav_sheet,
+            map_tools: self.map_tools,
+            draw_on: self.draw_on,
         }
     }
 
@@ -4879,6 +4930,7 @@ impl Model {
         // Drawn over the page on every tab, including Treasure. An empty pool waits for them.
         if self.server_menu
             || self.nav_sheet
+            || self.map_tools
             || self.rules_open
             || self.help.is_some()
             || self.popup.is_some()
@@ -7298,19 +7350,19 @@ impl Model {
         let placed = thor_logic::map_layout(layout);
         let area = placed.map;
         let note_y = self.bar_note_y(layout);
-        let msg_y = (placed.stack + 4.0).min(note_y);
+        let msg_y = (area[1] + thor_logic::LEGEND_ROW_H + 8.0).min(note_y);
         if w.is_none() {
             self.clear_unmapped();
             self.watch_map(gu, "");
             gu.companion_text("The map is here once you are in game.", area[0] + 4.0, msg_y, 0, WHITE);
-            self.zoom_controls(gu, &placed, span, false, note_y);
+            self.map_chrome(gu, layout, &placed, span, note_y);
             return;
         }
         let Some(map) = map else {
             self.clear_unmapped();
             self.watch_map(gu, "");
             gu.companion_text("No map for this area.", area[0] + 4.0, msg_y, 0, WHITE);
-            self.zoom_controls(gu, &placed, span, false, note_y);
+            self.map_chrome(gu, layout, &placed, span, note_y);
             return;
         };
         self.watch_map(gu, map.name);
@@ -7407,6 +7459,9 @@ impl Model {
         if self.show_names {
             let line_h = super::thor_map::NM_ROW;
             let mut occupied = thor_logic::map_label_blocks(&placed, bar);
+            if self.draw_on {
+                occupied.push(placed.done);
+            }
             let nm_dots: Vec<(f32, f32, f32, f32)> =
                 labels.iter().map(|(x, y, dist, w, _, _)| (*x, *y, *dist, *w)).collect();
             let label_at = thor_logic::place_labels_into(&nm_dots, line_h, &mut occupied, area, None);
@@ -7446,8 +7501,10 @@ impl Model {
         }
         let ceiling = bar[1];
         self.draw_popup(gu, area, ceiling);
-        self.zoom_controls(gu, &placed, span, true, note_y);
-        self.draw_pin_panel(gu, area, placed.stack + 4.0, ceiling);
+        self.map_chrome(gu, layout, &placed, span, note_y);
+        // Under the tools row, so the Done plate stays clear of the list.
+        let pins_top = placed.tools[1] + placed.tools[3] + 4.0;
+        self.draw_pin_panel(gu, area, pins_top, ceiling);
         self.draw_map_note(gu, area, note_y);
     }
 
@@ -8005,43 +8062,68 @@ impl Model {
         gu.companion_text_ink(&self.grid_text, square[0] + 3.0, square[1] + 1.0, 0, super::thor_map::MAP_INK);
     }
 
-    fn zoom_controls(
+    /// The tools plate (or Done, while drawing), the zoom factor, and the sheet when it is open.
+    fn map_chrome(
         &mut self,
         gu: &mut GameUi,
+        layout: &thor_logic::ScreenLayout,
         placed: &thor_logic::MapLayout,
         span: f32,
-        show_label: bool,
         note_y: f32,
     ) {
-        // Retail zoom is a factor of the whole map (fit = ×1, closest = ×4), not a raw pixel span.
-        self.chip_hit(gu, placed.zoom[0], "−", Kind::Zoom(-1), false);
-        self.chip_hit(gu, placed.zoom[1], "+", Kind::Zoom(1), false);
-        let map = placed.map;
-        // The factor is the light chip beside − and +. The empty-map message stays in the picture.
-        if show_label && placed.level[2] > 1.0 {
-            let label = format!("×{:.1}", 512.0 / span.max(1.0));
+        if self.draw_on {
+            let label = fit_label(gu, thor_logic::DRAW_DONE, (placed.done[2] - 8.0).max(1.0));
+            self.key_face(gu, placed.done, &label, Kind::MapDraw, YELLOW);
+        } else if !self.map_tools {
+            self.key_face(gu, placed.tools, "", Kind::MapTools, WHITE);
+            paint_gear(gu, placed.tools);
+        }
+        if let Some(label) = thor_logic::zoom_caption(span) {
             light_chip(gu, placed.level, &label);
         }
-        for (i, r) in placed.filters.iter().enumerate() {
-            let on = self.filters & (1 << i) != 0;
-            self.chip_hit(gu, *r, FILTERS[i], Kind::Filter(i as u8), on);
+        if self.map_tools {
+            self.draw_map_tools(gu, layout);
         }
-        self.key_face(gu, placed.names, "Names", Kind::MapNames, if self.show_names { YELLOW } else { GREY });
-        self.key_face(gu, placed.pins, "Pins", Kind::MapPins, if self.pins_open { YELLOW } else { GREY });
-        if placed.draw[2] >= 1.0 {
-            self.key_face(gu, placed.draw, "Draw", Kind::MapDraw, if self.draw_on { YELLOW } else { GREY });
-        }
-        if placed.clear[2] >= 1.0 {
-            self.key_face(gu, placed.clear, "Clear", Kind::MapClear, WHITE);
-        }
-        let on = thor_logic::auto_scan_every(self.auto_scan).is_some();
-        let label = thor_logic::auto_scan_label(self.auto_scan);
-        self.key_face(gu, placed.scan, &label, Kind::AutoScan, if on { YELLOW } else { GREY });
         if self.scan_note.is_some() {
+            let map = placed.map;
             let text = fit_label(gu, thor_logic::AUTO_SCAN_WARNING, map[2] - 8.0);
             let y = note_y.max(map[1] + 2.0);
             gu.rect(map[0], y - 2.0, map[2], 20.0, [0.0, 0.0, 0.0, 0.7]);
             gu.companion_text(&text, map[0] + 4.0, y, 0, YELLOW);
+        }
+    }
+
+    /// Opaque card over the map. A tap on the dimmed map closes it; a tap on the card does not.
+    fn draw_map_tools(&mut self, gu: &mut GameUi, layout: &thor_logic::ScreenLayout) {
+        let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
+        gu.rect(0.0, 0.0, lw, lh, [0.0, 0.0, 0.0, 0.35]);
+        self.hits.push(([0.0, 0.0, lw, lh], Kind::MapToolsClose));
+        let tools = thor_logic::map_tools(layout);
+        paint_sheet_shell(gu, tools.card);
+        self.hits.push((tools.card, Kind::MapToolsGrab));
+        let title_y = tools.close[1] + (tools.close[3] - 16.0).max(0.0) * 0.5;
+        gu.companion_text("Map", tools.card[0] + thor_logic::SHEET_RADIUS + 4.0, title_y, 0, WHITE);
+        let close = fit_label(gu, "Close", (tools.close[2] - 8.0).max(1.0));
+        self.key_face(gu, tools.close, &close, Kind::MapToolsClose, WHITE);
+        self.chip_hit(gu, tools.zoom[0], "−", Kind::Zoom(-1), false);
+        self.chip_hit(gu, tools.zoom[1], "+", Kind::Zoom(1), false);
+        for (i, r) in tools.filters.iter().enumerate() {
+            let on = self.filters & (1 << i) != 0;
+            let label = fit_label(gu, FILTERS[i], (r[2] - 8.0).max(1.0));
+            self.chip_hit(gu, *r, &label, Kind::Filter(i as u8), on);
+        }
+        let on = thor_logic::auto_scan_every(self.auto_scan).is_some();
+        let scan = fit_label(gu, &thor_logic::auto_scan_label(self.auto_scan), (tools.scan[2] - 8.0).max(1.0));
+        self.key_face(gu, tools.scan, &scan, Kind::AutoScan, if on { YELLOW } else { GREY });
+        let faces = [
+            (tools.names, "Names", Kind::MapNames, if self.show_names { YELLOW } else { GREY }),
+            (tools.pins, "Pins", Kind::MapPins, if self.pins_open { YELLOW } else { GREY }),
+            (tools.draw, "Draw", Kind::MapDraw, if self.draw_on { YELLOW } else { GREY }),
+            (tools.clear, "Clear", Kind::MapClear, WHITE),
+        ];
+        for (r, text, kind, ink) in faces {
+            let label = fit_label(gu, text, (r[2] - 8.0).max(1.0));
+            self.key_face(gu, r, &label, kind, ink);
         }
     }
 
@@ -11136,6 +11218,23 @@ fn paint_menu_mark(gu: &mut GameUi, r: [f32; 4]) {
     gu.rect(x, cy + gap, w, h, NAV_INK);
 }
 
+/// A small gear on the tools plate, in the same ink as the bar's own marks.
+fn paint_gear(gu: &mut GameUi, r: [f32; 4]) {
+    let cx = r[0] + r[2] * 0.5;
+    let cy = r[1] + r[3] * 0.5;
+    let s = (r[3].min(r[2]) * 0.16).max(2.0);
+    let hole = [0.10, 0.12, 0.18, 1.0];
+    gu.rect(cx - s * 0.85, cy - s * 0.85, s * 1.7, s * 1.7, NAV_INK);
+    gu.rect(cx - s * 0.32, cy - s * 0.32, s * 0.64, s * 0.64, hole);
+    let tw = s * 0.46;
+    let th = s * 0.85;
+    let reach = s * 1.35;
+    gu.rect(cx - tw * 0.5, cy - reach - th * 0.15, tw, th, NAV_INK);
+    gu.rect(cx - tw * 0.5, cy + reach - th * 0.85, tw, th, NAV_INK);
+    gu.rect(cx - reach - th * 0.15, cy - tw * 0.5, th, tw, NAV_INK);
+    gu.rect(cx + reach - th * 0.85, cy - tw * 0.5, th, tw, NAV_INK);
+}
+
 fn paint_grid(gu: &mut GameUi, r: [f32; 4]) {
     let s = (r[3] * 0.16).max(2.0);
     let gap = s * 0.45;
@@ -11212,6 +11311,8 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::MapPins => 46 << 16,
         Wid::MapDraw => 47 << 16,
         Wid::MapClear => 48 << 16,
+        Wid::MapTools => 66 << 16,
+        Wid::MapToolsClose => 67 << 16,
         Wid::Map => 4 << 16,
         Wid::Gear(s) => 5 << 16 | s as u64,
         Wid::Status => 6 << 16,
@@ -11276,6 +11377,8 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::MapPins => Kind::MapPins,
         Wid::MapDraw => Kind::MapDraw,
         Wid::MapClear => Kind::MapClear,
+        Wid::MapTools => Kind::MapTools,
+        Wid::MapToolsClose => Kind::MapToolsClose,
         Wid::Gear(s) => Kind::Gear(s),
         Wid::Sort => Kind::Sort,
         Wid::Pack => Kind::Pack,
@@ -14154,23 +14257,37 @@ mod tests {
     }
 
     #[test]
-    fn a_second_tap_on_pins_closes_the_list_below_the_button() {
-        let sl = thor_logic::screen_layout([400, 320], 1.0);
-        let placed = thor_logic::map_layout(&sl);
+    fn pins_closes_the_tools_sheet_and_a_second_tap_closes_the_list() {
         let mut m = Model::new();
         m.tab = 0;
+        m.map_tools = true;
         let mut span = 1.0;
         m.act(Kind::MapPins, None, &mut span);
         assert!(m.pins_open);
-        let ceiling = m.current_nav(&sl).pill[1];
-        let panel = crate::client::thor_map::pin_panel_rect(placed.map, placed.stack + 4.0, ceiling);
-        assert!(
-            panel[1] + 0.5 >= placed.pins[1] + placed.pins[3],
-            "the list starts under the Pins button: {panel:?} vs {:?}",
-            placed.pins
-        );
+        assert!(!m.map_tools, "the tools sheet closes before the list opens");
         m.act(Kind::MapPins, None, &mut span);
         assert!(!m.pins_open, "the second tap closes the list");
+    }
+
+    #[test]
+    fn back_closes_the_map_tools_sheet_and_treasure_waits() {
+        let mut m = Model::new();
+        m.tab = 0;
+        m.map_tools = true;
+        assert!(m.pool_blocked(None), "an open tools sheet holds the treasure switch");
+        assert!(m.system_back(None), "Android Back closes the tools sheet");
+        assert!(!m.map_tools);
+        m.map_tools = true;
+        assert!(!m.pad_back(), "pad Back closes the tools sheet and stays on the companion");
+        assert!(!m.map_tools);
+        let mut span = 512.0;
+        m.act(Kind::MapTools, None, &mut span);
+        assert!(m.map_tools);
+        m.act(Kind::MapDraw, None, &mut span);
+        assert!(m.draw_on);
+        assert!(!m.map_tools, "drawing closes the sheet so the map takes the strokes");
+        m.act(Kind::MapDraw, None, &mut span);
+        assert!(!m.draw_on);
     }
 
     #[test]

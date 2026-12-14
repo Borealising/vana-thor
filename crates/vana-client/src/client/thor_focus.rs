@@ -55,6 +55,10 @@ pub enum Wid {
     MapPins,
     MapDraw,
     MapClear,
+    /// Opens the map tools sheet.
+    MapTools,
+    /// Closes that sheet.
+    MapToolsClose,
     Map,
     Gear(u8),
     Status,
@@ -250,6 +254,10 @@ pub struct FocusIn {
     pub nav_shrunk: bool,
     /// The More sheet covers the page.
     pub nav_sheet: bool,
+    /// The map tools sheet covers the map.
+    pub map_tools: bool,
+    /// Freehand drawing is on, so the tools spot is the Done plate.
+    pub draw_on: bool,
 }
 
 impl Default for FocusIn {
@@ -299,6 +307,8 @@ impl Default for FocusIn {
             nav_n: 5,
             nav_shrunk: false,
             nav_sheet: false,
+            map_tools: false,
+            draw_on: false,
         }
     }
 }
@@ -1035,8 +1045,12 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
     // The same rectangle `draw` uses, shrunk or expanded. Page targets then stop at the pill
     // so the stick can step onto it; a row that draws under the pill is not a focus stop.
     let page_layout = thor_logic::page_for(layout, page.tab, bar.occlude);
+    if page.tab == 0 && page.map_tools {
+        map_tool_widgets(&mut out, layout);
+        return out;
+    }
     match page.tab {
-        0 => map_widgets(&mut out, &page_layout),
+        0 => map_widgets(&mut out, &page_layout, page.draw_on),
         1 => gear_widgets(&mut out, &page_layout, page),
         2 => party_widgets(&mut out, &page_layout, page),
         3 => item_widgets(&mut out, &page_layout, page),
@@ -1136,31 +1150,30 @@ fn camp_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn, sp
     }
 }
 
-fn map_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout) {
-    // Controls are placed on the full panel. `layout` may already stop at the bar, and that
-    // shorter body would shrink the chips away from where they are painted.
+fn map_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, draw_on: bool) {
+    // Plates are placed on the full panel. `layout` may already stop at the bar.
     let full = ScreenLayout { body: [0.0, 0.0, layout.size[0] as f32, layout.size[1] as f32], ..*layout };
     let m = thor_logic::map_layout(&full);
-    push(out, Wid::Zoom(0), m.zoom[0]);
-    push(out, Wid::Zoom(1), m.zoom[1]);
-    for (i, r) in m.filters.iter().enumerate() {
+    if draw_on {
+        push(out, Wid::MapDraw, m.done);
+    } else {
+        push(out, Wid::MapTools, m.tools);
+    }
+}
+
+fn map_tool_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout) {
+    let s = thor_logic::map_tools(layout);
+    push(out, Wid::Zoom(0), s.zoom[0]);
+    push(out, Wid::Zoom(1), s.zoom[1]);
+    for (i, r) in s.filters.iter().enumerate() {
         push(out, Wid::Filter(i as u8), *r);
     }
-    push(out, Wid::MapNames, m.names);
-    push(out, Wid::MapPins, m.pins);
-    if m.draw[2] >= 1.0 {
-        push(out, Wid::MapDraw, m.draw);
-    }
-    if m.clear[2] >= 1.0 {
-        push(out, Wid::MapClear, m.clear);
-    }
-    push(out, Wid::AutoScan, m.scan);
-    let stack = m.names[1].max(m.scan[1]) + m.names[3];
-    let top = stack + layout.gap;
-    let bot = layout.body[1] + layout.body[3];
-    if bot > top + 8.0 {
-        push(out, Wid::Map, [m.map[0], top, m.map[2], bot - top]);
-    }
+    push(out, Wid::AutoScan, s.scan);
+    push(out, Wid::MapNames, s.names);
+    push(out, Wid::MapPins, s.pins);
+    push(out, Wid::MapDraw, s.draw);
+    push(out, Wid::MapClear, s.clear);
+    push(out, Wid::MapToolsClose, s.close);
 }
 
 fn gear_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
@@ -1469,6 +1482,33 @@ mod tests {
                 assert!(connected(&ws), "sheet graph {px:?} d={density}");
                 assert!(ws.iter().any(|w| w.id == Wid::NavClose));
             }
+        }
+    }
+
+    #[test]
+    fn the_map_tools_button_and_the_open_sheet_are_focusable() {
+        for (px, density) in [([1240u32, 1080], 2.0), ([1080u32, 1920], 2.0), ([800u32, 480], 2.0)] {
+            let layout = thor_logic::screen_layout(px, density);
+            let page = FocusIn::default();
+            let ws = widgets(&layout, &page);
+            assert!(ws.iter().any(|w| w.id == Wid::MapTools), "tools button {px:?}");
+            assert!(connected(&ws), "map graph {px:?}");
+            let open = FocusIn { map_tools: true, ..FocusIn::default() };
+            let sheet = widgets(&layout, &open);
+            assert!(sheet.iter().any(|w| w.id == Wid::MapToolsClose));
+            assert!(sheet.iter().any(|w| matches!(w.id, Wid::Zoom(_))));
+            assert!(sheet.iter().any(|w| w.id == Wid::Filter(0)));
+            assert!(sheet.iter().any(|w| w.id == Wid::AutoScan));
+            assert!(sheet.iter().any(|w| w.id == Wid::MapNames));
+            assert!(sheet.iter().any(|w| w.id == Wid::MapPins));
+            assert!(sheet.iter().any(|w| w.id == Wid::MapDraw));
+            assert!(sheet.iter().any(|w| w.id == Wid::MapClear));
+            assert!(!sheet.iter().any(|w| w.id == Wid::MapTools), "the button is the sheet");
+            assert!(connected(&sheet), "sheet graph {px:?}");
+            let drawing = FocusIn { draw_on: true, ..FocusIn::default() };
+            let done = widgets(&layout, &drawing);
+            assert!(done.iter().any(|w| w.id == Wid::MapDraw), "Done plate {px:?}");
+            assert!(!done.iter().any(|w| w.id == Wid::MapTools));
         }
     }
 

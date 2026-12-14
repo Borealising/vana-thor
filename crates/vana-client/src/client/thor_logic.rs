@@ -234,81 +234,136 @@ pub const LEGEND_ROW_H: f32 = crate::client::thor_map::CHIP_H;
 pub const LEGEND_COL_W: f32 = 2.0 * GLYPH + 4.0;
 
 /// The letter row across the top of `map` and the number column down its left edge.
-/// The picture still fills `map`. Controls sit below the row and to the right of the column.
+/// The picture still fills `map`. The tools button sits below the row; the zoom readout sits clear of the column.
 pub fn legend_gutters(map: [f32; 4]) -> ([f32; 4], [f32; 4]) {
     let top_h = LEGEND_ROW_H.min(map[3].max(0.0));
     let left_w = LEGEND_COL_W.min(map[2].max(0.0));
     ([map[0], map[1], map[2], top_h], [map[0], map[1], left_w, map[3]])
 }
 
-/// Map controls and the rectangle the map picture fills.
+/// The plate drawn in the tools-button spot while freehand drawing is on.
+pub const DRAW_DONE: &str = "Drawing - Done";
+
+/// The map picture, the tools button, and the zoom readout. The other controls live on [`map_tools`].
 #[derive(Clone, Copy, Debug)]
 pub struct MapLayout {
-    pub zoom: [[f32; 4]; 2],
-    /// The zoom factor, a light chip beside − and +. Not a button.
+    /// Tools button. Top-right of the picture, below the letter row and clear of the number column.
+    pub tools: [f32; 4],
+    /// [`DRAW_DONE`], same corner, wider so the words fit. Drawn instead of `tools` while drawing.
+    pub done: [f32; 4],
+    /// Zoom factor. A bottom corner, above the nav pill, clear of the number column. Not a button.
     pub level: [f32; 4],
-    pub filters: [[f32; 4]; 4],
-    /// Names on or off, beside the filters.
-    pub names: [f32; 4],
-    /// The pins list, beside Names.
-    pub pins: [f32; 4],
-    /// Freehand lines on or off, and the button that clears them.
-    pub draw: [f32; 4],
-    pub clear: [f32; 4],
-    /// Auto Wide Scan (Off / 15 s / 20 s, cycling): two targets wide, after the filters.
-    pub scan: [f32; 4],
     pub map: [f32; 4],
-    /// Bottom of the control stack. The pins list starts under this, clear of the Pins button.
-    pub stack: f32,
 }
 
-pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
-    let t = layout.target;
-    let g = layout.gap.max(2.0);
-    let body = layout.body;
-    // The picture is the whole page. The letter row and the number column stay clear, and the
-    // controls float inside that, still stopping above the bar. On a tall panel the chips keep
-    // their thumb size and only move by the gutter.
-    let map = body;
-    let m = g.max(4.0);
-    let avail = (body[2] - m * 2.0 - LEGEND_COL_W).max(8.0);
+/// Top of the floating bar, from the same metrics [`nav_geom`] uses.
+fn bar_top(layout: &ScreenLayout) -> f32 {
     let (margin, mut bar_h) = nav_metrics(layout);
     let lh = layout.size[1] as f32;
     if bar_h + margin > lh {
         bar_h = (lh - margin).max(8.0);
     }
-    let bar_top = (lh - margin - bar_h).max(body[1] + 8.0);
-    let top = body[1] + m + LEGEND_ROW_H;
-    let bottom = (bar_top - 2.0).max(top + 8.0);
-    let room = (bottom - top).max(8.0);
-    // Four rows. Shrink so the last one ends above the bar, and never wider than the panel.
-    let mut cell = ((room - 3.0 * g) / 4.0).clamp(8.0, t);
-    if top + 4.0 * cell + 3.0 * g > bottom + 0.5 {
-        cell = ((room - 3.0 * g) / 4.0).max(4.0);
+    (lh - margin - bar_h).max(layout.body[1] + 8.0)
+}
+
+pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
+    let t = layout.target.max(8.0);
+    let g = layout.gap.max(2.0);
+    let map = layout.body;
+    let m = g.max(4.0);
+    let top_edge = map[1] + LEGEND_ROW_H;
+    let pill = bar_top(layout);
+    let room_w = (map[2] - LEGEND_COL_W - m * 2.0).max(8.0);
+    let room_h = (pill - 2.0 - top_edge - m).max(8.0);
+    let cell = t.min(room_w).min(room_h).max(8.0);
+    let tools_x = (map[0] + map[2] - m - cell).max(map[0] + LEGEND_COL_W + m);
+    let tools_y = top_edge + m.min((pill - 2.0 - top_edge - cell).max(0.0));
+    let tools_w = cell.min((map[0] + map[2] - tools_x).max(8.0));
+    let tools = [tools_x, tools_y, tools_w, cell];
+    // Anchored to the tools button's right edge, growing left, still clear of the number column.
+    let done_w = (label_width(DRAW_DONE) + 16.0).min(room_w).max(tools_w);
+    let done_x = (tools_x + tools_w - done_w).max(map[0] + LEGEND_COL_W + m);
+    let done_w = (tools_x + tools_w - done_x).max(8.0);
+    let done = [done_x, tools_y, done_w, cell];
+    // "×4.0" is the widest factor the client shows.
+    let level_h = 16.0_f32.min(cell).max(12.0);
+    let level_w = (label_width("×4.0") + 12.0).min(room_w).max(28.0);
+    let level_x = map[0] + m + LEGEND_COL_W;
+    let level_y = (pill - 2.0 - level_h).max(top_edge + m);
+    let level = [level_x, level_y, level_w.min((map[0] + map[2] - level_x - m).max(8.0)), level_h];
+    MapLayout { tools, done, level, map }
+}
+
+/// The corner readout. `None` at ×1.0, where the picture already fits the panel.
+pub fn zoom_caption(span: f32) -> Option<String> {
+    let factor = 512.0 / span.max(1.0);
+    let shown = (factor * 10.0).round() / 10.0;
+    if (shown - 1.0).abs() < 0.001 { None } else { Some(format!("×{shown:.1}")) }
+}
+
+/// Zoom, filters, Scan, Names, Pins, Draw and Clear, on one card over the map.
+#[derive(Clone, Copy, Debug)]
+pub struct MapTools {
+    pub card: [f32; 4],
+    pub close: [f32; 4],
+    pub zoom: [[f32; 4]; 2],
+    pub filters: [[f32; 4]; 4],
+    pub scan: [f32; 4],
+    pub names: [f32; 4],
+    pub pins: [f32; 4],
+    pub draw: [f32; 4],
+    pub clear: [f32; 4],
+}
+
+/// Five rows (title, zoom, filters, Scan, Names) centred above the nav pill, so the map stays visible around the card.
+pub fn map_tools(layout: &ScreenLayout) -> MapTools {
+    let t = layout.target.max(8.0);
+    let g = layout.gap.max(2.0);
+    let (margin, _) = nav_metrics(layout);
+    let lw = layout.size[0] as f32;
+    let pill = bar_top(layout);
+    let left = margin;
+    let top = margin.max(layout.body[1]);
+    let avail_w = (lw - margin * 2.0).max(8.0);
+    let avail_h = (pill - top).max(8.0);
+    // Title, zoom, filters, Scan, Names. A gap between each, plus padding above and below.
+    let n_rows = 5.0;
+    let n_gaps = 6.0;
+    let mut cell = ((avail_h - n_gaps * g) / n_rows).clamp(8.0, t);
+    if n_rows * cell + n_gaps * g > avail_h + 0.5 {
+        cell = ((avail_h - n_gaps * g) / n_rows).max(4.0);
     }
-    let x0 = body[0] + m + LEGEND_COL_W;
-    let mut y = top;
-    let zoom = [[x0, y, cell, cell], [x0 + cell + g, y, cell, cell]];
-    let level_x = x0 + 2.0 * (cell + g);
-    let level_w = (cell * 2.2).min((x0 + avail - level_x).max(cell * 0.6));
-    let level = [level_x, y, level_w, cell];
+    let pad = g;
+    let inner_max = (avail_w - pad * 2.0).max(8.0);
+    let mut chip_w = ((inner_max - 3.0 * g) / 4.0).clamp(4.0, (cell * 1.8).max(8.0));
+    let card_w = (4.0 * chip_w + 3.0 * g + pad * 2.0).min(avail_w).max(8.0);
+    chip_w = ((card_w - pad * 2.0 - 3.0 * g) / 4.0).max(4.0);
+    let card_h = (n_rows * cell + n_gaps * g).min(avail_h);
+    cell = ((card_h - n_gaps * g) / n_rows).max(4.0);
+    let card_x = left + ((avail_w - card_w) * 0.5).max(0.0);
+    let card_y = top + ((avail_h - card_h) * 0.5).max(0.0);
+    let card = [card_x, card_y, card_w, card_h];
+    let close_w = cell.min((card_w * 0.42).max(8.0));
+    let close = [(card_x + card_w - pad - close_w).max(card_x), card_y + g, close_w.min(card_w), cell];
+    let x0 = card_x + pad;
+    let mut y = card_y + g + cell + g;
+    let zw = cell.min(chip_w);
+    let zoom = [[x0, y, zw, cell], [x0 + zw + g, y, zw, cell]];
     y += cell + g;
-    let fit = ((avail - 3.0 * g) / 4.0).max(4.0);
-    let chip_w = fit.min(cell * 1.8);
     let mut filters = [[0.0; 4]; 4];
     for i in 0..4 {
         filters[i] = [x0 + i as f32 * (chip_w + g), y, chip_w, cell];
     }
     y += cell + g;
-    let scan = [x0, y, (cell * 2.6).min(avail), cell];
+    let inner = (4.0 * chip_w + 3.0 * g).max(chip_w);
+    let scan_w = (chip_w * 2.6 + g).min(inner).max(chip_w);
+    let scan = [x0, y, scan_w, cell];
     y += cell + g;
-    let bw = fit.min(cell);
-    let names = [x0, y, bw, cell];
-    let pins = [x0 + (bw + g), y, bw, cell];
-    let draw = [x0 + 2.0 * (bw + g), y, bw, cell];
-    let clear = [x0 + 3.0 * (bw + g), y, bw, cell];
-    let stack = y + cell;
-    MapLayout { zoom, level, filters, names, pins, draw, clear, scan, map, stack }
+    let names = [x0, y, chip_w, cell];
+    let pins = [x0 + chip_w + g, y, chip_w, cell];
+    let draw = [x0 + 2.0 * (chip_w + g), y, chip_w, cell];
+    let clear = [x0 + 3.0 * (chip_w + g), y, chip_w, cell];
+    MapTools { card, close, zoom, filters, scan, names, pins, draw, clear }
 }
 
 /// How many tabs the floating bar holds. A sixth visible pin is refused.
@@ -1913,6 +1968,8 @@ pub enum BackLayer {
     Picker,
     /// The map pins list.
     Pins,
+    /// The map tools sheet, over the map.
+    MapTools,
     /// Loot Rules, over the treasure pool.
     Rules,
     /// A map dot or pin card.
@@ -1933,6 +1990,7 @@ pub struct BackLayers {
     pub card: bool,
     pub picker: bool,
     pub pins: bool,
+    pub maptools: bool,
     pub rules: bool,
     pub popup: bool,
     pub chip: bool,
@@ -1948,6 +2006,7 @@ impl BackLayers {
             card: false,
             picker: false,
             pins: false,
+            maptools: false,
             rules: false,
             popup: false,
             chip: false,
@@ -1968,6 +2027,8 @@ impl BackLayers {
             Some(BackLayer::Picker)
         } else if self.pins {
             Some(BackLayer::Pins)
+        } else if self.maptools {
+            Some(BackLayer::MapTools)
         } else if self.rules {
             Some(BackLayer::Rules)
         } else if self.popup {
@@ -1992,6 +2053,7 @@ impl BackLayers {
             BackLayer::Card => next.card = false,
             BackLayer::Picker => next.picker = false,
             BackLayer::Pins => next.pins = false,
+            BackLayer::MapTools => next.maptools = false,
             BackLayer::Rules => next.rules = false,
             BackLayer::Popup => next.popup = false,
             BackLayer::Chip => next.chip = false,
@@ -2307,21 +2369,16 @@ fn seat_labels(
     out
 }
 
-/// Legend strips, top-left map controls, and the floating bar. A label treats these as already taken,
-/// so a name does not sit on a letter, a number, a button, or the bar.
+/// Legend strips, the tools button, the zoom readout, and the floating bar. A label treats these as
+/// already taken, so a name does not sit on a letter, a number, the tools plate, the factor, or the bar.
+/// The old control stack is not reserved: those buttons live on the tools sheet.
 pub fn map_label_blocks(map: &MapLayout, bar: [f32; 4]) -> Vec<[f32; 4]> {
-    let mut out = Vec::with_capacity(14);
+    let mut out = Vec::with_capacity(5);
     let (top, left) = legend_gutters(map.map);
     out.push(top);
     out.push(left);
-    out.extend_from_slice(&map.zoom);
+    out.push(map.tools);
     out.push(map.level);
-    out.extend_from_slice(&map.filters);
-    out.push(map.scan);
-    out.push(map.names);
-    out.push(map.pins);
-    out.push(map.draw);
-    out.push(map.clear);
     out.push(bar);
     out
 }
@@ -2705,6 +2762,7 @@ mod tests {
             (BackLayers { card: true, ..BackLayers::none() }, BackLayer::Card),
             (BackLayers { picker: true, ..BackLayers::none() }, BackLayer::Picker),
             (BackLayers { pins: true, ..BackLayers::none() }, BackLayer::Pins),
+            (BackLayers { maptools: true, ..BackLayers::none() }, BackLayer::MapTools),
             (BackLayers { rules: true, ..BackLayers::none() }, BackLayer::Rules),
             (BackLayers { popup: true, ..BackLayers::none() }, BackLayer::Popup),
             (BackLayers { chip: true, ..BackLayers::none() }, BackLayer::Chip),
@@ -2935,29 +2993,18 @@ mod tests {
                         0 => {
                             let m = map_layout(&l);
                             assert!((m.map[2] - l.body[2]).abs() < 0.6, "the map is the full width {m:?}");
-                            for r in m
-                                .zoom
-                                .iter()
-                                .chain(std::iter::once(&m.level))
-                                .chain(m.filters.iter())
-                                .chain([&m.names, &m.pins, &m.draw, &m.clear, &m.scan])
-                            {
-                                if r[2] < 1.0 {
-                                    continue;
-                                }
-                                assert!(inside_panel(*r, &l), "map control {r:?}");
-                                assert!(
-                                    r[1] + r[3] <= bar.pill[1] + 0.6,
-                                    "map control overlaps the bar {r:?} pill {:?}",
-                                    bar.pill
-                                );
-                                // A short panel shrinks the stack so four rows still fit. A tall one keeps a thumb.
-                                if l.size[1] as f32 >= t * 6.0 {
-                                    assert!(r[3] + 0.6 >= t, "map control {r:?}");
-                                }
-                                rects.push(*r);
+                            // The tools button is a thumb target. The readout is text, so it stays short.
+                            assert!(inside_panel(m.tools, &l), "tools {m:?}");
+                            assert!(m.tools[1] + m.tools[3] <= bar.pill[1] + 0.6, "tools meets the bar");
+                            if l.size[1] as f32 >= t * 6.0 {
+                                assert!(m.tools[2] + 0.6 >= t && m.tools[3] + 0.6 >= t, "tools {m:?}");
                             }
+                            rects.push(m.tools);
+                            assert!(inside_panel(m.level, &l) && m.level[1] + m.level[3] <= bar.pill[1] + 0.6);
                             assert!(inside_panel(m.map, &l), "map picture outside {px:?}");
+                            let sheet = map_tools(&l);
+                            assert!(inside_panel(sheet.card, &l), "tools sheet {sheet:?}");
+                            assert!(sheet.card[1] + sheet.card[3] <= bar.pill[1] + 0.6, "sheet meets the bar");
                         }
                         2 => {
                             let n = 6;
@@ -3629,51 +3676,58 @@ mod tests {
     }
 
     #[test]
-    fn map_label_blocks_are_the_controls_and_the_bar() {
+    fn map_label_blocks_are_the_tools_button_the_readout_and_the_bar() {
         let layout = screen_layout([1240, 1080], 2.0);
         let map = map_layout(&layout);
         let bar = [10.0, 400.0, 200.0, 48.0];
         let blocks = map_label_blocks(&map, bar);
         let (top, left) = legend_gutters(map.map);
         assert!(blocks.contains(&top) && blocks.contains(&left));
-        assert!(blocks.contains(&map.zoom[0]) && blocks.contains(&map.zoom[1]));
+        assert!(blocks.contains(&map.tools));
         assert!(blocks.contains(&map.level));
-        assert!(blocks.contains(&map.filters[0]) && blocks.contains(&map.filters[3]));
-        assert!(blocks.contains(&map.scan));
-        assert!(blocks.contains(&map.names));
-        assert!(blocks.contains(&map.pins));
-        assert!(blocks.contains(&map.draw));
-        assert!(blocks.contains(&map.clear));
         assert!(blocks.contains(&bar));
         assert!(!blocks.contains(&map.map));
+        assert!(!blocks.contains(&map.done), "the drawing plate is only reserved while it is drawn");
+    }
+
+    #[test]
+    fn map_labels_no_longer_avoid_the_old_control_corner() {
+        let l = screen_layout([1240, 1080], 2.0);
+        let m = map_layout(&l);
+        let bar = nav_geom(&l, &DEFAULT_NAV_PINS, 5, false, 0).pill;
+        let blocks = map_label_blocks(&m, bar);
+        let margin = l.gap.max(2.0).max(4.0);
+        // Where − / + and the filters used to sit: just under the letter row, just right of the numbers.
+        let old = [l.body[0] + margin + LEGEND_COL_W + 2.0, l.body[1] + margin + LEGEND_ROW_H + 2.0, 24.0, 12.0];
+        assert!(blocks.iter().all(|b| !strict_overlap(*b, old)), "the old corner is still reserved {old:?}");
+        let h = 12.0;
+        let dot = (old[0] - 12.0, old[1] + h, 1.0, old[2]);
+        let mut occupied = blocks;
+        let at = place_labels_into(&[dot], h, &mut occupied, m.map, None);
+        assert_eq!(at[0], Some((old[0], old[1])), "a name can sit where the controls were");
     }
 
     fn strict_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
         a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
     }
 
-    fn map_controls(m: &MapLayout) -> [[f32; 4]; 12] {
-        [
-            m.zoom[0],
-            m.zoom[1],
-            m.level,
-            m.filters[0],
-            m.filters[1],
-            m.filters[2],
-            m.filters[3],
-            m.scan,
-            m.names,
-            m.pins,
-            m.draw,
-            m.clear,
-        ]
+    fn map_plates(m: &MapLayout) -> [[f32; 4]; 3] {
+        [m.tools, m.done, m.level]
+    }
+
+    fn sheet_controls(s: &MapTools) -> Vec<[f32; 4]> {
+        let mut v = vec![s.close, s.zoom[0], s.zoom[1], s.scan, s.names, s.pins, s.draw, s.clear];
+        v.extend_from_slice(&s.filters);
+        v
     }
 
     #[test]
-    fn legend_gutters_stay_clear_of_the_controls() {
-        for (px, density) in [([1240u32, 1080], 2.0), ([800u32, 480], 2.0)] {
+    fn tools_button_and_readout_stay_inside_the_map() {
+        // Landscape, portrait, and a narrow panel.
+        for (px, density) in [([1240u32, 1080], 2.0), ([1080u32, 1920], 2.0), ([800u32, 480], 2.0)] {
             let l = screen_layout(px, density);
             let m = map_layout(&l);
+            let pill = nav_geom(&l, &DEFAULT_NAV_PINS, 5, false, 0).pill;
             let (top, left) = legend_gutters(m.map);
             assert!((top[3] - LEGEND_ROW_H).abs() < 0.01, "letter row {top:?}");
             assert!((left[2] - LEGEND_COL_W).abs() < 0.01, "number column {left:?}");
@@ -3681,21 +3735,49 @@ mod tests {
                 (m.map[2] - l.body[2]).abs() < 0.01 && (m.map[3] - l.body[3]).abs() < 0.01,
                 "the picture is the page"
             );
-            for r in map_controls(&m) {
-                assert!(!strict_overlap(r, top), "control {r:?} meets the letter row on {px:?}");
-                assert!(!strict_overlap(r, left), "control {r:?} meets the number column on {px:?}");
+            for r in map_plates(&m) {
+                assert!(fully_inside(r, m.map), "plate {r:?} leaves the map on {px:?}");
+                assert!(!strict_overlap(r, top), "plate {r:?} meets the letter row on {px:?}");
+                assert!(!strict_overlap(r, left), "plate {r:?} meets the number column on {px:?}");
+                assert!(!strict_overlap(r, pill), "plate {r:?} meets the nav pill on {px:?}");
             }
+            assert!(m.tools[0] + m.tools[2] > m.map[0] + m.map[2] * 0.5, "tools stays in the right half");
+            assert!(m.level[1] > m.map[1] + m.map[3] * 0.5, "the readout stays in the lower half");
         }
-        // The Thor's bottom screen keeps a thumb-sized hit and only slides by the gutter.
         let l = screen_layout([1240, 1080], 2.0);
         let m = map_layout(&l);
-        let margin = l.gap.max(2.0).max(4.0);
-        assert!((m.zoom[0][2] - l.target).abs() < 0.01, "zoom width {}", m.zoom[0][2]);
-        assert!((m.zoom[0][3] - l.target).abs() < 0.01, "zoom height {}", m.zoom[0][3]);
-        assert!((m.filters[0][3] - l.target).abs() < 0.01, "filter height");
-        assert!((m.names[2] - l.target).abs() < 0.01, "name width {}", m.names[2]);
-        assert!((m.zoom[0][0] - (l.body[0] + margin + LEGEND_COL_W)).abs() < 0.01);
-        assert!((m.zoom[0][1] - (l.body[1] + margin + LEGEND_ROW_H)).abs() < 0.01);
+        assert!((m.tools[2] - l.target).abs() < 0.01, "tools width {}", m.tools[2]);
+        assert!((m.tools[3] - l.target).abs() < 0.01, "tools height {}", m.tools[3]);
+        assert!(m.level[3] + 1.0 < l.target, "the readout is not a button");
+    }
+
+    #[test]
+    fn the_tools_sheet_fits_on_landscape_portrait_and_narrow() {
+        for (px, density) in [([1240u32, 1080], 2.0), ([1080u32, 1920], 2.0), ([800u32, 480], 2.0)] {
+            let l = screen_layout(px, density);
+            let pill = nav_geom(&l, &DEFAULT_NAV_PINS, 5, false, 0).pill;
+            let s = map_tools(&l);
+            assert!(fully_inside(s.card, [0.0, 0.0, l.size[0] as f32, l.size[1] as f32]), "card {s:?} on {px:?}");
+            assert!(s.card[1] + s.card[3] <= pill[1] + 0.6, "card meets the pill on {px:?}");
+            assert!(s.card[2] + 8.0 < l.size[0] as f32 || l.size[0] < 400, "the map shows beside the card on {px:?}");
+            let controls = sheet_controls(&s);
+            for r in &controls {
+                assert!(fully_inside(*r, s.card), "control {r:?} leaves the card on {px:?}");
+                assert!(r[2] > 4.0 && r[3] > 4.0, "control clipped {r:?}");
+            }
+            for i in 0..controls.len() {
+                for j in (i + 1)..controls.len() {
+                    assert!(!strict_overlap(controls[i], controls[j]), "{:?} covers {:?} on {px:?}", controls[i], controls[j]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_caption_hides_at_one() {
+        assert_eq!(zoom_caption(512.0), None);
+        assert_eq!(zoom_caption(256.0).as_deref(), Some("×2.0"));
+        assert_eq!(zoom_caption(128.0).as_deref(), Some("×4.0"));
     }
 
     #[test]
@@ -3726,8 +3808,8 @@ mod tests {
                 for j in (i + 1)..chips.len() {
                     assert!(!strict_overlap(chips[i], chips[j]), "{:?} covers {:?} on {px:?}", chips[i], chips[j]);
                 }
-                for c in map_controls(&m) {
-                    assert!(!strict_overlap(chips[i], c), "label {:?} meets control {c:?} on {px:?}", chips[i]);
+                for c in map_plates(&m) {
+                    assert!(!strict_overlap(chips[i], c), "label {:?} meets plate {c:?} on {px:?}", chips[i]);
                 }
             }
             let mut letter_x = Vec::new();

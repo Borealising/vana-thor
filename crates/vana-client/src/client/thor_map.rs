@@ -384,7 +384,7 @@ pub fn assign_kinds(dots: &[DotSeen], picked: &[usize], slots: &mut Vec<KindSlot
     }
 }
 
-/// Where the current-square text sits: the top-right of the map, clear of the zoom factor at the top-left.
+/// Where the current-square text sits: the top-right of the map, in the letter row. The tools button is below that row.
 pub fn square_at(area: [f32; 4], text_w: f32) -> [f32; 2] {
     [(area[0] + area[2] - text_w - 6.0).max(area[0] + 2.0), area[1] + 2.0]
 }
