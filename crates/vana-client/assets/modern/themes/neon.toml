@@ -1,0 +1,50 @@
+# Deep navy glass, cyan and violet neon edges, glowing gauges.
+base = "Bronze"
+
+[palette]
+charcoal = "#03050b"
+surface = "#0d1528"
+bronze = "#2f5d8f"
+gold = "#8ff3ff"
+focus = "#3ec5ff"
+hp = "#ff4d74"
+mp = "#3aa8ff"
+tp = "#ffc23d"
+text = "#e9f2ff"
+muted = "#8394b8"
+accent = "#36e2ff"
+accent2 = "#b34dff"
+glow = "#2fd6ff"
+panel_top = "#121d38"
+panel_bottom = "#05080f"
+alert = "#ff3d6a"
+valid = "#2affc6"
+invalid = "#ff3d6a"
+cast = "#c78bff"
+experience = "#ffd56a"
+experience_capped = "#7fb8ff"
+badge_text = "#03050b"
+phrase = "#8fd8ff"
+timer_long = "#2affc6"
+timer_mid = "#ffe14d"
+timer_short = "#ff9a3d"
+timer_end = "#ff3d6a"
+scan_player = "#5cc8ff"
+scan_npc = "#4dffb0"
+scan_monster = "#ff4d7a"
+minimap_self = "#ff4fd8"
+minimap_target = "#ff3d6a"
+cursor_box = "#36e2ff"
+net_good = "#2affc6"
+net_fair = "#ffd24d"
+pointer_far = "#ff4d74"
+
+[style]
+frame = "neon"
+rows = "neon"
+controls = "neon"
+gauges = "neon"
+radius = 10.0
+glow = 1.0
+border = 1.0
+anim = 1.0

@@ -628,7 +628,7 @@ function ui.skin.sprite(name, path) end
 ---@param colour {r, g, b, a}|false 
 function ui.skin.colour(name, colour) end
 
---- Changes a modern window frame (window_normal, window_focused, window_inactive, window_alert, window_tooltip): path, a PNG laid out as the pack's frame (a square of the frame's size, corners its corner inset, transparent inside; edges tile from the middle), and top / bottom, the interior's colours (any not given stay the pack's). false gives it back. Applies in the pack border style (Settings). Needs ui.native.
+--- Changes a modern window frame (window_normal, window_focused, window_inactive, window_alert, window_tooltip): path, a PNG laid out as the pack's frame (a square of the frame's size, corners its corner inset, transparent inside; edges tile from the middle), and top / bottom, the interior's colours (any not given stay the pack's). false gives it back. Drawn as given whatever the theme's frame style. Needs ui.native.
 ---@param name string 
 ---@param frame {path: string?, top: table?, bottom: table?}|false 
 function ui.skin.frame(name, frame) end

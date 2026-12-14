@@ -707,6 +707,11 @@ pub(super) fn run_unfiltered(w: &mut World, line: &str, mode: Mode) {
         w.upscale_debug = Some(line.split_whitespace().nth(1).and_then(|a| a.parse().ok()).unwrap_or(u32::MAX));
         return;
     }
+    // Ours (not retail; the modern layout editor): /uiedit turns it on or off.
+    if first.eq_ignore_ascii_case("/uiedit") && w.modern {
+        w.ui_edit = !w.ui_edit;
+        return;
+    }
     // Ours (not retail; the modern UI's mode presets): /uimodes opens or closes their editor.
     if first.eq_ignore_ascii_case("/uimodes") && w.modern {
         w.uimodes_open = !w.uimodes_open;

@@ -168,9 +168,7 @@ fn history_rows(
 fn search_box(ui: &mut Ui, m: &super::Modern) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(LIST_W), 30.0), Sense::click());
     let face = if resp.hovered() { "controls/input_focused" } else { "controls/input_normal" };
-    if let Some(s) = m.art.sprite(face).or_else(|| m.art.sprite("controls/input_focused")) {
-        ui.painter().add(super::paint::nine_slice(&s, r, (r.height() / s.size.y).min(1.0), Color32::WHITE));
-    }
+    super::chrome::nine(ui.painter(), m, face, r, super::chrome::Scale::Fit(r.height()), Color32::WHITE);
     if let Some(s) = m.art.sprite("controls/search") {
         ui.painter().add(super::paint::image(&s, pos2(r.min.x + 8.0, r.center().y - 9.0), 18.0, Color32::WHITE));
     }

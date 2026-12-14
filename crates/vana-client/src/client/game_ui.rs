@@ -320,6 +320,12 @@ pub struct GameUi {
     batch: UiBatch,
     /// The modern frame for the retail windows (made on first use; None inside when the pack has none).
     modern_frame: Option<Option<crate::render::ui::ModernFrame>>,
+    /// The theme the modern skin is made from (config `modern_theme`), and the modern layer's read of it that it was
+    /// made from (Modern::theme_read: an edit on disk reads it again).
+    skin_theme: String,
+    skin_read: u64,
+    /// A Retro theme's window style: the game windows wear it while Modern is on.
+    retro_style: Option<usize>,
     skin_on: bool,
     /// UI pixels per modern (egui) point: the retail windows' modern frame is drawn at the panels' size.
     pub modern_scale: f32,
@@ -471,6 +477,9 @@ impl GameUi {
             views: Vec::new(),
             batch: UiBatch::default(),
             modern_frame: None,
+            skin_theme: crate::config::DEFAULT_THEME.into(),
+            skin_read: 0,
+            retro_style: None,
             skin_on: false,
             modern_scale: 1.0,
             ttf_text: false,
@@ -1661,6 +1670,25 @@ impl GameUi {
         }
     }
 
+    /// Window style `k`'s art (its file's, whatever style the game windows use) and the hand's: the modern layer's
+    /// Retro chrome.
+    pub fn retro_art(&self, k: usize) -> Option<super::modern::RetroSource<'_>> {
+        let f = self.data.styles.get(k)?;
+        Some(super::modern::RetroSource {
+            lib: f.libs.first()?,
+            images: &f.images,
+            anc: self.data.lobby.lib("anc     anc_s"),
+            anc_images: &self.data.lobby.images,
+        })
+    }
+
+    /// The window style in the world: the classic UI's Config choice (`config`, 0x12); with Modern on, the theme's (a
+    /// Retro theme's, else the first). The two UIs never share it.
+    pub fn world_style(&mut self, config: usize) {
+        let k = if self.skin_on { self.retro_style.unwrap_or(0) } else { config };
+        self.set_style(k);
+    }
+
     /// Back to the lobby: the startup images return. Retail's lobby draws from its menu files, which no style
     /// touches; ours share one image table with the game's windows.
     pub fn reset_style(&mut self) {
@@ -1971,13 +1999,42 @@ impl GameUi {
         self.batch.set_depth(depth);
     }
 
-    /// While Modern is on the retail windows' frames are the modern UI's (made and uploaded once).
+    /// The theme the modern skin follows; a new one is made at the next `modern_skin`.
+    pub fn skin_theme(&mut self, name: &str) {
+        if self.skin_theme != name {
+            self.skin_theme = name.to_string();
+            self.modern_frame = None;
+            self.modern_skin(self.skin_on);
+        }
+    }
+
+    /// The modern layer read its theme again (`read`, Modern::theme_read; a file edited on disk): the skin is made
+    /// again from it.
+    pub fn skin_reread(&mut self, read: u64) {
+        if std::mem::replace(&mut self.skin_read, read) != read && self.modern_frame.is_some() {
+            self.modern_frame = None;
+            self.modern_skin(self.skin_on);
+        }
+    }
+
+    /// While Modern is on the retail windows' frames are the modern UI's by its theme (made and uploaded once per
+    /// theme): the theme's frame, or the game's under a theme drawn with it (Retro).
     pub fn modern_skin(&mut self, on: bool) {
         if on && self.modern_frame.is_none() {
-            let f = super::modern::frame_image("window_normal").map(|fi| {
-                self.image("modern frame", fi.size[0] as u32, fi.size[1] as u32, fi.rgba);
+            let tex = format!("modern frame {}", self.skin_theme);
+            let skin = super::modern::skin_of(&self.skin_theme);
+            self.retro_style = match &skin {
+                Some(super::modern::Skin::Game(k)) => Some(*k),
+                _ => None,
+            };
+            let fi = match skin {
+                Some(super::modern::Skin::Frame(fi)) => Some(fi),
+                _ => None,
+            };
+            let f = fi.map(|fi| {
+                self.image(&tex, fi.size[0] as u32, fi.size[1] as u32, fi.rgba);
                 crate::render::ui::ModernFrame {
-                    texture: "modern frame".into(),
+                    texture: tex.clone(),
                     corner_uv: fi.corner_uv,
                     corner: MODERN_CORNER,
                     top: fi.top,

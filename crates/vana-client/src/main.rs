@@ -665,6 +665,12 @@ enum Cmd {
         /// The panels, the menu and an edge window in a border style: pack, hairline, gilt, corners, shadow.
         #[arg(long)]
         borders: Option<String>,
+        /// A theme by name (Bronze, Neon, or one in the themes folder).
+        #[arg(long)]
+        theme: Option<String>,
+        /// The layout editor over the panels.
+        #[arg(long)]
+        edit: bool,
         /// The windows' background opacity (config modern_opacity).
         #[arg(long, default_value_t = 0.85)]
         opacity: f32,
@@ -698,6 +704,10 @@ enum Cmd {
         /// Title rows with long notes: the Commands window on long target names, a target with a long name.
         #[arg(long)]
         titles: bool,
+        /// Edge windows held by the top edge under the top bar (one open, one folded), and tab groups of them held by
+        /// the left and the right edges.
+        #[arg(long)]
+        top_edge: bool,
     },
     /// Disassemble a zone's event scripts (event DAT), with dialogue text inlined.
     EventDump {
@@ -1548,6 +1558,8 @@ fn main() -> Result<()> {
             font_strong,
             rows,
             borders,
+            theme,
+            edit,
             opacity,
             kit,
             alliance,
@@ -1555,6 +1567,7 @@ fn main() -> Result<()> {
             favs,
             modes,
             titles,
+            top_edge,
             settings,
             gm,
             controller,
@@ -1573,6 +1586,8 @@ fn main() -> Result<()> {
                     list,
                     rows,
                     borders,
+                    theme,
+                    edit,
                     opacity,
                     kit,
                     alliance,
@@ -1580,6 +1595,7 @@ fn main() -> Result<()> {
                     favs,
                     modes,
                     titles,
+                    top_edge,
                     settings,
                     gm,
                     controller,

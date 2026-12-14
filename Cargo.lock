@@ -4646,6 +4646,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sevenz-rust2",
+ "skrifa",
  "socket2",
  "texpresso",
  "tokio",

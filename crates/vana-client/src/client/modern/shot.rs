@@ -496,29 +496,10 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
         mail: None,
         gm_reply: false,
     };
-    super::topbar::draw(m, ctx, &top);
-    let (mut changed, mut chat_font) = (false, opts.chat_font);
-    let mut p = Panels {
-        m,
-        ctx,
-        gu: None,
-        layout,
-        vis: Default::default(),
-        changed: &mut changed,
-        chat_font: &mut chat_font,
-        battle_in_all: &mut true,
-        condense: &mut true,
-        chat_hidden: &mut Vec::new(),
-        folded: &mut Default::default(),
-        scan_kinds: &mut 7,
-        this: Default::default(),
-        rooms: Default::default(),
-        retail: Default::default(),
-        focus: Some("target"),
-        hidden: Vec::new(),
-        placed: Default::default(),
-        opacity: Default::default(),
-    };
+    let mut ps = super::PanelState { chat_font: opts.chat_font, ..Default::default() };
+    let mut p = Panels::new(m, ctx, None, layout, &mut ps);
+    p.focus = Some("target");
+    super::topbar::draw(&mut p, &top);
     // The chat window first, as the layer draws it: the location panel sits on it.
     let wh = [0x80, 0x80, 0x80, 0x80];
     let lines = vec![
@@ -701,6 +682,19 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
     if opts.titles {
         titles_sample(&mut p);
     }
+    if opts.top_edge {
+        p.layout.insert("regime".into(), super::Place { x: 0.3, edge: 1, ..Default::default() });
+        p.layout.insert("widescan".into(), super::Place { x: 0.55, edge: 1, ..Default::default() });
+        super::extras::edge_sample(&mut p, "regime", "Training", false);
+        super::extras::edge_sample(&mut p, "widescan", "Wide Scan", true);
+        // Tab groups of edge windows held by the left and the right edges.
+        for (host, tab, x) in [("timers_recasts", "timers_buffs", 0.0), ("minimap", "timers_debuffs", -0.001)] {
+            p.layout.insert(host.into(), super::Place { x, y: 0.3, ..Default::default() });
+            p.layout.insert(tab.into(), super::Place { tab: Some(host.into()), ..Default::default() });
+            super::extras::edge_sample(&mut p, host, host, false);
+            super::extras::edge_sample(&mut p, tab, tab, false);
+        }
+    }
     if opts.list {
         list_sample(&mut p);
     }
@@ -758,6 +752,10 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
     }
     if opts.rows.is_some() || opts.borders.is_some() {
         menu_sample(&mut p);
+    }
+    if opts.edit {
+        p.editing = true;
+        super::edit::draw(&mut p, &mut true, &mut Default::default(), super::modes::Mode::Exploration, &[], &[], &[]);
     }
     *m.rects.borrow_mut() = std::mem::take(&mut p.this);
     if opts.borders.is_some() {
@@ -817,6 +815,10 @@ pub struct Opts {
     pub rows: Option<String>,
     /// A window border style by name (borders.rs): the panels, the menu and an edge window drawn in it.
     pub borders: Option<String>,
+    /// A theme by name.
+    pub theme: Option<String>,
+    /// The layout editor over the panels.
+    pub edit: bool,
     /// The windows' background opacity.
     pub opacity: f32,
     /// A panel of the kit's controls.
@@ -839,6 +841,8 @@ pub struct Opts {
     pub alliance: bool,
     /// Title rows with long notes.
     pub titles: bool,
+    /// Edge windows on the top edge under the top bar, and tab groups of them held by the side edges.
+    pub top_edge: bool,
 }
 
 pub fn shot(width: u32, height: u32, scale: u32, backdrop: Option<&Path>, out: &Path, opts: &Opts) -> Result<()> {
@@ -861,7 +865,10 @@ pub fn shot(width: u32, height: u32, scale: u32, backdrop: Option<&Path>, out: &
     let mut warm = ctx.run_ui(egui::RawInput { max_texture_side: side, ..Default::default() }, |_| {});
     let mut deltas: Vec<_> = warm.textures_delta.set.drain().collect();
     warm.textures_delta.clear();
-    let m = Modern::new(&ctx);
+    let mut m = Modern::new(&ctx);
+    if let Some(name) = &opts.theme {
+        m.set_theme(&ctx, name);
+    }
     m.set_opacity(opts.opacity);
     if let Some(name) = &opts.rows {
         m.row_style.set(super::rows::Style::from_name(name).with_context(|| format!("no row style {name}"))?);
@@ -870,7 +877,7 @@ pub fn shot(width: u32, height: u32, scale: u32, backdrop: Option<&Path>, out: &
         m.border_style.set(super::borders::Style::from_name(name).with_context(|| format!("no border style {name}"))?);
     }
     if let Some((r, s)) = &opts.font {
-        super::theme::install_fonts_with(&ctx, Some((std::fs::read(r)?, std::fs::read(s)?)));
+        super::theme::install_fonts_with(&ctx, &m.theme, Some((std::fs::read(r)?, std::fs::read(s)?)));
     }
     let zoom = m.theme.zoom(height as f32, scale);
     ctx.set_zoom_factor(zoom);
@@ -891,6 +898,7 @@ pub fn shot(width: u32, height: u32, scale: u32, backdrop: Option<&Path>, out: &
             max_texture_side: side,
             ..Default::default()
         };
+        m.now.set(frame as f64 * 0.5);
         let mut output = ctx.run_ui(raw, |ui| {
             let ctx = ui.ctx();
             if frame == 0 {

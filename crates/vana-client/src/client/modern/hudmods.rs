@@ -35,6 +35,8 @@ pub(super) fn draw(
     let host = &w.lua;
     let ppp = ctx.pixels_per_point();
     host.set_modern_scale(Some(ppp));
+    // The groups the editor outlines: none while the HUD is hidden.
+    m.hud_groups.borrow_mut().clear();
     if !host.hud_shown() {
         return;
     }
@@ -43,6 +45,7 @@ pub(super) fn draw(
     let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("mod hud top")));
     let pt = |v: f32| v / ppp;
     let mut rects = Vec::new();
+    let mut groups = m.hud_groups.borrow_mut();
     for (mod_id, e) in host.hud_elements() {
         if !e.top && matches!(e.kind, Kind::Text { font: Some(HudFace::Game), .. }) {
             continue;
@@ -59,6 +62,7 @@ pub(super) fn draw(
         let mut painter = if e.top { top.clone() } else { painter.clone() };
         painter.multiply_opacity(host.window_opacity(&w.window_opacity, &key) * fade);
         let Some(r) = element(m, ctx, gu, w, &painter, &e, at, ppp) else { continue };
+        groups.entry(key).and_modify(|g| *g = g.union(r)).or_insert(r);
         if e.top {
             continue;
         }
@@ -243,7 +247,7 @@ fn element(
             if *me && img.marker {
                 let facing = w.net.me.lock().map_or(0.0, |m| super::super::event::rad_of(m.dir));
                 let p = r.center() + vec2((w.pos.x * s - mx) * z, (-w.pos.z * s - my) * z);
-                super::extras::arrow_in(&clipped, p, facing, 11.0, super::extras::ME);
+                super::extras::arrow_in(&clipped, p, facing, 11.0, super::extras::me(m));
             }
             r
         }

@@ -53,9 +53,7 @@ impl Modern {
                 _ if hover.is_some_and(|h| rect.contains(h)) => "controls/button_hover",
                 _ => "controls/button_normal",
             };
-            if let Some(s) = self.art.sprite(face) {
-                p.add(paint::nine_slice(&s, rect, 0.5, Color32::WHITE));
-            }
+            super::chrome::nine(&p, self, face, rect, super::chrome::Scale::Fixed(0.5), Color32::WHITE);
             let c = if !on {
                 self.theme.color("muted")
             } else if *lit {
@@ -110,9 +108,14 @@ impl Modern {
                 self.theme.color("muted"),
             );
             let on = v.focus == i && !v.busy;
-            if let Some(s) = self.art.sprite(if on { "controls/input_focused" } else { "controls/input_normal" }) {
-                p.add(paint::nine_slice(&s, r.expand2(vec2(2.0, 3.0)), 0.5, Color32::WHITE));
-            }
+            super::chrome::nine(
+                &p,
+                self,
+                if on { "controls/input_focused" } else { "controls/input_normal" },
+                r.expand2(vec2(2.0, 3.0)),
+                super::chrome::Scale::Fixed(0.5),
+                Color32::WHITE,
+            );
             let at = pos2(r.min.x + 6.0, r.center().y);
             if text.is_empty() && !on && !hint.is_empty() {
                 p.text(at, Align2::LEFT_CENTER, *hint, font.clone(), self.theme.color("muted"));
@@ -138,8 +141,20 @@ impl Modern {
             let lit = v.focus == at && !v.busy;
             let side = size * 1.1;
             let bx = egui::Rect::from_min_size(pos2(cr.min.x, cr.center().y - side / 2.0), vec2(side, side));
-            if let Some(s) = self.art.sprite(if onv { "controls/checkbox_on" } else { "controls/checkbox_off" }) {
-                p.add(paint::image(&s, bx.min, side, if v.busy { Color32::from_gray(120) } else { Color32::WHITE }));
+            let sprite = if onv { "controls/checkbox_on" } else { "controls/checkbox_off" };
+            let tint = if v.busy { Color32::from_gray(120) } else { Color32::WHITE };
+            // The pack's box art, or the theme's field with a tick.
+            if self.theme.look.controls == super::theme::Chrome::Pack || self.art.overridden(sprite) {
+                if let Some(s) = self.art.sprite(sprite) {
+                    p.add(paint::image(&s, bx.min, side, tint));
+                }
+            } else {
+                super::chrome::nine(&p, self, "controls/input_normal", bx, super::chrome::Scale::Fit(side), tint);
+                if onv {
+                    let (c, k) = (self.theme.color("gold"), side / 16.0);
+                    let tick = [pos2(4.0, 8.5), pos2(7.0, 11.5), pos2(12.5, 5.0)].map(|q| bx.min + q.to_vec2() * k);
+                    p.line(tick.to_vec(), egui::Stroke::new(2.0 * k.max(0.8), c));
+                }
             }
             p.text(
                 pos2(bx.max.x + 6.0, bx.center().y),
@@ -159,9 +174,7 @@ impl Modern {
                 _ if hover.is_some_and(|h| r.contains(h)) => "controls/button_hover",
                 _ => "controls/button_normal",
             };
-            if let Some(s) = self.art.sprite(face) {
-                p.add(paint::nine_slice(&s, r, 0.5, Color32::WHITE));
-            }
+            super::chrome::nine(&p, self, face, r, super::chrome::Scale::Fixed(0.5), Color32::WHITE);
             let c = if v.busy || !enabled {
                 self.theme.color("muted")
             } else if on {
@@ -239,9 +252,7 @@ impl Modern {
             _ if hover.is_some_and(|h| r.contains(h)) => "controls/button_hover",
             _ => "controls/button_normal",
         };
-        if let Some(s) = self.art.sprite(face) {
-            p.add(paint::nine_slice(&s, r, 0.5, Color32::WHITE));
-        }
+        super::chrome::nine(p, self, face, r, super::chrome::Scale::Fixed(0.5), Color32::WHITE);
         let c = if !enabled {
             self.theme.color("muted")
         } else if on {
@@ -309,9 +320,14 @@ impl Modern {
         for (i, (r, text)) in v.fields.iter().enumerate() {
             let r = pt(*r);
             let on = v.focus == i && !v.busy;
-            if let Some(s) = self.art.sprite(if on { "controls/input_focused" } else { "controls/input_normal" }) {
-                p.add(paint::nine_slice(&s, r.expand2(vec2(2.0, 3.0)), 0.5, Color32::WHITE));
-            }
+            super::chrome::nine(
+                &p,
+                self,
+                if on { "controls/input_focused" } else { "controls/input_normal" },
+                r.expand2(vec2(2.0, 3.0)),
+                super::chrome::Scale::Fixed(0.5),
+                Color32::WHITE,
+            );
             let g = p.layout_no_wrap(text.clone(), FontId::proportional(size), self.theme.color("text"));
             let at = pos2(r.min.x + 6.0, r.center().y - g.size().y / 2.0);
             let end = at.x + g.size().x;
@@ -508,7 +524,9 @@ impl Modern {
             egui::Rect::from_min_max(pos2(screen.min.x - 24.0, cy - h / 2.0), pos2(screen.max.x + 24.0, cy + h / 2.0));
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("modern help bar")));
         p.add(super::borders::window(self, "window_normal", r));
-        let c = super::chat::colour(colour);
+        // Retail's white or yellow line as the theme's text or gold.
+        let rc = super::chat::colour(colour);
+        let c = self.theme.color(if rc.r() == rc.g() && rc.g() == rc.b() { "text" } else { "gold" });
         p.text(pos2(screen.center().x, cy + 1.0), Align2::CENTER_CENTER, text, FontId::proportional(size), c);
         p.text(
             pos2(ver.0 / (k * ui_k.0), r.min.y - 3.0),
@@ -608,9 +626,14 @@ impl Modern {
         let cy = (ok[1] + ok[3] / 2.0) / (k * ui_k.1);
         let b = egui::Rect::from_center_size(pos2(r.center().x, cy.min(r.max.y - bh / 2.0 - 5.0)), vec2(bw, bh));
         let hover = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|h| b.contains(h));
-        if let Some(s) = self.art.sprite(if hover { "controls/button_hover" } else { "controls/button_selected" }) {
-            p.add(paint::nine_slice(&s, b, 0.5, Color32::WHITE));
-        }
+        super::chrome::nine(
+            &p,
+            self,
+            if hover { "controls/button_hover" } else { "controls/button_selected" },
+            b,
+            super::chrome::Scale::Fixed(0.5),
+            Color32::WHITE,
+        );
         p.text(
             b.center(),
             Align2::CENTER_CENTER,
@@ -624,29 +647,11 @@ impl Modern {
     /// The select (or delete) screen: what the mouse did, for SelectUi::pointer.
     pub fn select_screen(&mut self, ctx: &Context, gu: &GameUi, window: [u32; 2], scale: u32, v: &View) -> Pointer {
         self.zoom_to(ctx, window, scale);
+        self.follow_retail(ctx, gu);
         let mut layout = Default::default();
-        let (mut changed, mut font) = (false, 15.0);
-        let mut p = Panels {
-            m: self,
-            ctx,
-            gu: Some(gu),
-            layout: &mut layout,
-            vis: Default::default(),
-            changed: &mut changed,
-            chat_font: &mut font,
-            battle_in_all: &mut true,
-            condense: &mut true,
-            chat_hidden: &mut Vec::new(),
-            folded: &mut Default::default(),
-            scan_kinds: &mut 7,
-            this: Default::default(),
-            rooms: Default::default(),
-            retail: Default::default(),
-            focus: Some("select"),
-            hidden: Vec::new(),
-            placed: Default::default(),
-            opacity: Default::default(),
-        };
+        let mut ps = super::PanelState::default();
+        let mut p = Panels::new(self, ctx, Some(gu), &mut layout, &mut ps);
+        p.focus = Some("select");
         let mut out = Pointer::default();
         list_panel(&mut p, gu, v, &mut out);
         windows(&mut p, gu, v, &mut out);
@@ -665,30 +670,12 @@ impl Modern {
         c: &Page,
     ) -> creator::Pointer {
         self.zoom_to(ctx, window, scale);
+        self.follow_retail(ctx, gu);
         let mut layout = Default::default();
-        let (mut changed, mut font) = (false, 15.0);
         let focus = if c.ok.is_some() || c.confirm.is_some() { "creator prompt" } else { "creator" };
-        let mut p = Panels {
-            m: self,
-            ctx,
-            gu: Some(gu),
-            layout: &mut layout,
-            vis: Default::default(),
-            changed: &mut changed,
-            chat_font: &mut font,
-            battle_in_all: &mut true,
-            condense: &mut true,
-            chat_hidden: &mut Vec::new(),
-            folded: &mut Default::default(),
-            scan_kinds: &mut 7,
-            this: Default::default(),
-            rooms: Default::default(),
-            retail: Default::default(),
-            focus: Some(focus),
-            hidden: Vec::new(),
-            placed: Default::default(),
-            opacity: Default::default(),
-        };
+        let mut ps = super::PanelState::default();
+        let mut p = Panels::new(self, ctx, Some(gu), &mut layout, &mut ps);
+        p.focus = Some(focus);
         let mut out = creator::Pointer::default();
         creator_panel(&mut p, gu, c, &mut out);
         creator_prompts(&mut p, gu, c, &mut out);
@@ -711,29 +698,11 @@ impl Modern {
         sw: f32,
     ) -> Out {
         self.zoom_to(ctx, window, scale);
+        self.follow_retail(ctx, gu);
         let mut layout = Default::default();
-        let (mut changed, mut font) = (false, 15.0);
-        let mut p = Panels {
-            m: self,
-            ctx,
-            gu: Some(gu),
-            layout: &mut layout,
-            vis: Default::default(),
-            changed: &mut changed,
-            chat_font: &mut font,
-            battle_in_all: &mut true,
-            condense: &mut true,
-            chat_hidden: &mut Vec::new(),
-            folded: &mut Default::default(),
-            scan_kinds: &mut 7,
-            this: Default::default(),
-            rooms: Default::default(),
-            retail: Default::default(),
-            focus: Some("lobby config"),
-            hidden: Vec::new(),
-            placed: Default::default(),
-            opacity: Default::default(),
-        };
+        let mut ps = super::PanelState::default();
+        let mut p = Panels::new(self, ctx, Some(gu), &mut layout, &mut ps);
+        p.focus = Some("lobby config");
         let out = super::config::lobby(&mut p, c, v, s, sw);
         *p.m.rects.borrow_mut() = std::mem::take(&mut p.this);
         out
@@ -782,9 +751,7 @@ fn step_rows(gu: &GameUi, step: usize) -> Vec<String> {
 fn field(ui: &mut Ui, m: &Modern, text: &str, empty: &str, caret: Option<usize>) {
     let (r, _) = ui.allocate_exact_size(vec2(W - 14.0, 30.0), Sense::hover());
     let face = if caret.is_some() { "controls/input_focused" } else { "controls/input_normal" };
-    if let Some(s) = m.art.sprite(face) {
-        ui.painter().add(paint::nine_slice(&s, r, (r.height() / s.size.y).min(1.0), Color32::WHITE));
-    }
+    super::chrome::nine(ui.painter(), m, face, r, super::chrome::Scale::Fit(r.height()), Color32::WHITE);
     let font = FontId::proportional(m.theme.ui);
     let at = pos2(r.min.x + 12.0, r.center().y);
     if text.is_empty() {
@@ -972,9 +939,7 @@ fn creator_prompts(p: &mut Panels, gu: &GameUi, c: &Page, out: &mut creator::Poi
                     } else {
                         "controls/button_normal"
                     };
-                    if let Some(s) = m.art.sprite(face) {
-                        ui.painter().add(paint::nine_slice(&s, r, 0.5, Color32::WHITE));
-                    }
+                    super::chrome::nine(ui.painter(), m, face, r, super::chrome::Scale::Fixed(0.5), Color32::WHITE);
                     let label = caption(if child { 1 } else { 2 }, d);
                     ui.painter().text(
                         r.center(),
@@ -1212,9 +1177,14 @@ fn windows(p: &mut Panels, gu: &GameUi, v: &View, out: &mut Pointer) {
             ui.label(egui::RichText::new(&v.help).size(m.theme.small).color(m.theme.color("muted")));
             ui.add_space(6.0);
             let (r, _) = ui.allocate_exact_size(vec2(400.0, 30.0), Sense::hover());
-            if let Some(s) = m.art.sprite("controls/input_focused") {
-                ui.painter().add(paint::nine_slice(&s, r, (r.height() / s.size.y).min(1.0), Color32::WHITE));
-            }
+            super::chrome::nine(
+                ui.painter(),
+                m,
+                "controls/input_focused",
+                r,
+                super::chrome::Scale::Fit(r.height()),
+                Color32::WHITE,
+            );
             let shown = if blink { format!("{name}|") } else { name.clone() };
             ui.painter().text(
                 pos2(r.min.x + 12.0, r.center().y),

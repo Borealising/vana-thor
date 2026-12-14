@@ -2129,6 +2129,11 @@ impl Host {
         hud::tip(self)
     }
 
+    /// Each running mod's id and description (its mod.toml's), for the layout editor.
+    pub(in crate::client) fn descriptions(&self) -> Vec<(String, String)> {
+        self.vms.iter().map(|vm| (vm.manifest.id.clone(), vm.manifest.description.clone())).collect()
+    }
+
     /// Whether a mod hid a native HUD piece (ui.native.hide).
     pub(in crate::client) fn hides(&self, piece: &str) -> bool {
         self.info.borrow().hidden.get(piece).is_some_and(|m| !m.is_empty())
@@ -4866,6 +4871,16 @@ impl Host {
             }
         }
         out
+    }
+
+    /// Every window of the running mods as the modern UI keys it ("mod:MOD:WINDOW"), open or not.
+    pub(in crate::client) fn window_keys(&self) -> std::collections::HashSet<String> {
+        let running = self.vms.iter().filter(|v| v.suspended.is_none());
+        running
+            .flat_map(|vm| {
+                vm.st.borrow().windows.iter().map(|w| format!("mod:{}:{}", vm.manifest.id, w.id)).collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// The open windows `keep` takes (copied: the caller draws them while it changes the world).
