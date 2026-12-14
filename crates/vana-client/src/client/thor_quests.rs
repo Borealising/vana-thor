@@ -323,11 +323,7 @@ fn cop_done(seen: &Seen, id: u16) -> bool {
 }
 
 fn is_current(seen: &Seen, rec: &Record) -> bool {
-    if rec.mission {
-        mission_current(seen, rec.log, rec.id)
-    } else {
-        quest_bits(seen, rec.log, rec.id).0
-    }
+    if rec.mission { mission_current(seen, rec.log, rec.id) } else { quest_bits(seen, rec.log, rec.id).0 }
 }
 
 fn is_done(seen: &Seen, rec: &Record) -> bool {
@@ -357,22 +353,48 @@ fn eval_atom(atom: Atom, seen: &Seen, rec: &Record) -> Tri {
     let done = if rec.mission { is_done(seen, rec) } else { done_bit && !cur };
     match atom {
         Atom::Avail => {
-            if cur || done_bit { Tri::No } else { Tri::Yes }
+            if cur || done_bit {
+                Tri::No
+            } else {
+                Tri::Yes
+            }
         }
         Atom::Current => {
-            if done { Tri::No } else if cur { Tri::Yes } else { Tri::No }
+            if done {
+                Tri::No
+            } else if cur {
+                Tri::Yes
+            } else {
+                Tri::No
+            }
         }
         Atom::Done => {
-            if done { Tri::Yes } else { Tri::No }
+            if done {
+                Tri::Yes
+            } else {
+                Tri::No
+            }
         }
         Atom::Key(id) => {
-            if has_key(seen, id) { Tri::Yes } else { Tri::No }
+            if has_key(seen, id) {
+                Tri::Yes
+            } else {
+                Tri::No
+            }
         }
         Atom::NoKey(id) => {
-            if has_key(seen, id) { Tri::No } else { Tri::Yes }
+            if has_key(seen, id) {
+                Tri::No
+            } else {
+                Tri::Yes
+            }
         }
         Atom::Item(id, n) => {
-            if item_count(seen, id) >= n { Tri::Yes } else { Tri::No }
+            if item_count(seen, id) >= n {
+                Tri::Yes
+            } else {
+                Tri::No
+            }
         }
         Atom::Var => Tri::Unknown,
     }
@@ -434,9 +456,8 @@ fn marks(rec: &Record, seen: &Seen) -> Vec<Mark> {
     let states: Vec<Tri> = rec.steps.iter().map(|s| eval_gate(&s.gate, seen, rec)).collect();
     // A later step ticks earlier ones only when the client can see a key or an item on that later
     // step. A bare "current" or "missing key" must not jump past a char var.
-    let specific = states.iter().enumerate().rev().find(|&(i, state)| {
-        matches!(state, Tri::Yes) && met_need(&rec.steps[i].gate)
-    });
+    let specific =
+        states.iter().enumerate().rev().find(|&(i, state)| matches!(state, Tri::Yes) && met_need(&rec.steps[i].gate));
     let found = if let Some((i, _)) = specific {
         Some((i, false))
     } else {
@@ -619,13 +640,7 @@ pub fn parse(text: &str) -> Result<Book, String> {
                     && !name.is_empty()
                     && step.npcs.len() < MAX_NPCS
                 {
-                    step.npcs.push(Npc {
-                        zone,
-                        x,
-                        z,
-                        name: field(name, 80),
-                        place: field(place, 80),
-                    });
+                    step.npcs.push(Npc { zone, x, z, name: field(name, 80), place: field(place, 80) });
                 }
             }
             Some("I") if cur.is_some() => {
@@ -638,11 +653,7 @@ pub fn parse(text: &str) -> Result<Book, String> {
                     && !name.is_empty()
                     && step.items.len() < MAX_NEEDS
                 {
-                    step.items.push(ItemNeed {
-                        count: count.max(1),
-                        trade: role == "trade",
-                        name: field(name, 80),
-                    });
+                    step.items.push(ItemNeed { count: count.max(1), trade: role == "trade", name: field(name, 80) });
                 }
             }
             Some("K") if cur.is_some() => {
@@ -784,7 +795,13 @@ pub fn detail_rows(
     let marked = marks(rec, seen);
     for (i, step) in rec.steps.iter().enumerate() {
         let mark = marked.get(i).copied().unwrap_or(Mark { ticked: false, current: false, progress: false });
-        let tone = if mark.ticked { 2 } else if mark.current { 1 } else { 0 };
+        let tone = if mark.ticked {
+            2
+        } else if mark.current {
+            1
+        } else {
+            0
+        };
         rows.push(ViewRow { text: step_text(step, mark), tone, act: RowAct::None });
         for npc in &step.npcs {
             let mut text = format!("  {}  {}", npc.name, npc.place);
@@ -951,7 +968,10 @@ pub struct Pin {
 }
 
 pub fn pin_path() -> PathBuf {
-    crate::config::config_path().parent().map(|p| p.join("thor-quest-pin.txt")).unwrap_or_else(|| PathBuf::from("thor-quest-pin.txt"))
+    crate::config::config_path()
+        .parent()
+        .map(|p| p.join("thor-quest-pin.txt"))
+        .unwrap_or_else(|| PathBuf::from("thor-quest-pin.txt"))
 }
 
 pub fn load_pin(path: &Path) -> Option<Pin> {
@@ -1040,7 +1060,11 @@ fn source_of(path: &Path) -> Option<Source> {
     if !meta.is_file() || meta.len() > MAX_BYTES {
         return None;
     }
-    Some(Source { path: path.to_path_buf(), modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), len: meta.len() })
+    Some(Source {
+        path: path.to_path_buf(),
+        modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        len: meta.len(),
+    })
 }
 
 fn same_file(a: &Source, b: &Source) -> bool {
@@ -1261,9 +1285,12 @@ fn same_zone(book: &Book, seen: &Seen, pin: Pin, zone: u16) -> bool {
         return false;
     };
     let marked = marks(rec, seen);
-    marked.iter().enumerate().find(|(_, m)| m.current).and_then(|(i, _)| rec.steps.get(i)).is_some_and(|s| {
-        s.npcs.iter().any(|n| n.zone == zone && (n.x != 0.0 || n.z != 0.0))
-    })
+    marked
+        .iter()
+        .enumerate()
+        .find(|(_, m)| m.current)
+        .and_then(|(i, _)| rec.steps.get(i))
+        .is_some_and(|s| s.npcs.iter().any(|n| n.zone == zone && (n.x != 0.0 || n.z != 0.0)))
 }
 
 pub fn with_line(f: impl FnOnce(&str)) {

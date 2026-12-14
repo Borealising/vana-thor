@@ -6,16 +6,8 @@
 use crate::dat::msgfmt::VanaParts;
 
 /// Weekday 0 is Firesday, matching `VanaParts::weekday` and group 0x10.
-pub const DAYS: [&str; 8] = [
-    "Firesday",
-    "Earthsday",
-    "Watersday",
-    "Windsday",
-    "Iceday",
-    "Lightningday",
-    "Lightsday",
-    "Darksday",
-];
+pub const DAYS: [&str; 8] =
+    ["Firesday", "Earthsday", "Watersday", "Windsday", "Iceday", "Lightningday", "Lightsday", "Darksday"];
 
 /// The element's name, Firesday first (the same order as the day's orb).
 pub const ELEMENTS: [&str; 8] = ["Fire", "Earth", "Water", "Wind", "Ice", "Lightning", "Light", "Dark"];
@@ -328,7 +320,8 @@ pub fn lines(now: &Now) -> Vec<Line> {
 
 /// Local hour and minute. Seconds are dropped so the tab does not redraw every second.
 pub fn local_hm() -> (i32, i32) {
-    let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let unix =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     crate::dat::msgfmt::earth_parts(unix).map(|p| (p[3], p[4])).unwrap_or((0, 0))
 }
 

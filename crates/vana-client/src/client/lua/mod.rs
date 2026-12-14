@@ -4691,12 +4691,14 @@ impl Host {
             Err(_) => (false, None),
         };
         let result = (|| {
-            let targs = args.iter().map(|j| api::to_lua(&vm.lua, j)).collect::<mlua::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+            let targs = args
+                .iter()
+                .map(|j| api::to_lua(&vm.lua, j))
+                .collect::<mlua::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?;
             func.call::<mlua::MultiValue>(mlua::MultiValue::from_vec(targs)).map_err(|e| e.to_string())
         })();
-        if armed
-            && let Ok(mut s) = vm.st.try_borrow_mut()
-        {
+        if armed && let Ok(mut s) = vm.st.try_borrow_mut() {
             s.deadline = prev;
         }
         if lent {

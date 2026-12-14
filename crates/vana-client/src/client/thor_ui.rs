@@ -6863,20 +6863,33 @@ impl Model {
         } else {
             self.kinds.clear();
         }
-        let label_at = thor_logic::place_labels(
-            &labels.iter().map(|(x, y, dist, w, _, _)| (*x, *y, *dist, *w)).collect::<Vec<_>>(),
-            super::thor_map::NM_ROW,
-        );
-        for (i, (_, _, _, _, text, scan)) in labels.iter().enumerate() {
-            if let Some((x, y)) = label_at.get(i).copied().flatten() {
-                nm_chip(gu, text, x, y, *scan);
-            }
-        }
+        // Notable names first, then one name per kind, on one occupied list. A kind with no free
+        // spot is not drawn; its dot was already painted. A free kind keeps its old offset.
+        let bar = self.current_nav(layout).pill;
         if self.show_names {
-            for slot in &self.kinds {
-                let x = slot.at[0] + 8.0;
-                let y = slot.at[1] - 14.0;
-                map_chip(gu, &slot.name, x, y, super::thor_map::label_ink(&slot.name));
+            let line_h = super::thor_map::NM_ROW;
+            let mut occupied = thor_logic::map_label_blocks(&placed, bar);
+            let nm_dots: Vec<(f32, f32, f32, f32)> =
+                labels.iter().map(|(x, y, dist, w, _, _)| (*x, *y, *dist, *w)).collect();
+            let label_at = thor_logic::place_labels_into(&nm_dots, line_h, &mut occupied, area, None);
+            for (i, (_, _, _, _, text, scan)) in labels.iter().enumerate() {
+                if let Some((x, y)) = label_at.get(i).copied().flatten() {
+                    nm_chip(gu, text, x, y, *scan);
+                }
+            }
+            let kind_dots: Vec<(f32, f32, f32, f32)> =
+                self.kinds.iter().map(|slot| (slot.at[0], slot.at[1], slot.dist, gu.text_width(&slot.name))).collect();
+            let kind_at = thor_logic::place_labels_into(
+                &kind_dots,
+                line_h,
+                &mut occupied,
+                area,
+                Some(thor_logic::KIND_LABEL_HOME),
+            );
+            for (slot, at) in self.kinds.iter().zip(&kind_at) {
+                if let Some((x, y)) = *at {
+                    map_chip(gu, &slot.name, x, y, super::thor_map::label_ink(&slot.name));
+                }
             }
         }
         if self.show_habitats {
@@ -6910,7 +6923,7 @@ impl Model {
             let (b, _, _, _) = gu.parts();
             b.set_clip(None);
         }
-        let ceiling = self.current_nav(layout).pill[1];
+        let ceiling = bar[1];
         self.draw_popup(gu, area, ceiling);
         self.zoom_controls(gu, &placed, span, true, note_y);
         self.draw_pin_panel(gu, area, placed.stack + 4.0, ceiling);

@@ -2085,24 +2085,52 @@ fn percent(s: &str) -> String {
     o
 }
 
-#[derive(Clone, Copy)]
-struct Box4 {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
 }
 
-fn overlap(a: Box4, b: Box4) -> bool {
-    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+fn rect_inside(r: [f32; 4], bounds: [f32; 4]) -> bool {
+    r[0] >= bounds[0]
+        && r[1] >= bounds[1]
+        && r[0] + r[2] <= bounds[0] + bounds[2]
+        && r[1] + r[3] <= bounds[1] + bounds[3]
 }
 
 /// Label origins for `(x, y, distance, text width)`. Nearest first. A label that cannot sit
 /// beside, under, or left of its dot without crossing one already placed is skipped (`None`).
 pub fn place_labels(dots: &[(f32, f32, f32, f32)], line_h: f32) -> Vec<Option<(f32, f32)>> {
+    // No map clip: callers that only separate dots still accept a spot left of the origin.
+    seat_labels(dots, line_h, &mut Vec::new(), None, None)
+}
+
+/// Where a kind chip sat before placement: 8px to the right of the dot and 14px up. Tried first,
+/// so a lone name stays. The other spots are the 12px arrow-clearance list.
+pub const KIND_LABEL_HOME: (f32, f32) = (8.0, -14.0);
+
+/// Same spots as [`place_labels`]. Each box that fits is appended to `occupied`, so the next call
+/// sees it. Put the controls and the bar in `occupied`, seat notable names, then kind names: a
+/// notable name keeps the spot. `home` is an extra first offset (kinds use [`KIND_LABEL_HOME`]);
+/// notable names pass `None`. A candidate outside `bounds` is skipped. `None` means no chip;
+/// the dot stays.
+pub fn place_labels_into(
+    dots: &[(f32, f32, f32, f32)],
+    line_h: f32,
+    occupied: &mut Vec<[f32; 4]>,
+    bounds: [f32; 4],
+    home: Option<(f32, f32)>,
+) -> Vec<Option<(f32, f32)>> {
+    seat_labels(dots, line_h, occupied, Some(bounds), home)
+}
+
+fn seat_labels(
+    dots: &[(f32, f32, f32, f32)],
+    line_h: f32,
+    occupied: &mut Vec<[f32; 4]>,
+    bounds: Option<[f32; 4]>,
+    home: Option<(f32, f32)>,
+) -> Vec<Option<(f32, f32)>> {
     let mut order: Vec<usize> = (0..dots.len()).collect();
     order.sort_by(|a, b| dots[*a].2.partial_cmp(&dots[*b].2).unwrap_or(std::cmp::Ordering::Equal));
-    let mut placed: Vec<Box4> = Vec::new();
     let mut out = vec![None; dots.len()];
     for i in order {
         let (x, y, _, w) = dots[i];
@@ -2110,16 +2138,47 @@ pub fn place_labels(dots: &[(f32, f32, f32, f32)], line_h: f32) -> Vec<Option<(f
         let h = line_h;
         // 12px clears the player arrow (it reaches about 10px from the dot). A label at +5 starts under it.
         // The left spot is the same 12px clear of the arrow. At -4 the text crosses it.
-        let candidates = [(x + 12.0, y - h), (x + 12.0, y + 2.0), (x - w - 12.0, y - h), (x + 12.0, y - h * 2.0)];
-        for (lx, ly) in candidates {
-            let r = Box4 { x: lx, y: ly, w, h };
-            if placed.iter().all(|p| !overlap(*p, r)) {
-                placed.push(r);
-                out[i] = Some((lx, ly));
-                break;
+        let standard = [(x + 12.0, y - h), (x + 12.0, y + 2.0), (x - w - 12.0, y - h), (x + 12.0, y - h * 2.0)];
+        let mut spots = [(0.0, 0.0); 5];
+        let mut n = 0;
+        if let Some((dx, dy)) = home {
+            spots[0] = (x + dx, y + dy);
+            n = 1;
+        }
+        for s in standard {
+            spots[n] = s;
+            n += 1;
+        }
+        for (lx, ly) in spots.into_iter().take(n) {
+            let r = [lx, ly, w, h];
+            if let Some(b) = bounds
+                && !rect_inside(r, b)
+            {
+                continue;
             }
+            if occupied.iter().any(|p| rects_overlap(*p, r)) {
+                continue;
+            }
+            occupied.push(r);
+            out[i] = Some((lx, ly));
+            break;
         }
     }
+    out
+}
+
+/// Top-left map controls and the floating bar. A label treats these as already taken.
+pub fn map_label_blocks(map: &MapLayout, bar: [f32; 4]) -> Vec<[f32; 4]> {
+    let mut out = Vec::with_capacity(12);
+    out.extend_from_slice(&map.zoom);
+    out.push(map.level);
+    out.extend_from_slice(&map.filters);
+    out.push(map.scan);
+    out.push(map.names);
+    out.push(map.pins);
+    out.push(map.draw);
+    out.push(map.clear);
+    out.push(bar);
     out
 }
 
@@ -3188,6 +3247,124 @@ mod tests {
                 assert!(!hit, "{a:?} covers {b:?}");
             }
         }
+    }
+
+    fn label_boxes(dots: &[(f32, f32, f32, f32)], at: &[Option<(f32, f32)>], h: f32) -> Vec<[f32; 4]> {
+        dots.iter().zip(at).filter_map(|(d, p)| p.map(|(x, y)| [x, y, d.3.max(8.0), h])).collect()
+    }
+
+    fn labels_clear(boxes: &[[f32; 4]]) {
+        for i in 0..boxes.len() {
+            for j in (i + 1)..boxes.len() {
+                assert!(!rects_overlap(boxes[i], boxes[j]), "{:?} covers {:?}", boxes[i], boxes[j]);
+            }
+        }
+    }
+
+    #[test]
+    fn three_dots_four_px_apart_do_not_stack() {
+        let h = crate::client::thor_map::NM_ROW;
+        let w = 96.0;
+        let y = 180.0;
+        // The Jugner case: three kind names a few pixels apart, long enough to cover each other.
+        let dots = [(200.0, y, 1.0, w), (204.0, y, 2.0, w), (208.0, y, 3.0, w)];
+        let bounds = [0.0, 0.0, 800.0, 500.0];
+        let mut occupied = Vec::new();
+        let at = place_labels_into(&dots, h, &mut occupied, bounds, Some(KIND_LABEL_HOME));
+        let boxes = label_boxes(&dots, &at, h);
+        assert!(at[0].is_some(), "the nearest name has room");
+        let (hx, hy) = KIND_LABEL_HOME;
+        assert_eq!(at[0], Some((dots[0].0 + hx, dots[0].1 + hy)), "the nearest keeps the old offset");
+        labels_clear(&boxes);
+    }
+
+    #[test]
+    fn an_nm_label_beats_a_nearer_kind() {
+        let h = crate::client::thor_map::NM_ROW;
+        let w = 70.0;
+        let nm = [(80.0, 80.0, 50.0, w)];
+        let kind = [(80.0, 80.0, 1.0, w)];
+        let bounds = [0.0, 0.0, 500.0, 400.0];
+        let mut occupied = Vec::new();
+        let nm_at = place_labels_into(&nm, h, &mut occupied, bounds, None);
+        let kind_at = place_labels_into(&kind, h, &mut occupied, bounds, Some(KIND_LABEL_HOME));
+        assert_eq!(nm_at[0], Some((92.0, 80.0 - h)));
+        assert_ne!(kind_at[0], nm_at[0]);
+        let mut boxes = label_boxes(&nm, &nm_at, h);
+        boxes.extend(label_boxes(&kind, &kind_at, h));
+        labels_clear(&boxes);
+    }
+
+    #[test]
+    fn a_spot_on_a_control_is_not_used() {
+        let h = crate::client::thor_map::NM_ROW;
+        let w = 40.0;
+        let (x, y) = (100.0, 80.0);
+        let (hx, hy) = KIND_LABEL_HOME;
+        let home = [x + hx, y + hy, w, h];
+        let dots = [(x, y, 1.0, w)];
+        let bounds = [0.0, 0.0, 500.0, 400.0];
+        let mut occupied = vec![home];
+        let at = place_labels_into(&dots, h, &mut occupied, bounds, Some(KIND_LABEL_HOME));
+        assert_ne!(at[0], Some((home[0], home[1])), "the control's box is not a label spot");
+        let Some((lx, ly)) = at[0] else { panic!("another spot is free") };
+        let used = [lx, ly, w, h];
+        assert!(!rects_overlap(used, home), "placed {used:?} still meets the control {home:?}");
+        assert!(rect_inside(used, bounds));
+    }
+
+    #[test]
+    fn a_lone_label_keeps_todays_spot() {
+        let h = crate::client::thor_map::NM_ROW;
+        let dots = [(120.0, 90.0, 4.0, 36.0)];
+        let bounds = [-40.0, -40.0, 500.0, 400.0];
+        // A control far from the dot must not push the label off its first spot.
+        let mut occupied = vec![[0.0, 0.0, 16.0, 16.0]];
+        let kind = place_labels_into(&dots, h, &mut occupied, bounds, Some(KIND_LABEL_HOME));
+        let (hx, hy) = KIND_LABEL_HOME;
+        assert_eq!(kind[0], Some((120.0 + hx, 90.0 + hy)));
+        let nm = place_labels(&dots, h);
+        let mut occ = Vec::new();
+        let seated = place_labels_into(&dots, h, &mut occ, bounds, None);
+        assert_eq!(seated[0], nm[0]);
+        assert_eq!(nm[0], Some((132.0, 90.0 - h)));
+    }
+
+    #[test]
+    fn a_label_outside_the_map_is_not_used() {
+        let h = crate::client::thor_map::NM_ROW;
+        let w = 40.0;
+        // First spots run off the right. The left spot is on the map.
+        let dots = [(100.0, 100.0, 1.0, w)];
+        let bounds = [0.0, 0.0, 140.0, 250.0];
+        let mut occupied = Vec::new();
+        let at = place_labels_into(&dots, h, &mut occupied, bounds, None);
+        assert_eq!(at[0], Some((100.0 - w - 12.0, 100.0 - h)));
+        assert!(rect_inside([at[0].unwrap().0, at[0].unwrap().1, w, h], bounds));
+        // Nothing fits: the label is dropped.
+        let tight = [(2.0, 2.0, 1.0, 80.0)];
+        let mut occupied = vec![[0.0, 0.0, 1.0, 1.0]];
+        let dropped = place_labels_into(&tight, h, &mut occupied, [0.0, 0.0, 30.0, 30.0], None);
+        assert_eq!(dropped[0], None);
+        assert_eq!(occupied.len(), 1, "a drop does not take a box");
+    }
+
+    #[test]
+    fn map_label_blocks_are_the_controls_and_the_bar() {
+        let layout = screen_layout([1240, 1080], 2.0);
+        let map = map_layout(&layout);
+        let bar = [10.0, 400.0, 200.0, 48.0];
+        let blocks = map_label_blocks(&map, bar);
+        assert!(blocks.contains(&map.zoom[0]) && blocks.contains(&map.zoom[1]));
+        assert!(blocks.contains(&map.level));
+        assert!(blocks.contains(&map.filters[0]) && blocks.contains(&map.filters[3]));
+        assert!(blocks.contains(&map.scan));
+        assert!(blocks.contains(&map.names));
+        assert!(blocks.contains(&map.pins));
+        assert!(blocks.contains(&map.draw));
+        assert!(blocks.contains(&map.clear));
+        assert!(blocks.contains(&bar));
+        assert!(!blocks.contains(&map.map));
     }
 
     fn ms(t0: std::time::Instant, n: u64) -> std::time::Instant {

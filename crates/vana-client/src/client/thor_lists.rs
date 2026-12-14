@@ -225,14 +225,8 @@ mod tests {
         let owned = |id: u16| id == 4 || id == 8;
         assert_eq!(keys(&[1, 4, 8, 9], owned), Count { done: 2, total: 4 });
         // Always (a town) and Nothing are not maps. Two floors share item 4, so it counts once.
-        let needs = [
-            MapNeed::Always,
-            MapNeed::Nothing,
-            MapNeed::Item(4),
-            MapNeed::Item(4),
-            MapNeed::Item(5),
-            MapNeed::Item(8),
-        ];
+        let needs =
+            [MapNeed::Always, MapNeed::Nothing, MapNeed::Item(4), MapNeed::Item(4), MapNeed::Item(5), MapNeed::Item(8)];
         assert_eq!(maps(&needs, owned), Count { done: 2, total: 3 });
 
         // Slot 0 ignored. 0xffff absent. 0 present but not done. 12 done. 0x8005 is a capped rank, done.

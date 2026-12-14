@@ -82,7 +82,8 @@ pub(super) fn draw(p: &mut Panels, v: &TopView) {
         if line.is_empty() {
             return;
         }
-        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("thor_quest_pin")));
+        let painter =
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("thor_quest_pin")));
         painter.text(
             pos2(PAD, PAD + H + 12.0),
             Align2::LEFT_CENTER,
