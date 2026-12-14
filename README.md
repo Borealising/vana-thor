@@ -48,7 +48,7 @@ The **GM** tab is off until Companion settings → GM tab is turned on, includin
 
 <table>
 <tr>
-<td align="center" width="33%"><img src="docs/screenshots/thor/map.png" alt="Map tab: zone map with a tools button" width="100%"><br><sub><b>Map</b>: the zone map, centred on you. The tools button opens zoom, filters, scan, names, pins and drawing</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/map.png" alt="Map tab: zone map centred on you" width="100%"><br><sub><b>Map</b>: the zone map, centred on you. This picture predates the tools button</sub></td>
 <td align="center" width="33%"><img src="docs/screenshots/thor/gear.png" alt="Gear tab: equipment grid beside jobs, HP, MP, attributes and resistances" width="100%"><br><sub><b>Gear</b>: equipped slots and the status panel</sub></td>
 <td align="center" width="33%"><img src="docs/screenshots/thor/gear-detail.png" alt="Gear tab with an item description open for the main weapon" width="100%"><br><sub><b>Gear</b>: tap a slot for the item's description</sub></td>
 </tr>

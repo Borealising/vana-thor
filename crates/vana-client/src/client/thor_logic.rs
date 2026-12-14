@@ -230,11 +230,14 @@ fn fully_inside(r: [f32; 4], clip: [f32; 4]) -> bool {
 
 /// Top legend strip: one label chip, the height the column letters are drawn at.
 pub const LEGEND_ROW_H: f32 = crate::client::thor_map::CHIP_H;
+/// The scan warning and the map notice. They share one line just above the nav pill.
+pub const MAP_NOTE_H: f32 = 20.0;
 /// Left legend strip: the widest row number ("16") plus the chip's side padding.
 pub const LEGEND_COL_W: f32 = 2.0 * GLYPH + 4.0;
 
 /// The letter row across the top of `map` and the number column down its left edge.
-/// The picture still fills `map`. The tools button sits below the row; the zoom readout sits clear of the column.
+/// The picture still fills `map`. The tools button sits below the row; the zoom readout sits clear of the column
+/// and above the note strip.
 pub fn legend_gutters(map: [f32; 4]) -> ([f32; 4], [f32; 4]) {
     let top_h = LEGEND_ROW_H.min(map[3].max(0.0));
     let left_w = LEGEND_COL_W.min(map[2].max(0.0));
@@ -251,7 +254,7 @@ pub struct MapLayout {
     pub tools: [f32; 4],
     /// [`DRAW_DONE`], same corner, wider so the words fit. Drawn instead of `tools` while drawing.
     pub done: [f32; 4],
-    /// Zoom factor. A bottom corner, above the nav pill, clear of the number column. Not a button.
+    /// Zoom factor. Bottom-left, above the note strip, clear of the number column and the nav pill. Not a button.
     pub level: [f32; 4],
     pub map: [f32; 4],
 }
@@ -286,10 +289,13 @@ pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
     let done_w = (tools_x + tools_w - done_x).max(8.0);
     let done = [done_x, tools_y, done_w, cell];
     // "×4.0" is the widest factor the client shows.
+    // The note rect starts 2 px above its baseline (one `MAP_NOTE_H` line above the pill) and is that tall.
+    // The readout sits one gap above that strip, so a warning does not cover the factor.
     let level_h = 16.0_f32.min(cell).max(12.0);
     let level_w = (label_width("×4.0") + 12.0).min(room_w).max(28.0);
     let level_x = map[0] + m + LEGEND_COL_W;
-    let level_y = (pill - 2.0 - level_h).max(top_edge + m);
+    let note_top = pill - 2.0 - MAP_NOTE_H;
+    let level_y = (note_top - 2.0 - level_h).max(top_edge + m);
     let level = [level_x, level_y, level_w.min((map[0] + map[2] - level_x - m).max(8.0)), level_h];
     MapLayout { tools, done, level, map }
 }
@@ -3743,6 +3749,10 @@ mod tests {
             }
             assert!(m.tools[0] + m.tools[2] > m.map[0] + m.map[2] * 0.5, "tools stays in the right half");
             assert!(m.level[1] > m.map[1] + m.map[3] * 0.5, "the readout stays in the lower half");
+            // The scan warning and the map notice share this strip. The readout sits above it.
+            let note_top = pill[1] - 2.0 - MAP_NOTE_H;
+            let note = [m.map[0], note_top, m.map[2], MAP_NOTE_H];
+            assert!(!strict_overlap(m.level, note), "the readout shares the note strip on {px:?}");
         }
         let l = screen_layout([1240, 1080], 2.0);
         let m = map_layout(&l);

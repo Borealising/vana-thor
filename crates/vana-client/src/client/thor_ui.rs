@@ -2189,7 +2189,8 @@ impl Model {
         // The down already chose the control. A roll inside the slop must not switch to the key under the lift.
         let kind = self.press.take().or_else(|| self.resolve(p, screen, w.as_deref()));
         let covered = self.back_open().top().is_some();
-        if kind.is_none() && self.tab == 0 && self.help.is_none() && !self.menu_open {
+        // The sheet covers the picture. A miss must not open a dot, a pin card, or clear the guide.
+        if kind.is_none() && self.tab == 0 && self.help.is_none() && !self.menu_open && !self.map_tools {
             self.tap_map(p, w.as_deref());
         }
         if let Some(kind) = kind {
@@ -2908,9 +2909,12 @@ impl Model {
         }
         if id.is_none() && self.map_tools && self.tab == 0 {
             let card = thor_logic::map_tools(&layout).card;
-            if !in_rect(p, card) {
-                return Some(Kind::MapToolsClose);
+            // The painted card grabs its empty space. A stale frame has no hits yet, so do the same here:
+            // a tap on the card stays on the sheet, and a tap on the map around it closes the sheet.
+            if in_rect(p, card) {
+                return Some(Kind::MapToolsGrab);
             }
+            return Some(Kind::MapToolsClose);
         }
         let id = id?;
         use super::thor_focus::Wid;
@@ -3104,7 +3108,7 @@ impl Model {
 
     /// Top of the strip where a map note sits: the bar's top, margin included when the bar is shrunk.
     fn bar_note_y(&self, layout: &thor_logic::ScreenLayout) -> f32 {
-        self.current_nav(layout).pill[1] - 20.0
+        self.current_nav(layout).pill[1] - thor_logic::MAP_NOTE_H
     }
 
     fn nav_note_up(&self) -> bool {
@@ -6872,7 +6876,9 @@ impl Model {
 
     /// A still finger on the map for half a second drops a pin. A drag stays a pan.
     fn maybe_pin(&mut self, now: std::time::Instant) {
-        if self.long_armed
+        // The sheet covers the picture. A hold on the card must not drop a pin under it.
+        if self.map_tools
+            || self.long_armed
             || self.draw_on
             || self.tab != 0
             || self.press.is_some()
@@ -7331,11 +7337,11 @@ impl Model {
             self.map_note.clear();
             return;
         }
-        if self.map_note.is_empty() {
+        if self.map_note.is_empty() || self.map_tools {
             return;
         }
         let y = y.max(area[1] + 2.0);
-        gu.rect(area[0], y - 2.0, area[2], 20.0, [0.0, 0.0, 0.0, 0.7]);
+        gu.rect(area[0], y - 2.0, area[2], thor_logic::MAP_NOTE_H, [0.0, 0.0, 0.0, 0.7]);
         gu.companion_text(&self.map_note, area[0] + 4.0, y, 0, YELLOW);
     }
 
@@ -8081,15 +8087,16 @@ impl Model {
         if let Some(label) = thor_logic::zoom_caption(span) {
             light_chip(gu, placed.level, &label);
         }
-        if self.map_tools {
-            self.draw_map_tools(gu, layout);
-        }
-        if self.scan_note.is_some() {
+        // On a short panel this strip sits on the sheet's last row. Leave it off while the sheet is open.
+        if self.scan_note.is_some() && !self.map_tools {
             let map = placed.map;
             let text = fit_label(gu, thor_logic::AUTO_SCAN_WARNING, map[2] - 8.0);
             let y = note_y.max(map[1] + 2.0);
-            gu.rect(map[0], y - 2.0, map[2], 20.0, [0.0, 0.0, 0.0, 0.7]);
+            gu.rect(map[0], y - 2.0, map[2], thor_logic::MAP_NOTE_H, [0.0, 0.0, 0.0, 0.7]);
             gu.companion_text(&text, map[0] + 4.0, y, 0, YELLOW);
+        }
+        if self.map_tools {
+            self.draw_map_tools(gu, layout);
         }
     }
 
@@ -14254,6 +14261,86 @@ mod tests {
         m.apply(None, &mut cfg, &[Touch::Move { id: 0, pos: [200.0, y0 + 20.0] }], layout, layout, &mut span);
         assert!(m.nav_shrunk, "down is not the opening swipe");
         assert!(m.map_pan[1].abs() > 1.0, "once it is a drag, the map pans");
+    }
+
+    #[test]
+    fn a_stale_tap_inside_the_tools_card_grabs_it_and_places_nothing() {
+        let screen = [1240u32, 1080];
+        let density = 2.0;
+        let mut m = Model::new();
+        m.note_density(density);
+        m.tab = 0;
+        m.map_tools = true;
+        m.hits_stale = true;
+        let sl = thor_logic::screen_for(screen, density, m.shown());
+        let tools = thor_logic::map_tools(&sl);
+        // The title row, left of Close. Not a control: the old stale path returned None and the map took the tap.
+        let p = [tools.card[0] + 8.0, tools.close[1] + tools.close[3] * 0.5];
+        assert!(p[0] < tools.close[0], "the sample sits left of Close");
+        assert!(p[1] < tools.zoom[0][1], "the sample sits above the zoom row");
+        assert!(
+            p[0] >= tools.card[0]
+                && p[1] >= tools.card[1]
+                && p[0] < tools.card[0] + tools.card[2]
+                && p[1] < tools.card[1] + tools.card[3],
+            "the sample is on the card"
+        );
+        let close_at = [tools.close[0] + tools.close[2] * 0.5, tools.close[1] + tools.close[3] * 0.5];
+        assert!(matches!(m.fresh_hit(close_at, screen, None), Some(Kind::MapToolsClose)), "Close still closes");
+        assert!(matches!(m.fresh_hit(p, screen, None), Some(Kind::MapToolsGrab)));
+
+        // A dot and a guide under the card, and a picture the hold can pin on. The miss used to open the dot or drop a pin.
+        m.seen.push(super::super::thor_map::DotSeen {
+            id: 7,
+            name: "Goblin".into(),
+            dist: 1.0,
+            at: p,
+            x: 10.0,
+            z: 20.0,
+            monster: true,
+            nm: false,
+            live: true,
+        });
+        m.guide = Some((9.0, 8.0));
+        m.map_area = [0.0, 0.0, sl.size[0] as f32, sl.size[1] as f32];
+        m.map_xf = Some(super::super::thor_map::xform(
+            &super::super::map::Region { zone: 104, key: 0, num: 0, flags: 0, scale: 1, ki: 1, file: 5, ox: 0, oy: 0 },
+            m.map_area,
+            512.0,
+            [0.0, 0.0],
+            (0.0, 0.0),
+        ));
+        let at = [p[0] * screen[0] as f32 / sl.size[0] as f32, p[1] * screen[1] as f32 / sl.size[1] as f32];
+        let mut cfg = crate::config::Config::default();
+        let mut span = 512.0;
+        let t0 = std::time::Instant::now();
+        m.hits_stale = true;
+        m.apply_at(None, &mut cfg, &[Touch::Down { id: 0, pos: at, tool: 1 }], sl.size, screen, &mut span, t0);
+        assert!(matches!(m.press, Some(Kind::MapToolsGrab)), "the finger is on the card");
+        assert!(m.map_xf.is_some(), "the picture is still under the card");
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[],
+            sl.size,
+            screen,
+            &mut span,
+            t0 + std::time::Duration::from_millis(thor_logic::CHIP_HOLD_MS + 20),
+        );
+        assert!(m.map_pins.is_empty(), "a hold on the card does not drop a pin");
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[Touch::Up { id: 0, pos: at }],
+            sl.size,
+            screen,
+            &mut span,
+            t0 + std::time::Duration::from_millis(thor_logic::CHIP_HOLD_MS + 40),
+        );
+        assert!(m.popup.is_none(), "the lift does not open the dot");
+        assert_eq!(m.guide, Some((9.0, 8.0)), "the lift does not clear the guide");
+        assert!(m.map_pins.is_empty());
+        assert!(m.map_tools, "the card stays open");
     }
 
     #[test]
