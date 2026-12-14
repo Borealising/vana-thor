@@ -106,11 +106,13 @@ pub enum Wid {
     Prompt(u8),
     /// That menu's Back, which cancels.
     PromptBack,
-    /// A survival-guide row. `sub` is 0 for the star and 1 for travel.
+    /// A Home Point or survival-guide row. `sub` is 0 for the star and 1 for travel.
     Guide(u16, u8),
+    /// A Warps group chip. 0 home points, 1 survival guides, 2 outpost warps.
+    Warp(u8),
     /// A Progress section, its filter, or a quest-bar button.
-    /// Sections are 0..4 and 6..7 (5 was Maps and opens Guides). 8 all, 9 missing,
-    /// 10 current, 11 missions, 12 completed, 13 back, 14 pin, 15 fold.
+    /// Sections are 1..4 and 6..7. 0 was Guides and 5 was Maps; both open Warps.
+    /// 8 all, 9 missing, 10 current, 11 missions, 12 completed, 13 back, 14 pin, 15 fold.
     Prog(u8),
     /// A Time tab departure filter. 0 all, 1 ferries, 2 airships, 3 manaclipper.
     Time(u8),

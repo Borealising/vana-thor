@@ -229,12 +229,14 @@ enum Kind {
     MenuPick(u8),
     /// Cancel that menu (the same answer as Escape on the top screen).
     MenuBack,
-    /// Star a survival guide. The id is the point id.
+    /// Star a Home Point or a survival guide. The id is the point id.
     GuideStar(u16),
-    /// Travel to a guide the open menu already offered.
+    /// Travel to a Home Point or a guide the open menu already offered.
     GuideGo(u16),
-    /// A Progress section. 0 guides, 1 quests, 2 warps, 3 spells, 4 trusts, 6 keys, 7 skills.
-    /// 5 was Maps; that index opens Guides.
+    /// A Warps group. 0 home points, 1 survival guides, 2 outpost warps.
+    WarpGroup(u8),
+    /// A Progress section. 1 quests, 2 warps, 3 spells, 4 trusts, 6 key items, 7 skills.
+    /// 0 was Guides and 5 was Maps; both open Warps.
     ListSec(u8),
     /// 0 shows every row of a checklist, 1 only the missing ones.
     ListShow(u8),
@@ -627,8 +629,11 @@ pub struct Model {
     cross_who: String,
     guides_ready: bool,
     guides: Vec<super::thor_guides::Guide>,
+    homes: Vec<super::thor_guides::Guide>,
     guide_favs: std::collections::BTreeSet<u16>,
     guide_favs_loaded: bool,
+    home_favs: std::collections::BTreeSet<u16>,
+    home_favs_loaded: bool,
     guide_key: u64,
     /// Region-table size last seen, so a late load wakes the tab once.
     guide_meta: u64,
@@ -639,6 +644,12 @@ pub struct Model {
     guide_paint: Vec<(u16, u8, [f32; 4], bool)>,
     /// Which Progress section is open. See [`progress_section`].
     list_sec: u8,
+    /// Config `thor_warp_group`. 0 home points, 1 survival guides, 2 outpost warps.
+    warp_group: u8,
+    /// Set when a warp chip is tapped, so the choice is written once.
+    warp_group_tapped: bool,
+    /// Warp group chips from the last paint, for the pad.
+    warp_chips: Vec<(u8, [f32; 4])>,
     /// A checklist shows only its missing rows.
     list_missing: bool,
     /// Cached checklist rows for `list_sec`. Rebuilt when the checklist bits change, not when you walk.
@@ -1093,14 +1104,20 @@ impl Model {
             cross_who: String::new(),
             guides_ready: false,
             guides: Vec::new(),
+            homes: Vec::new(),
             guide_favs: std::collections::BTreeSet::new(),
             guide_favs_loaded: false,
+            home_favs: std::collections::BTreeSet::new(),
+            home_favs_loaded: false,
             guide_key: 0,
             guide_meta: 0,
             guide_rows: Vec::new(),
             guide_btns: Vec::new(),
             guide_paint: Vec::new(),
             list_sec: 0,
+            warp_group: 0,
+            warp_group_tapped: false,
+            warp_chips: Vec::new(),
             list_missing: false,
             check_rows: Vec::new(),
             check_key: 0,
@@ -1568,6 +1585,9 @@ impl Model {
         if !self.time_group_tapped {
             self.time_group = super::thor_time::normalize_group(cfg.thor_time_group);
         }
+        if !self.warp_group_tapped {
+            self.warp_group = warp_group_id(cfg.thor_warp_group);
+        }
         self.note_progress_tab(cfg.thor_progress_tab);
         self.note_treasure_tab(cfg.thor_treasure_tab);
         self.note_bestiary_tab(cfg.thor_bestiary_tab);
@@ -1622,6 +1642,7 @@ impl Model {
         self.persist_habitats(cfg);
         self.persist_guide(cfg);
         self.persist_time_group(cfg);
+        self.persist_warp_group(cfg);
         self.note_cross(cfg, w.as_deref_mut(), now);
         self.take_cross(cfg, w.as_deref_mut());
         let held = self.tick_hold(now, w.as_deref_mut(), cfg);
@@ -1630,6 +1651,20 @@ impl Model {
         // A lot, a pass, or a tab change in this batch moves or hides the card before the next paint.
         self.note_loot_card(cfg.thor_loot_bubbles, w.as_deref());
         held
+    }
+
+    /// Writes a tapped Warps group. Tests skip the file so they cannot replace the player's config.
+    fn persist_warp_group(&mut self, cfg: &mut crate::config::Config) {
+        if !std::mem::take(&mut self.warp_group_tapped) {
+            return;
+        }
+        cfg.thor_warp_group = self.warp_group;
+        if cfg!(test) {
+            return;
+        }
+        if let Err(e) = cfg.save() {
+            log::warn!("thor: saving the warp group: {e:#}");
+        }
     }
 
     /// Writes a tapped Time filter. Tests skip the file so they cannot replace the player's config.
@@ -3774,10 +3809,36 @@ impl Model {
             }
             Kind::Pick(i) => self.pick_name(i),
             Kind::ChipEdit | Kind::ChipPinToggle | Kind::ChipDismiss | Kind::ChipUndoPin => {}
-            Kind::GuideStar(id) => self.toggle_guide(id),
+            Kind::GuideStar(id) => match self.warp_group {
+                1 => self.toggle_guide(id),
+                0 => self.toggle_home(id),
+                _ => {}
+            },
             Kind::GuideGo(id) => {
                 if let Some(world) = w.as_deref_mut() {
-                    let _ = super::event::choose_guide(world, id);
+                    match self.warp_group {
+                        1 => {
+                            let _ = super::event::choose_guide(world, id);
+                        }
+                        0 => {
+                            let _ = super::event::choose_home(world, id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Kind::WarpGroup(id) => {
+                let id = warp_group_id(id);
+                if self.warp_group != id {
+                    self.warp_group = id;
+                    self.warp_group_tapped = true;
+                    self.scroll = 0.0;
+                    self.guide_key = 0;
+                    self.guide_btns.clear();
+                    if matches!(self.focus, Some(super::thor_focus::Wid::Guide(_, _))) {
+                        self.focus = None;
+                    }
+                    self.hits_stale = true;
                 }
             }
             Kind::ListSec(i) => {
@@ -6440,10 +6501,18 @@ impl Model {
         }
         if page.tab == super::thor_logic::PROGRESS_TAB && page_open {
             let sec = self.open_section();
-            if sec == 0 {
-                for &(id, sub, rect) in &self.guide_btns {
+            if sec == 2 {
+                for &(id, rect) in &self.warp_chips {
                     if rect[2] > 1.0 && rect[3] > 1.0 {
-                        ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Guide(id, sub), rect });
+                        ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Warp(id), rect });
+                    }
+                }
+                // Outpost rows have no star and no Travel. A leftover button must not take the pad.
+                if self.warp_group != 2 {
+                    for &(id, sub, rect) in &self.guide_btns {
+                        if rect[2] > 1.0 && rect[3] > 1.0 {
+                            ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Guide(id, sub), rect });
+                        }
                     }
                 }
             }
@@ -6506,26 +6575,27 @@ impl Model {
 
     /// What the Progress tab is showing, besides the cached rows. The dirty hash uses this.
     /// A checklist does not follow where you stand, so walking does not redraw it.
+    /// Home points and survival guides do: the nearest unlocked point is in this zone.
     pub(super) fn progress_wake(&self, w: &super::World) -> u64 {
         let sec = self.open_section();
         let view = self.guide_meta ^ list_view(sec, self.list_missing) ^ loaded(w);
         if sec == 1 {
             return view ^ self.quest_wake(w);
         }
-        if sec != 0 {
-            return view ^ list_bits(w);
+        if sec == 2 {
+            return view ^ self.warp_wake(w);
         }
-        super::thor_guides::world_key(
-            w.pos_zone,
-            w.pos.x,
-            w.pos.z,
-            &self.guides,
-            w.point_masks.as_ref(),
-            None,
-            super::thor_guides::fav_key(&self.guide_favs),
-        ) ^ view
-            ^ (self.guides.len() as u64) << 32
-            ^ super::event::open_guides_key(w)
+        view ^ list_bits(w)
+    }
+
+    /// Home points and guides follow where you stand. Outposts do not: the client has no unlock bit to move.
+    fn warp_wake(&self, w: &super::World) -> u64 {
+        let group = self.warp_group as u64;
+        match self.warp_group {
+            1 => point_wake(w, &self.guides, &self.guide_favs, super::thor_guides::KIND) ^ group << 40,
+            2 => group << 40,
+            _ => point_wake(w, &self.homes, &self.home_favs, super::thor_guides::KIND_HOME) ^ group << 40,
+        }
     }
 
     fn toggle_guide(&mut self, id: u16) {
@@ -6541,7 +6611,20 @@ impl Model {
         self.hits_stale = true;
     }
 
-    /// The section on screen. A saved Maps index (5) is Guides.
+    fn toggle_home(&mut self, id: u16) {
+        self.load_home_favs();
+        if !self.home_favs.remove(&id) {
+            if self.home_favs.len() >= super::thor_guides::FAV_CAP {
+                return;
+            }
+            self.home_favs.insert(id);
+        }
+        self.store_home_favs();
+        self.guide_key = 0;
+        self.hits_stale = true;
+    }
+
+    /// The section on screen. A saved Guides (0) or Maps (5) index is Warps.
     fn open_section(&self) -> u8 {
         progress_section(self.list_sec)
     }
@@ -6551,7 +6634,7 @@ impl Model {
         self.list_sec = self.open_section();
     }
 
-    /// Guides, then the checklists. Rows are rebuilt when [`Self::progress_key`] changes, then drawn as-is.
+    /// Warps, then quests, then the checklists. Rows are rebuilt when their key changes, then drawn as-is.
     fn progress_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         self.settle_list_sec();
         let body = layout.body;
@@ -6559,10 +6642,13 @@ impl Model {
         let row = (t * 0.72).max(16.0);
         self.list_btns.clear();
         self.quest_btns.clear();
+        self.warp_chips.clear();
         let mut y = self.list_bar(gu, body, body[1], row);
         if self.list_sec == 1 {
             y = self.quest_bar(gu, body, y + 2.0, row);
-        } else if self.list_sec != 0 {
+        } else if self.list_sec == 2 {
+            y = self.warp_bar(gu, body, y + 2.0, row);
+        } else {
             y = self.list_filter(gu, body, y + 2.0, row);
         }
         let top = (y + 4.0).min(body[1] + body[3]);
@@ -6570,17 +6656,17 @@ impl Model {
         self.hits.push((list, Kind::List));
         self.ensure_guides(w);
         self.guide_meta = gu.region_groups().len() as u64 ^ (gu.map_regions().len() as u64) << 16;
-        if self.list_sec == 0 {
-            let key = self.progress_key(w);
+        if self.list_sec == 2 {
+            let key = self.warp_key(w);
             if self.guide_rows.is_empty() || self.guide_key != key {
                 self.guide_key = key;
-                self.guide_rows = guide_rows(w, gu, &self.guides, self.guides_ready, &self.guide_favs);
+                self.guide_rows = self.warp_rows(w, gu);
             }
         } else if self.list_sec != 1 {
             let key = self.check_cache_key(w);
             if self.check_rows.is_empty() || self.check_key != key {
                 self.check_key = key;
-                self.check_rows = check_rows(self.list_sec, self.list_missing, w, gu);
+                self.check_rows = check_rows(self.list_sec, self.list_missing, w);
             }
         }
         if self.list_sec == 1 {
@@ -6590,19 +6676,21 @@ impl Model {
         gu.parts().0.set_clip(Some(list));
         let scroll = self.scroll;
         let star = row.min(t);
-        let guides = self.list_sec == 0;
+        let warps = self.list_sec == 2;
         let mut cy = 0.0_f32;
         let mut paints = std::mem::take(&mut self.guide_paint);
         paints.clear();
-        let n = if guides { self.guide_rows.len() } else { self.check_rows.len() };
+        let n = if warps { self.guide_rows.len() } else { self.check_rows.len() };
         for i in 0..n {
-            let line = if guides { &self.guide_rows[i] } else { &self.check_rows[i] };
+            let line = if warps { &self.guide_rows[i] } else { &self.check_rows[i] };
             if row_in(list, cy, row, scroll) {
                 let y = list[1] + cy - scroll;
                 let mut x = list[0] + 4.0;
                 if let Some(id) = line.star {
+                    let on =
+                        if self.warp_group == 1 { self.guide_favs.contains(&id) } else { self.home_favs.contains(&id) };
                     let r = [x, y, star, row.min(list[3])];
-                    paints.push((id, 0, r, self.guide_favs.contains(&id)));
+                    paints.push((id, 0, r, on));
                     x += star + 4.0;
                 }
                 if let Some(id) = line.go {
@@ -6642,7 +6730,8 @@ impl Model {
             }
             let r = [x, y, w, row];
             let ink = if self.list_sec == id { YELLOW } else { WHITE };
-            self.key_face(gu, r, label, Kind::ListSec(id), ink);
+            let shown = fit_label(gu, label, (w - 8.0).max(1.0));
+            self.key_face(gu, r, &shown, Kind::ListSec(id), ink);
             self.list_btns.push((id, r));
             x += w + gap;
         }
@@ -6668,32 +6757,83 @@ impl Model {
         y + row
     }
 
+    fn warp_bar(&mut self, gu: &mut GameUi, body: [f32; 4], y0: f32, row: f32) -> f32 {
+        let mut x = body[0];
+        let mut y = y0;
+        for &(id, label) in &WARP_GROUPS {
+            let w = button_w(label, body[2]);
+            if x > body[0] && x + w > body[0] + body[2] {
+                x = body[0];
+                y += row + 2.0;
+            }
+            let r = [x, y, w, row];
+            let on = self.warp_group == id;
+            let shown = fit_label(gu, label, (w - 8.0).max(1.0));
+            self.key_face(gu, r, &shown, Kind::WarpGroup(id), if on { YELLOW } else { WHITE });
+            self.warp_chips.push((id, r));
+            x += w + 4.0;
+        }
+        y + row
+    }
+
     fn ensure_guides(&mut self, w: Option<&super::World>) {
         if self.guides_ready {
             return;
         }
         let Some(info) = w.and_then(|w| w.item_info.as_ref()) else { return };
-        self.guides = super::thor_guides::from_points(&info.points());
+        let points = info.points();
+        self.guides = super::thor_guides::from_kind(&points, super::thor_guides::KIND);
+        self.homes = super::thor_guides::from_kind(&points, super::thor_guides::KIND_HOME);
         self.guides_ready = true;
     }
 
-    fn progress_key(&mut self, w: Option<&super::World>) -> u64 {
+    fn warp_rows(&self, w: Option<&super::World>, gu: &GameUi) -> Vec<GRow> {
+        match self.warp_group {
+            1 => point_rows(
+                w,
+                gu,
+                &self.guides,
+                self.guides_ready,
+                &self.guide_favs,
+                super::thor_guides::KIND,
+                "Survival guides",
+                "guide",
+                "survival guides",
+            ),
+            2 => outpost_rows(|id| region_label(gu, id)),
+            _ => point_rows(
+                w,
+                gu,
+                &self.homes,
+                self.guides_ready,
+                &self.home_favs,
+                super::thor_guides::KIND_HOME,
+                "Home points",
+                "home point",
+                "home points",
+            ),
+        }
+    }
+
+    fn warp_key(&mut self, w: Option<&super::World>) -> u64 {
         self.load_guide_favs();
+        self.load_home_favs();
+        let group = self.warp_group as u64;
         let Some(world) = w else {
-            return self.guide_meta ^ super::thor_guides::fav_key(&self.guide_favs);
+            let fav = if self.warp_group == 1 {
+                super::thor_guides::fav_key(&self.guide_favs)
+            } else {
+                super::thor_guides::fav_key(&self.home_favs)
+            };
+            return self.guide_meta ^ fav ^ group << 40;
         };
-        super::thor_guides::world_key(
-            world.pos_zone,
-            world.pos.x,
-            world.pos.z,
-            &self.guides,
-            world.point_masks.as_ref(),
-            None,
-            super::thor_guides::fav_key(&self.guide_favs),
-        ) ^ self.guide_meta
-            ^ (self.guides.len() as u64) << 32
-            ^ loaded(world)
-            ^ super::event::open_guides_key(world)
+        match self.warp_group {
+            1 => point_wake(world, &self.guides, &self.guide_favs, super::thor_guides::KIND),
+            2 => loaded(world),
+            _ => point_wake(world, &self.homes, &self.home_favs, super::thor_guides::KIND_HOME),
+        }
+        .wrapping_add(self.guide_meta)
+            ^ group << 40
     }
 
     /// Checklists ignore where you stand. A new spell or key item changes this. Walking does not.
@@ -6926,6 +7066,24 @@ impl Model {
         #[cfg(not(test))]
         {
             let _ = super::thor_guides::save_favs(&super::thor_guides::fav_path(), &self.guide_favs);
+        }
+    }
+
+    fn load_home_favs(&mut self) {
+        if self.home_favs_loaded {
+            return;
+        }
+        self.home_favs_loaded = true;
+        #[cfg(not(test))]
+        {
+            self.home_favs = super::thor_guides::load_favs(&super::thor_guides::home_fav_path());
+        }
+    }
+
+    fn store_home_favs(&self) {
+        #[cfg(not(test))]
+        {
+            let _ = super::thor_guides::save_favs(&super::thor_guides::home_fav_path(), &self.home_favs);
         }
     }
 
@@ -10303,20 +10461,27 @@ fn chat_ready(w: &super::World, now: std::time::Instant) -> bool {
 }
 
 /// Progress section buttons, in pad order. The number is the id `list_sec` and the pad store.
-/// 5 was Maps. It is not a button; a saved 5 opens Guides. Keys stay 6 and Skills stay 7,
-/// so All / Missing (8, 9) and the quest bar (10..) stay where they are.
-const PROGRESS_SECTIONS: [(u8, &str); 7] =
-    [(0, "Guides"), (1, "Quests"), (2, "Warps"), (3, "Spells"), (4, "Trusts"), (6, "Keys"), (7, "Skills")];
+/// 0 was Guides and 5 was Maps. Neither is a button; both open Warps. Key Items stay 6 and
+/// Skills stay 7, so All / Missing (8, 9) and the quest bar (10..) stay where they are.
+const PROGRESS_SECTIONS: [(u8, &str); 6] =
+    [(1, "Quests"), (2, "Warps"), (3, "Spells"), (4, "Trusts"), (6, "Key Items"), (7, "Skills")];
 
-/// The section a saved index opens. Maps (5) and any other unknown index open Guides (0).
-fn progress_section(saved: u8) -> u8 {
-    if PROGRESS_SECTIONS.iter().any(|&(id, _)| id == saved) { saved } else { 0 }
+/// Warp group chips, in pad order. 0 is the default.
+const WARP_GROUPS: [(u8, &str); 3] = [(0, "Home Points"), (1, "Survival Guides"), (2, "Outpost warps")];
+
+/// A saved group outside the three chips opens Home Points.
+fn warp_group_id(id: u8) -> u8 {
+    if WARP_GROUPS.iter().any(|&(g, _)| g == id) { id } else { 0 }
 }
 
-/// Checklist rows a section id draws. Guides and quests are not checklists. Maps (5) is not a section.
+/// The section a saved index opens. Guides (0), Maps (5) and any other unknown index open Warps.
+fn progress_section(saved: u8) -> u8 {
+    if PROGRESS_SECTIONS.iter().any(|&(id, _)| id == saved) { saved } else { 2 }
+}
+
+/// Checklist rows a section id draws. Quests and Warps are not checklists. Maps (5) is not a section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Checklist {
-    Warps,
     Spells,
     Trusts,
     Keys,
@@ -10325,7 +10490,6 @@ enum Checklist {
 
 fn checklist_for(sec: u8) -> Option<Checklist> {
     match sec {
-        2 => Some(Checklist::Warps),
         3 => Some(Checklist::Spells),
         4 => Some(Checklist::Trusts),
         6 => Some(Checklist::Keys),
@@ -10393,14 +10557,13 @@ fn check_head(text: String, ink: [u8; 4]) -> GRow {
     GRow { text, ink, star: None, go: None }
 }
 
-fn check_rows(sec: u8, missing: bool, w: Option<&super::World>, gu: &GameUi) -> Vec<GRow> {
+fn check_rows(sec: u8, missing: bool, w: Option<&super::World>) -> Vec<GRow> {
     let mut rows = Vec::new();
     let Some(world) = w else {
         rows.push(check_head("Waiting for the game.".into(), GREY));
         return rows;
     };
     match checklist_for(sec) {
-        Some(Checklist::Warps) => warp_rows(&mut rows, missing, world, gu),
         Some(Checklist::Spells) => spell_rows(&mut rows, missing, world, false),
         Some(Checklist::Trusts) => spell_rows(&mut rows, missing, world, true),
         Some(Checklist::Keys) => key_rows(&mut rows, missing, world),
@@ -10408,49 +10571,6 @@ fn check_rows(sec: u8, missing: bool, w: Option<&super::World>, gu: &GameUi) -> 
         None => rows.push(check_head("Nothing in this list.".into(), GREY)),
     }
     rows
-}
-
-fn warp_rows(rows: &mut Vec<GRow>, missing: bool, w: &super::World, gu: &GameUi) {
-    let Some(info) = w.item_info.as_ref() else {
-        rows.push(check_head("Waiting for the warp table.".into(), GREY));
-        return;
-    };
-    let Some(masks) = w.point_masks.as_ref() else {
-        rows.push(check_head("Waiting for your warp list.".into(), GREY));
-        return;
-    };
-    let pts = info.points();
-    let mut idx: Vec<usize> = (0..pts.len()).filter(|&i| pts[i].kind <= 3).collect();
-    idx.sort_by_key(|&i| (pts[i].kind, pts[i].zone, pts[i].id));
-    const NAMES: [&str; 4] = ["Home points", "Outposts", "Survival guides", "Waypoints"];
-    let mut shown = 0usize;
-    for kind in 0..4u16 {
-        let mine: Vec<usize> = idx.iter().copied().filter(|&i| pts[i].kind == kind).collect();
-        if mine.is_empty() {
-            continue;
-        }
-        let open = |i: usize| crate::dat::tpoints::registered(masks, kind, pts[i].bit);
-        let count = super::thor_lists::Count::of(mine.iter().copied().filter(|&i| open(i)).count(), mine.len());
-        rows.push(check_head(super::thor_lists::count_text(NAMES[kind as usize], count), YELLOW));
-        for i in mine {
-            let on = open(i);
-            if missing && on {
-                continue;
-            }
-            shown += 1;
-            let p = &pts[i];
-            let place = zone_label(Some(w), p.zone);
-            let grid = point_grid(gu.map_regions(), p.zone, p.x, p.z);
-            let state = if on { "unlocked" } else { "locked" };
-            let text = if grid.is_empty() { format!("{place}  {state}") } else { format!("{place}  {grid}  {state}") };
-            rows.push(check_head(text, if on { WHITE } else { GREY }));
-        }
-    }
-    if idx.is_empty() {
-        rows.push(check_head("No warps in the table.".into(), GREY));
-    } else if missing && shown == 0 {
-        rows.push(check_head("Nothing missing.".into(), GREY));
-    }
 }
 
 fn spell_rows(rows: &mut Vec<GRow>, missing: bool, w: &super::World, trust: bool) {
@@ -10518,7 +10638,7 @@ fn key_rows(rows: &mut Vec<GRow>, missing: bool, w: &super::World) {
     }
     let owned = |id: u16| w.has_key_item(id);
     let count = super::thor_lists::keys(&ids, owned);
-    rows.push(check_head(super::thor_lists::count_text("Key items", count), YELLOW));
+    rows.push(check_head(super::thor_lists::count_text("Key Items", count), YELLOW));
     let mut shown = 0usize;
     for (title, items) in cats.iter() {
         let mut block = Vec::new();
@@ -10579,29 +10699,78 @@ fn skill_list(rows: &mut Vec<GRow>, missing: bool, w: &super::World) {
     }
 }
 
-fn guide_rows(
+/// Where you stand, the masks and the open menu. Walking inside one point's area does not change it.
+fn point_wake(
+    w: &super::World,
+    points: &[super::thor_guides::Guide],
+    favs: &std::collections::BTreeSet<u16>,
+    kind: u16,
+) -> u64 {
+    super::thor_guides::world_key(
+        w.pos_zone,
+        w.pos.x,
+        w.pos.z,
+        points,
+        w.point_masks.as_ref(),
+        None,
+        super::thor_guides::fav_key(favs),
+        kind,
+    ) ^ (points.len() as u64) << 32
+        ^ loaded(w)
+        ^ super::event::open_points_key(w, kind)
+}
+
+/// Each nation's conquest regions. Travel is not offered: the overseer menu is not a teleport-point menu.
+fn outpost_rows(name: impl Fn(u8) -> String) -> Vec<GRow> {
+    let total = super::thor_lists::OUTPOST_NATIONS.len() * super::thor_lists::OUTPOST_REGIONS.len();
+    let mut rows = vec![
+        check_head(format!("Outpost warps  {total}"), YELLOW),
+        check_head(super::thor_lists::OUTPOST_STATUS.into(), GREY),
+    ];
+    for &nation in &super::thor_lists::OUTPOST_NATIONS {
+        rows.push(check_head(name(nation), YELLOW));
+        for &region in &super::thor_lists::OUTPOST_REGIONS {
+            rows.push(check_head(name(region), WHITE));
+        }
+    }
+    rows
+}
+
+fn point_rows(
     w: Option<&super::World>,
     gu: &GameUi,
     guides: &[super::thor_guides::Guide],
     ready: bool,
     favs: &std::collections::BTreeSet<u16>,
+    kind: u16,
+    title: &str,
+    word: &str,
+    plural: &str,
 ) -> Vec<GRow> {
     let mut rows = Vec::new();
     let head = |text: String, ink: [u8; 4]| GRow { text, ink, star: None, go: None };
     if !ready {
-        rows.push(head("Waiting for the guide table.".into(), GREY));
+        rows.push(head(format!("Waiting for the {word} table."), GREY));
+        return rows;
+    }
+    if guides.is_empty() {
+        rows.push(head(format!("No {plural} in the table."), GREY));
         return rows;
     }
     let masks = w.and_then(|world| world.point_masks.as_ref());
-    let offered = w.map(super::event::open_guides).unwrap_or_default();
+    if let Some(m) = masks {
+        let done = guides.iter().filter(|g| crate::dat::tpoints::registered(m, kind, g.bit)).count();
+        rows.push(head(super::thor_lists::count_text(title, super::thor_lists::Count::of(done, guides.len())), YELLOW));
+    }
+    let offered = w.map(|world| super::event::open_points(world, kind)).unwrap_or_default();
     if !offered.is_empty() {
-        rows.push(head("Tap Go on a guide this menu lists.".into(), YELLOW));
+        rows.push(head(format!("Tap Go on a {word} this menu lists."), YELLOW));
     } else if masks.is_none() {
-        rows.push(head("Waiting for your guide list.".into(), GREY));
+        rows.push(head(format!("Waiting for your {word} list."), GREY));
     } else {
         let zone = w.map(|world| world.pos_zone).unwrap_or(0);
         let (x, z) = w.map(|world| (world.pos.x, world.pos.z)).unwrap_or((0.0, 0.0));
-        let open = |g: &super::thor_guides::Guide| super::thor_guides::unlocked(masks, g.bit) == Some(true);
+        let open = |g: &super::thor_guides::Guide| super::thor_guides::unlocked(masks, kind, g.bit) == Some(true);
         match super::thor_guides::nearest(zone, x, z, guides, open) {
             Some(id) => {
                 let g = guides.iter().find(|g| g.id == id);
@@ -10609,7 +10778,7 @@ fn guide_rows(
                 let grid = g.map(|g| guide_grid(gu.map_regions(), g)).unwrap_or_default();
                 rows.push(head(format!("Nearest unlocked: {place} {grid}"), YELLOW));
             }
-            None => rows.push(head("No unlocked guide in this zone.".into(), GREY)),
+            None => rows.push(head(format!("No unlocked {word} in this zone."), GREY)),
         }
     }
     let status_n = rows.len();
@@ -10626,7 +10795,7 @@ fn guide_rows(
                 rows.push(head(zone_label(w, zone), WHITE));
                 last = Some(zone);
             }
-            rows.push(guide_line(gu, &guides[i], masks, &offered));
+            rows.push(guide_line(gu, &guides[i], kind, masks, &offered));
         }
     }
     for (name_id, zones) in groups {
@@ -10644,7 +10813,7 @@ fn guide_rows(
             rows.push(head(zone_label(w, *z), WHITE));
             for i in mine {
                 claimed[i] = true;
-                rows.push(guide_line(gu, &guides[i], masks, &offered));
+                rows.push(guide_line(gu, &guides[i], kind, masks, &offered));
             }
         }
     }
@@ -10658,17 +10827,23 @@ fn guide_rows(
                 rows.push(head(zone_label(w, zone), WHITE));
                 last = Some(zone);
             }
-            rows.push(guide_line(gu, &guides[i], masks, &offered));
+            rows.push(guide_line(gu, &guides[i], kind, masks, &offered));
         }
     }
     if rows.len() == status_n {
-        rows.push(head("No survival guides in the table.".into(), GREY));
+        rows.push(head(format!("No {plural} in the table."), GREY));
     }
     rows
 }
 
-fn guide_line(gu: &GameUi, g: &super::thor_guides::Guide, masks: Option<&[u8; 64]>, offered: &[(u32, u16)]) -> GRow {
-    let state = match super::thor_guides::unlocked(masks, g.bit) {
+fn guide_line(
+    gu: &GameUi,
+    g: &super::thor_guides::Guide,
+    kind: u16,
+    masks: Option<&[u8; 64]>,
+    offered: &[(u32, u16)],
+) -> GRow {
+    let state = match super::thor_guides::unlocked(masks, kind, g.bit) {
         Some(true) => "unlocked",
         Some(false) => "locked",
         None => "not yet",
@@ -11599,6 +11774,7 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::GmBack => 44 << 16,
         Wid::GmFallback => 45 << 16,
         Wid::Guide(id, sub) => 49u64 << 32 | (id as u64) << 8 | sub as u64,
+        Wid::Warp(i) => 69 << 16 | i as u64,
         Wid::Prog(i) => 50 << 16 | i as u64,
         Wid::Time(i) => 64 << 16 | i as u64,
         Wid::QuestStep(id, sub) => 51u64 << 32 | (id as u64) << 8 | sub as u64,
@@ -11671,8 +11847,9 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::GmFallback => Kind::GmFallback,
         Wid::Guide(id, 0) => Kind::GuideStar(id),
         Wid::Guide(id, _) => Kind::GuideGo(id),
+        Wid::Warp(i) => Kind::WarpGroup(i),
         Wid::Time(i) => Kind::TimeGroup(i),
-        // 0..7 are section slots. 5 was Maps; pressing it opens Guides. 8 and 9 stay the filters.
+        // 0..7 are section slots. 0 was Guides and 5 was Maps; pressing either opens Warps. 8 and 9 stay the filters.
         Wid::Prog(i) if i < 8 => Kind::ListSec(i),
         Wid::Prog(8) => Kind::ListShow(0),
         Wid::Prog(9) => Kind::ListShow(1),
@@ -11856,28 +12033,35 @@ mod tests {
     fn progress_has_no_maps_section() {
         let names: Vec<&str> = super::PROGRESS_SECTIONS.iter().map(|(_, name)| *name).collect();
         assert!(!names.contains(&"Maps"));
-        assert_eq!(names, ["Guides", "Quests", "Warps", "Spells", "Trusts", "Keys", "Skills"]);
-        assert_eq!(super::PROGRESS_SECTIONS.map(|(id, _)| id), [0, 1, 2, 3, 4, 6, 7]);
+        assert!(!names.contains(&"Guides"));
+        assert!(!names.contains(&"Keys"));
+        assert_eq!(names, ["Quests", "Warps", "Spells", "Trusts", "Key Items", "Skills"]);
+        assert_eq!(super::PROGRESS_SECTIONS.map(|(id, _)| id), [1, 2, 3, 4, 6, 7]);
 
-        // A saved Maps index (5) opens Guides. Keys (6) and Skills (7) stay on their rows.
-        assert_eq!(super::progress_section(5), 0);
+        // A saved Guides index (0) or Maps index (5) opens Warps. Key Items (6) and Skills (7) stay.
+        assert_eq!(super::progress_section(0), 2);
+        assert_eq!(super::progress_section(5), 2);
+        assert_eq!(super::progress_section(2), 2);
         assert_eq!(super::progress_section(6), 6);
         assert_eq!(super::progress_section(7), 7);
+        assert_eq!(super::checklist_for(0), None);
+        assert_eq!(super::checklist_for(2), None);
         assert_eq!(super::checklist_for(5), None);
         assert_eq!(super::checklist_for(6), Some(super::Checklist::Keys));
         assert_eq!(super::checklist_for(7), Some(super::Checklist::Skills));
-        assert_eq!(super::checklist_for(2), Some(super::Checklist::Warps));
 
         let mut m = Model::new();
         m.list_sec = 5;
-        assert_eq!(m.open_section(), 0);
+        assert_eq!(m.open_section(), 2);
         m.settle_list_sec();
-        assert_eq!(m.list_sec, 0, "a saved Maps index opens Guides");
+        assert_eq!(m.list_sec, 2, "a saved Maps index opens Warps");
 
         let mut span = 1.0;
-        m.list_sec = 5;
+        m.list_sec = 0;
+        m.act(Kind::ListSec(0), None, &mut span);
+        assert_eq!(m.list_sec, 2, "a saved Guides index opens Warps");
         m.act(Kind::ListSec(5), None, &mut span);
-        assert_eq!(m.list_sec, 0);
+        assert_eq!(m.list_sec, 2);
         m.act(Kind::ListSec(6), None, &mut span);
         assert_eq!(m.list_sec, 6);
         assert_eq!(super::checklist_for(m.list_sec), Some(super::Checklist::Keys));
@@ -11885,12 +12069,86 @@ mod tests {
         assert_eq!(m.list_sec, 7);
         assert_eq!(super::checklist_for(m.list_sec), Some(super::Checklist::Skills));
 
-        // 5 stays a section slot, so it does not become the quest bar. 8 and 9 stay the filters.
+        // 0 and 5 stay section slots, so they do not become the quest bar. 8 and 9 stay the filters.
+        assert!(matches!(super::kind_of(Wid::Prog(0), 0), Some(Kind::ListSec(0))));
         assert!(matches!(super::kind_of(Wid::Prog(5), 0), Some(Kind::ListSec(5))));
         assert!(matches!(super::kind_of(Wid::Prog(6), 0), Some(Kind::ListSec(6))));
         assert!(matches!(super::kind_of(Wid::Prog(7), 0), Some(Kind::ListSec(7))));
         assert!(matches!(super::kind_of(Wid::Prog(8), 0), Some(Kind::ListShow(0))));
         assert!(matches!(super::kind_of(Wid::Prog(9), 0), Some(Kind::ListShow(1))));
+    }
+
+    #[test]
+    fn warp_group_switches_once() {
+        let mut m = Model::new();
+        m.list_sec = 2;
+        let mut span = 1.0;
+        assert_eq!(m.warp_group, 0);
+        m.act(Kind::WarpGroup(1), None, &mut span);
+        assert_eq!(m.warp_group, 1);
+        assert!(m.warp_group_tapped);
+        let mut cfg = crate::config::Config::default();
+        m.persist_warp_group(&mut cfg);
+        assert_eq!(cfg.thor_warp_group, 1);
+        assert!(!m.warp_group_tapped);
+        m.warp_group = 2;
+        m.persist_warp_group(&mut cfg);
+        assert_eq!(cfg.thor_warp_group, 1, "a frame that was not a tap does not write");
+        m.act(Kind::WarpGroup(9), None, &mut span);
+        assert_eq!(m.warp_group, 0, "an unknown group is home points");
+        m.act(Kind::WarpGroup(2), None, &mut span);
+        assert_eq!(m.warp_group, 2);
+    }
+
+    #[test]
+    fn outpost_rows_name_the_missing_status_and_offer_no_travel() {
+        let rows = super::outpost_rows(|id| format!("R{id}"));
+        assert!(rows.iter().any(|r| r.text == super::super::thor_lists::OUTPOST_STATUS));
+        assert!(rows.iter().all(|r| r.go.is_none() && r.star.is_none()));
+        let nations = rows.iter().filter(|r| r.text == "R0" || r.text == "R1" || r.text == "R2").count();
+        assert_eq!(nations, 3);
+        let regions = super::super::thor_lists::OUTPOST_REGIONS.len() * 3;
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.text.starts_with('R') && r.text != "R0" && r.text != "R1" && r.text != "R2")
+                .count(),
+            regions
+        );
+    }
+
+    #[test]
+    fn key_items_fits_the_narrow_layout() {
+        let layout = thor_logic::screen_layout([720, 720], 3.0);
+        let body = layout.body[2];
+        let label = "Key Items";
+        let w = super::button_w(label, body);
+        let room = (w - 8.0).max(1.0);
+        let glyphs = thor_logic::GLYPH * label.chars().count() as f32;
+        assert!(body >= w, "the narrow page is {body} wide and the button is {w}");
+        assert!(glyphs <= room, "Key Items is {glyphs}px in a {room}px button");
+        assert!(super::PROGRESS_SECTIONS.iter().any(|&(_, name)| name == "Key Items"));
+    }
+
+    #[test]
+    fn pad_reaches_warp_chips_and_rows() {
+        let mut m = Model::new();
+        m.tab = thor_logic::PROGRESS_TAB;
+        m.list_sec = 2;
+        m.warp_group = 0;
+        m.warp_chips = vec![(0, [10.0, 40.0, 100.0, 24.0])];
+        m.guide_btns = vec![(3, 0, [10.0, 140.0, 24.0, 24.0])];
+        let layout = thor_logic::screen_layout([720, 720], 2.0);
+        let ws = m.page_widgets(&layout, &m.focus_in(), &[]);
+        let row = ws.iter().position(|w| matches!(w.id, Wid::Guide(3, 0))).expect("the home point row");
+        let up = thor_focus::step(&ws, row, thor_focus::Dir::Up).expect("a chip is above the row");
+        assert!(matches!(ws[up].id, Wid::Warp(0)), "up from the row landed on {:?}", ws[up].id);
+        let down = thor_focus::step(&ws, up, thor_focus::Dir::Down).expect("the row is below the chip");
+        assert!(matches!(ws[down].id, Wid::Guide(3, 0)), "down from the chip landed on {:?}", ws[down].id);
+
+        m.warp_group = 2;
+        let ws = m.page_widgets(&layout, &m.focus_in(), &[]);
+        assert!(ws.iter().any(|w| matches!(w.id, Wid::Warp(_))));
+        assert!(ws.iter().all(|w| !matches!(w.id, Wid::Guide(_, _))), "outposts have no travel row");
     }
 
     #[test]

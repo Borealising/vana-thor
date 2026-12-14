@@ -174,6 +174,17 @@ pub fn count_text(name: &str, c: Count) -> String {
     format!("{name}  {}/{}", c.done, c.total)
 }
 
+/// Group 0x13 name ids for the conquest regions that have an outpost, in the conquest map's order.
+/// 21 is Dynamis and 23 is the Tavnazian Marquisate. Neither is an outpost region.
+pub const OUTPOST_REGIONS: [u8; 19] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 24];
+
+/// San d'Oria, Bastok and Windurst. Each nation keeps its own outpost set.
+/// The client is not sent those bits. They stay on the server.
+pub const OUTPOST_NATIONS: [u8; 3] = [0, 1, 2];
+
+/// Shown on the outpost list. The client has no unlocked-or-not bit to put in its place.
+pub const OUTPOST_STATUS: &str = "status not sent by the server";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +241,9 @@ mod tests {
         assert_eq!(skill_label(48), "Fishing");
         assert_eq!(skill_label(0), "Skill");
         assert_eq!(count_text("Spells", Count { done: 1, total: 3 }), "Spells  1/3");
+        assert_eq!(OUTPOST_REGIONS.len() * OUTPOST_NATIONS.len(), 57);
+        assert!(!OUTPOST_REGIONS.contains(&21) && !OUTPOST_REGIONS.contains(&23));
+        assert_eq!(OUTPOST_STATUS, "status not sent by the server");
         assert_ne!(fold(&[1, 0]), fold(&[0, 1]));
         assert_ne!(fold_words(&[1]), fold_words(&[2]));
     }

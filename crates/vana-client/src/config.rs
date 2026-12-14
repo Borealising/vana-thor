@@ -683,6 +683,10 @@ pub struct Config {
     /// A missing key is all. The chips on the tab write this.
     #[serde(default)]
     pub thor_time_group: u8,
+    /// Which group the Progress tab's Warps section shows. 0 home points, 1 survival guides,
+    /// 2 outpost warps. A missing key is home points. The chips on that section write this.
+    #[serde(default)]
+    pub thor_warp_group: u8,
     /// The companion's Progress tab. On, the tab is in the row. Default on, including a config saved
     /// before this field existed. Off leaves it out of the row.
     #[serde(default = "default_on")]
@@ -1276,6 +1280,7 @@ impl Default for Config {
             thor_gm_tab: false,
             thor_time_tab: true,
             thor_time_group: 0,
+            thor_warp_group: 0,
             thor_progress_tab: true,
             thor_treasure_tab: true,
             thor_open_treasure: true,
@@ -2179,6 +2184,18 @@ mod tests {
         assert_eq!(ferries.thor_time_group, 1);
         let back: Config = serde_json::from_str(&serde_json::to_string(&ferries).unwrap()).unwrap();
         assert_eq!(back.thor_time_group, 1);
+    }
+
+    /// Warps opens on Home Points. A config saved before the field existed does too.
+    #[test]
+    fn warp_group_defaults_to_home_points() {
+        assert_eq!(Config::default().thor_warp_group, 0);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.thor_warp_group, 0);
+        let guides: Config = serde_json::from_str(r#"{"thor_warp_group": 1}"#).unwrap();
+        assert_eq!(guides.thor_warp_group, 1);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&guides).unwrap()).unwrap();
+        assert_eq!(back.thor_warp_group, 1);
     }
 
     /// The Progress tab is on unless the setting says off, including a config saved before the field existed.
