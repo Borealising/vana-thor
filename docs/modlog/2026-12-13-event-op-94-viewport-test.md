@@ -54,8 +54,9 @@ each function named here sits 0xf0 higher (the older address is in brackets).
 - Ours, not retail's: a faded actor's two passes are kept to its box's screen rect (render `faded_rect`; the
   comment on render `faded_one` has retail's side, not read again for this). An actor with either bit gets the
   whole viewport (`fade_screen`), since its model need not be at its box: with the rect, a fighter of the duel
-  would be cut to the box's rect for as long as it was faded. Not seen in game: no frame of the duel with a
-  fighter faded and its box partly on the screen was looked for.
+  would be cut to the box's rect for as long as it was faded.
 - Seen with the change (2026-12-13): the scene replayed on a local server, both fighters drawn through the whole
-  duel.
+  duel. Seen again with the fade change (2026-12-14, the same scene on a local server): both fighters drawn
+  through the duel, and a translucent fighter drawn whole, not cut to a rectangle. Not seen: an actor with op
+  0x94 and no skeleton box, as none is known.
 - Open: no 0x00E with @0x28 bit 7 set has been looked for in a capture, so the packet bit's half is not seen.
