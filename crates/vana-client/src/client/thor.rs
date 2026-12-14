@@ -736,6 +736,8 @@ fn state_hash(
     h ^= WIKI_EXTERNAL.load(Ordering::Relaxed) as u64;
     h ^= density.to_bits() as u64;
     let Phase::World(w) = phase else { return h ^ 0x9e37 };
+    // The floating card is drawn on every tab. A new drop, a lot, or a pass has to wake the panel.
+    h = mix(h, model.loot_card_bits(Some(w)));
     // A server menu covers every tab. Its open, cursor, and text have to wake the panel, or the
     // bottom screen stays on the page underneath while the top screen has already hidden its window.
     h = hash_gmtell(h, w);

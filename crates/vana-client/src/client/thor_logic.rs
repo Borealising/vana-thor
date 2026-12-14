@@ -438,6 +438,153 @@ pub fn scroll_pad(tab: u8, occlude: f32) -> f32 {
     if tab == 0 || reserves_bar(tab) { 0.0 } else { occlude.max(0.0) }
 }
 
+/// Why the floating Lot / Pass card is drawn, or hidden. Each flag is one cover from the companion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LootGate {
+    /// Companion setting "Loot buttons on every tab".
+    pub enabled: bool,
+    /// At least one item this character can still lot or pass.
+    pub waiting: bool,
+    /// The Treasure tab is the open page.
+    pub treasure: bool,
+    pub map_tools: bool,
+    /// The More sheet, or the pins list.
+    pub sheet: bool,
+    pub rules: bool,
+    /// Help, or an item card.
+    pub item_card: bool,
+    pub chip: bool,
+    /// The collapsed tab menu.
+    pub collapsed: bool,
+    pub popup: bool,
+    /// A server menu, or the crossbar slot list.
+    pub menu: bool,
+    /// The crossbar overlay (LT/RT held on a tab other than Crossbar).
+    pub cross: bool,
+    /// The Keyboard tab, or the software keyboard.
+    pub keyboard: bool,
+    /// A text field has focus.
+    pub text: bool,
+}
+
+impl LootGate {
+    /// Waiting loot, the setting on, and nothing covering the page.
+    pub const fn ready() -> Self {
+        Self {
+            enabled: true,
+            waiting: true,
+            treasure: false,
+            map_tools: false,
+            sheet: false,
+            rules: false,
+            item_card: false,
+            chip: false,
+            collapsed: false,
+            popup: false,
+            menu: false,
+            cross: false,
+            keyboard: false,
+            text: false,
+        }
+    }
+
+    pub fn shows(self) -> bool {
+        self.enabled
+            && self.waiting
+            && !self.treasure
+            && !self.map_tools
+            && !self.sheet
+            && !self.rules
+            && !self.item_card
+            && !self.chip
+            && !self.collapsed
+            && !self.popup
+            && !self.menu
+            && !self.cross
+            && !self.keyboard
+            && !self.text
+    }
+}
+
+/// The floating card: icon, name, and two round buttons, sitting above `pill`.
+#[derive(Clone, Copy, Debug)]
+pub struct LootCard {
+    pub card: [f32; 4],
+    pub icon: [f32; 4],
+    pub name: [f32; 4],
+    pub lot: [f32; 4],
+    pub pass: [f32; 4],
+    /// Added to the list's bottom inset while the card shows. From the card's top to the pill's top,
+    /// so the last row can sit clear of the card the same way it already sits clear of the pill.
+    pub inset: f32,
+}
+
+/// What a point on the card does. A bubble is chosen before the card body, and either before `page`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LootHit {
+    Lot,
+    Pass,
+    Open,
+    Page,
+}
+
+fn rect_has(p: [f32; 2], r: [f32; 4]) -> bool {
+    p[0] >= r[0] && p[1] >= r[1] && p[0] < r[0] + r[2] && p[1] < r[1] + r[3]
+}
+
+/// Lot, Pass, or the card body, ahead of a page control that contains the same point.
+pub fn loot_hit(p: [f32; 2], card: &LootCard, page: [f32; 4]) -> Option<LootHit> {
+    if rect_has(p, card.lot) {
+        Some(LootHit::Lot)
+    } else if rect_has(p, card.pass) {
+        Some(LootHit::Pass)
+    } else if rect_has(p, card.card) {
+        Some(LootHit::Open)
+    } else if rect_has(p, page) {
+        Some(LootHit::Page)
+    } else {
+        None
+    }
+}
+
+/// A compact card centred above the nav pill. The pill rect is only read: the bar stays where it is.
+/// The drop shadow under the shell is kept off the pill. Bubbles stay thumb-sized until the panel
+/// cannot hold them, then they shrink together so nothing is clipped.
+pub fn loot_card(layout: &ScreenLayout, pill: [f32; 4]) -> LootCard {
+    let lw = layout.size[0] as f32;
+    let margin = (14.0 * nav_factor(layout)).max(4.0);
+    let gap = layout.gap.max(4.0);
+    // `paint_nav_shell` draws the shadow 3 units below the rect.
+    let shadow = 4.0;
+    let avail_w = (lw - margin * 2.0).max(16.0);
+    let room_h = (pill[1] - shadow - gap).max(4.0);
+    let min_name = GLYPH * 3.0;
+    let mut side = layout.target.max(8.0).min(room_h);
+    let overhead = gap * 5.0 + min_name;
+    if side * 3.0 + overhead > avail_w {
+        side = ((avail_w - overhead) / 3.0).max(4.0).min(room_h);
+    }
+    if side * 3.0 + gap * 5.0 + 4.0 > avail_w {
+        side = ((avail_w - gap * 5.0 - 4.0) / 3.0).max(4.0).min(room_h);
+    }
+    side = side.min(room_h).max(4.0);
+    let name_w = (avail_w - side * 3.0 - gap * 5.0).clamp(4.0, GLYPH * 18.0);
+    let card_w = side * 3.0 + name_w + gap * 5.0;
+    let card_h = side;
+    let card_x = (margin + (avail_w - card_w) * 0.5).max(0.0);
+    let card_y = (pill[1] - shadow - gap - card_h).max(0.0);
+    let mut x = card_x + gap;
+    let icon = [x, card_y, side, side];
+    x += side + gap;
+    let name = [x, card_y, name_w, card_h];
+    x += name_w + gap;
+    let lot = [x, card_y, side, side];
+    x += side + gap;
+    let pass = [x, card_y, side, side];
+    let inset = (pill[1] - card_y).max(card_h);
+    LootCard { card: [card_x, card_y, card_w, card_h], icon, name, lot, pass, inset }
+}
+
 /// Map, Chat, Party, Progress, Crossbar.
 pub const DEFAULT_NAV_PINS: [u8; 5] = [0, CHAT_TAB, 2, PROGRESS_TAB, CROSSBAR_TAB];
 
@@ -4381,5 +4528,69 @@ mod tests {
         assert_eq!(watch_loot(&mut w, 0, true, true, false, &b).tab, 0);
         let both = [drop(2, 11), drop(3, 12)];
         assert_eq!(watch_loot(&mut w, 0, true, true, false, &both).tab, TREASURE_TAB);
+    }
+
+    #[test]
+    fn the_loot_card_hides_for_each_cover() {
+        let open = LootGate::ready();
+        assert!(open.shows(), "waiting loot draws the card");
+        assert!(!LootGate { enabled: false, ..open }.shows(), "the setting");
+        assert!(!LootGate { waiting: false, ..open }.shows(), "nothing left to lot or pass");
+        let covered = [
+            LootGate { treasure: true, ..open },
+            LootGate { map_tools: true, ..open },
+            LootGate { sheet: true, ..open },
+            LootGate { rules: true, ..open },
+            LootGate { item_card: true, ..open },
+            LootGate { chip: true, ..open },
+            LootGate { collapsed: true, ..open },
+            LootGate { popup: true, ..open },
+            LootGate { menu: true, ..open },
+            LootGate { cross: true, ..open },
+            LootGate { keyboard: true, ..open },
+            LootGate { text: true, ..open },
+        ];
+        for gate in covered {
+            assert!(!gate.shows(), "{gate:?}");
+        }
+    }
+
+    #[test]
+    fn the_loot_card_fits_above_the_pill() {
+        // Landscape, portrait, and a narrow panel. The pill is not moved.
+        for (px, density) in [([1240u32, 1080], 2.0), ([1080u32, 1920], 2.0), ([800u32, 480], 2.0)] {
+            let l = screen_layout(px, density);
+            let panel = [0.0, 0.0, l.size[0] as f32, l.size[1] as f32];
+            for shrunk in [false, true] {
+                let bar = nav_geom(&l, &DEFAULT_NAV_PINS, 5, shrunk, 0);
+                let pill = bar.pill;
+                let c = loot_card(&l, pill);
+                assert_eq!(nav_geom(&l, &DEFAULT_NAV_PINS, 5, shrunk, 0).pill, pill, "the pill stays {px:?}");
+                assert!(fully_inside(c.card, panel), "card {:?} on {px:?} shrunk={shrunk}", c.card);
+                for r in [c.icon, c.name, c.lot, c.pass] {
+                    assert!(fully_inside(r, c.card), "piece {r:?} leaves the card on {px:?}");
+                    assert!(r[2] > 4.0 && r[3] > 4.0, "clipped {r:?}");
+                }
+                assert!(c.card[1] + c.card[3] + 3.0 <= pill[1] + 0.6, "shadow meets the pill {c:?} {pill:?}");
+                assert!(!strict_overlap(c.lot, c.pass), "bubbles overlap on {px:?}");
+                assert!(!strict_overlap(c.name, c.lot), "the name covers Lot on {px:?}");
+                assert!((c.lot[2] - c.lot[3]).abs() < 0.6, "Lot is round");
+                assert!(c.lot[2] + 0.6 >= l.target * 0.75, "Lot is thumb-sized {} vs {}", c.lot[2], l.target);
+                assert!(c.inset + 0.6 >= c.card[3], "the list inset covers the card");
+            }
+        }
+    }
+
+    #[test]
+    fn a_loot_card_bubble_wins_over_the_page_under_it() {
+        let l = screen_layout([1240, 1080], 2.0);
+        let pill = nav_geom(&l, &DEFAULT_NAV_PINS, 5, false, 0).pill;
+        let c = loot_card(&l, pill);
+        let page = [0.0, 0.0, l.size[0] as f32, l.size[1] as f32];
+        let mid = |r: [f32; 4]| [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
+        assert_eq!(loot_hit(mid(c.lot), &c, page), Some(LootHit::Lot));
+        assert_eq!(loot_hit(mid(c.pass), &c, page), Some(LootHit::Pass));
+        assert_eq!(loot_hit(mid(c.name), &c, page), Some(LootHit::Open));
+        assert_eq!(loot_hit([4.0, 4.0], &c, page), Some(LootHit::Page));
     }
 }

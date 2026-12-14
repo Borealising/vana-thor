@@ -250,6 +250,10 @@ enum Kind {
     Pool(u8),
     /// Lot, Pass, Lot all, Pass all.
     Lot(u8),
+    /// Floating Lot (0) or Pass (1), above the bar.
+    Bubble(u8),
+    /// The floating card, off the bubbles. Opens the Treasure tab.
+    BubbleOpen,
     /// A Loot Rules switch, or 4 for Install loot-rules.
     Rule(u8),
     /// Opens the Loot Rules sheet.
@@ -504,6 +508,12 @@ pub struct Model {
     progress_tab: bool,
     /// Config `thor_treasure_tab`. Off, the Treasure tab is not in the row.
     treasure_tab: bool,
+    /// Config `thor_loot_bubbles`. Off, the floating Lot / Pass card is never drawn.
+    loot_bubbles: bool,
+    /// The floating card is drawn. [`Self::loot_bits`] is what the frame hash reads.
+    loot_show: bool,
+    /// Whether the card shows, and which item. Mixed into [`Self::stamp`].
+    loot_bits: u64,
     /// Which tab to restore when the pool empties, and which drops have already opened it.
     loot_watch: super::thor_logic::LootWatch,
     /// The Loot Rules sheet is open. The pool page itself is only the rows and the Lot line.
@@ -993,6 +1003,9 @@ impl Model {
             time_chips: Vec::new(),
             progress_tab: true,
             treasure_tab: true,
+            loot_bubbles: true,
+            loot_show: false,
+            loot_bits: 0,
             loot_watch: super::thor_logic::LootWatch::new(),
             rules_open: false,
             pool_at: None,
@@ -1305,6 +1318,7 @@ impl Model {
         let fold = |h: u64, v: u64| h.wrapping_mul(0x100000001b3).wrapping_add(v);
         let pick = self.pool_at.map(|p| p.slot as u64 ^ (p.item as u64) << 8 ^ p.start as u64).unwrap_or(0);
         h = fold(h, pick);
+        h = fold(h, self.loot_bits);
         h = fold(h, self.rules_open as u64);
         h = fold(h, self.time_group as u64);
         let mut note = 0u64;
@@ -1564,6 +1578,7 @@ impl Model {
         self.expire_note(now);
         self.note_world(w.as_deref(), now);
         self.take_habitat_reset(w.as_ref().map(|world| world.pos_zone));
+        self.note_loot_card(cfg.thor_loot_bubbles, w.as_deref());
         for (i, ev) in events.iter().enumerate() {
             self.ev_at = stamps.get(i).copied().flatten().filter(|t| *t <= now);
             match *ev {
@@ -1598,6 +1613,8 @@ impl Model {
         let held = self.tick_hold(now, w.as_deref_mut(), cfg);
         // After this frame's taps, so a press aimed at the page underneath is not retargeted onto Treasure.
         self.note_pool_open(cfg.thor_open_treasure, w.as_deref_mut());
+        // A lot, a pass, or a tab change in this batch moves or hides the card before the next paint.
+        self.note_loot_card(cfg.thor_loot_bubbles, w.as_deref());
         held
     }
 
@@ -2395,6 +2412,8 @@ impl Model {
             }
             return false;
         }
+        let enabled = self.loot_bubbles;
+        self.note_loot_card(enabled, w.as_deref());
         let spots = self.spot_hits();
         let ws = self.page_widgets(layout, &self.focus_in(), &spots);
         let mut release = false;
@@ -2876,6 +2895,10 @@ impl Model {
         {
             return Some(k);
         }
+        // Ahead of the page, so a bubble is not a map pan or a list row.
+        if let Some(k) = self.loot_at(p, &layout, w) {
+            return Some(k);
+        }
         let page_layout = self.view_for(&layout);
         if self.tab == 4 && self.picker_open() {
             return self.picker_touch(p, &page_layout, w);
@@ -3123,7 +3146,16 @@ impl Model {
     /// The page rectangle `draw` uses, so a stale hit lands on the same row.
     fn view_for(&self, layout: &thor_logic::ScreenLayout) -> thor_logic::ScreenLayout {
         let bar = self.current_nav(layout);
-        thor_logic::page_for(layout, self.tab, bar.occlude)
+        thor_logic::page_for(layout, self.tab, bar.occlude + self.loot_extra(layout))
+    }
+
+    /// Extra bottom inset while the floating card is up. Zero when it is hidden.
+    fn loot_extra(&self, layout: &thor_logic::ScreenLayout) -> f32 {
+        if !self.loot_show {
+            return 0.0;
+        }
+        let bar = self.current_nav(layout);
+        thor_logic::loot_card(layout, bar.pill).inset
     }
 
     /// The bar or the sheet under this point, ahead of whatever page is drawn there.
@@ -3778,6 +3810,8 @@ impl Model {
                 }
             }
             Kind::Lot(i) => self.lot_press(w.as_deref_mut(), i),
+            Kind::Bubble(i) => self.bubble_press(w, i == 1),
+            Kind::BubbleOpen => self.change_tab(super::thor_logic::TREASURE_TAB, w),
             Kind::Rule(i) => self.rule_press(w.as_deref_mut(), i),
             Kind::LootRules => {
                 self.rules_open = true;
@@ -4587,6 +4621,8 @@ impl Model {
         self.note_server_menu(w);
         self.hits.clear();
         self.hits_stale = false;
+        let enabled = self.loot_bubbles;
+        self.note_loot_card(enabled, w);
         self.chip_paint.clear();
         self.keys_overflow = false;
         self.row_h = layout.target;
@@ -4600,7 +4636,7 @@ impl Model {
         // control lays that control out above the bar, and grows when the bar is shrunk.
         let bar = self.current_nav(layout);
         let page = self.view_for(layout);
-        self.nav_clear = thor_logic::scroll_pad(self.tab, bar.occlude);
+        self.nav_clear = thor_logic::scroll_pad(self.tab, bar.occlude + self.loot_extra(layout));
         let page = &page;
         match self.tab {
             0 => self.map_page(gu, w, layout, span, map),
@@ -4630,6 +4666,8 @@ impl Model {
         }
         let help_layout = thor_logic::help_page(layout, bar.occlude);
         self.help_window(gu, w, &help_layout);
+        // After the page, before the bar, so a bubble wins over the page and the pill stays on top.
+        self.paint_loot_card(gu, w, layout);
         if self.nav_sheet {
             self.draw_sheet(gu, layout);
         } else {
@@ -4713,6 +4751,7 @@ impl Model {
             progress_tab: self.progress_tab,
             treasure_tab: self.treasure_tab,
             rules_open: self.rules_open,
+            loot_card: self.loot_show,
             bestiary_tab: self.bestiary_tab,
             picker: self.picker_open(),
             picker_zone: self.show_zone_button(),
@@ -4854,6 +4893,84 @@ impl Model {
             } else {
                 super::treasure::cast_lot(world, index, item);
             }
+        }
+    }
+
+    /// Lot or Pass on the floating card. The same packets as the Treasure tab's buttons, for the
+    /// oldest item this character has not answered yet.
+    fn bubble_press(&mut self, w: Option<&mut super::World>, pass: bool) {
+        let Some(world) = w else { return };
+        let rows = pool_slots(world);
+        let Some(slot) = super::thor_loot::oldest_waiting(&rows) else { return };
+        self.pool_at = Some(PoolPick { slot: slot.index, item: slot.item, start: slot.start });
+        self.lot_press(Some(world), if pass { 1 } else { 0 });
+    }
+
+    /// The card's hash bits, from the pool and whatever is covering the page.
+    pub(super) fn loot_card_bits(&self, w: Option<&super::World>) -> u64 {
+        let pick = self.bubble_pick(w);
+        let show = self.loot_gate(w).shows();
+        if !show {
+            return 0;
+        }
+        let Some(p) = pick else { return 1 };
+        1 | (p.slot as u64) << 8 | (p.item as u64) << 16 | (p.start as u64) << 32
+    }
+
+    fn note_loot_card(&mut self, enabled: bool, w: Option<&super::World>) {
+        self.loot_bubbles = enabled;
+        self.loot_bits = self.loot_card_bits(w);
+        self.loot_show = self.loot_bits & 1 == 1;
+    }
+
+    fn bubble_pick(&self, w: Option<&super::World>) -> Option<PoolPick> {
+        let world = w?;
+        let rows = pool_slots(world);
+        let slot = super::thor_loot::oldest_waiting(&rows)?;
+        Some(PoolPick { slot: slot.index, item: slot.item, start: slot.start })
+    }
+
+    fn loot_gate(&self, w: Option<&super::World>) -> super::thor_logic::LootGate {
+        super::thor_logic::LootGate {
+            enabled: self.loot_bubbles,
+            waiting: self.bubble_pick(w).is_some(),
+            treasure: self.tab == super::thor_logic::TREASURE_TAB,
+            map_tools: self.map_tools,
+            sheet: self.nav_sheet || self.pins_open,
+            rules: self.rules_open,
+            item_card: self.help.is_some() || self.gear.is_some(),
+            chip: self.chip_action.is_some(),
+            collapsed: self.menu_open,
+            popup: self.popup.is_some(),
+            menu: self.server_menu || self.cross_edit != 0,
+            cross: self.cross_held.is_some() && self.tab != super::thor_logic::CROSSBAR_TAB,
+            keyboard: self.tab == 4 || w.is_some_and(|world| world.swkbd.is_some()),
+            text: w.is_some_and(|world| world.typing)
+                || self.tell.is_some()
+                || self.search_on
+                || self.finding()
+                || self.ask.is_some()
+                || self.pin_edit.is_some(),
+        }
+    }
+
+    /// A bubble or the card body, before the page under it. The bar is tested first by the caller.
+    fn loot_at(
+        &self,
+        p: [f32; 2],
+        layout: &thor_logic::ScreenLayout,
+        w: Option<&super::World>,
+    ) -> Option<Kind> {
+        if !self.loot_gate(w).shows() {
+            return None;
+        }
+        let bar = self.current_nav(layout);
+        let card = thor_logic::loot_card(layout, bar.pill);
+        match thor_logic::loot_hit(p, &card, [0.0; 4]) {
+            Some(thor_logic::LootHit::Lot) => Some(Kind::Bubble(0)),
+            Some(thor_logic::LootHit::Pass) => Some(Kind::Bubble(1)),
+            Some(thor_logic::LootHit::Open) => Some(Kind::BubbleOpen),
+            _ => None,
         }
     }
 
@@ -6098,6 +6215,54 @@ impl Model {
         }
         let label = fit_label(gu, super::thor_loot::RULES_BUTTON, chrome.rules[2] - 8.0);
         self.button(gu, chrome.rules, &label, Kind::LootRules);
+    }
+
+    /// Lot and Pass above the bar. The body hit is pushed first, so the bubbles win a shared point.
+    fn paint_loot_card(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        if !self.loot_show {
+            return;
+        }
+        let Some(world) = w else { return };
+        let rows = pool_slots(world);
+        let Some(slot) = super::thor_loot::oldest_waiting(&rows) else { return };
+        let n = super::thor_loot::waiting_count(&rows);
+        let item = slot.item;
+        let name = item_name(world, item);
+        let cache = world.item_info.as_deref().map(|c| c as &dyn ItemInfo);
+        let bar = self.current_nav(layout);
+        let geom = thor_logic::loot_card(layout, bar.pill);
+        paint_nav_shell(gu, geom.card);
+        self.hits.push((geom.card, Kind::BubbleOpen));
+        self.icon(gu, cache, item, geom.icon[0], geom.icon[1], geom.icon[2].min(geom.icon[3]));
+        let mark = super::thor_loot::waiting_mark(n);
+        let mark_w = mark.as_ref().map(|m| gu.text_width(m) + 8.0).unwrap_or(0.0);
+        let name_room = (geom.name[2] - mark_w).max(1.0);
+        let label = fit_label(gu, &name, name_room);
+        let y = geom.name[1] + (geom.name[3] - 16.0) * 0.5;
+        gu.companion_text(&label, geom.name[0], y, 0, WHITE);
+        if let Some(mark) = mark {
+            let x = geom.name[0] + geom.name[2] - gu.text_width(&mark);
+            gu.companion_text(&mark, x.max(geom.name[0]), y, 0, YELLOW);
+        }
+        self.paint_loot_bubble(gu, geom.lot, "Lot", Kind::Bubble(0));
+        self.paint_loot_bubble(gu, geom.pass, "Pass", Kind::Bubble(1));
+    }
+
+    fn paint_loot_bubble(&mut self, gu: &mut GameUi, r: [f32; 4], label: &str, kind: Kind) {
+        if r[2] < 1.0 || r[3] < 1.0 {
+            return;
+        }
+        paint_pill(gu, r, NAVY);
+        paint_pill_rim(gu, r, GOLD, 1.5);
+        if self.press == Some(kind) {
+            paint_pill(gu, inset_rect(r, 3.0), [1.0, 0.92, 0.55, 0.28]);
+        }
+        let room = (r[2] - 6.0).max(1.0);
+        let tw = gu.text_width(label);
+        let scale = if tw > room && tw > 1.0 { (room / tw).clamp(0.45, 1.0) } else { 1.0 };
+        let y = r[1] + (r[3] - 16.0 * scale) * 0.5;
+        gu.companion_text_scaled(label, r[0] + r[2] * 0.5, y, 1, YELLOW, scale);
+        self.hits.push((r, kind));
     }
 
     /// Vana'diel time in a card, then departures soonest first. The list scrolls clear of the pill.
@@ -10988,6 +11153,10 @@ fn fill_macros(out: &mut Vec<CrossPick>, w: &super::World) {
     }
 }
 
+fn pool_slots(world: &super::World) -> Vec<super::thor_loot::PoolSlot> {
+    world.treasure.iter().enumerate().map(|(i, s)| super::thor_loot::PoolSlot::from_slot(i as u8, s)).collect()
+}
+
 fn item_name(w: &super::World, id: u16) -> String {
     w.item_info.as_ref().and_then(|c| c.item(id)).map(|it| it.name.clone()).unwrap_or_else(|| format!("{id}"))
 }
@@ -11359,6 +11528,7 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::QuestStep(id, sub) => 51u64 << 32 | (id as u64) << 8 | sub as u64,
         Wid::Pool(i) => 52 << 16 | i as u64,
         Wid::Loot(i) => 53 << 16 | i as u64,
+        Wid::Bubble(i) => 68 << 16 | i as u64,
         Wid::Rule(i) => 54 << 16 | i as u64,
         Wid::LootRules => 62 << 16,
         Wid::RulesBack => 63 << 16,
@@ -11435,6 +11605,9 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::QuestStep(id, _) => Kind::QuestOpen(id),
         Wid::Pool(i) => Kind::Pool(i),
         Wid::Loot(i) => Kind::Lot(i),
+        Wid::Bubble(0) => Kind::Bubble(0),
+        Wid::Bubble(1) => Kind::Bubble(1),
+        Wid::Bubble(_) => return None,
         Wid::Rule(i) => Kind::Rule(i),
         Wid::LootRules => Kind::LootRules,
         Wid::RulesBack => Kind::RulesBack,
@@ -12346,6 +12519,17 @@ mod tests {
         std::fs::write(&path, br#"{"thor_auto_scan":30}"#).unwrap();
         assert_eq!(crate::config::Config::load_from(&path).thor_auto_scan, 20);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_loot_card_changes_the_frame_hash() {
+        let mut m = Model::new();
+        let h0 = m.stamp();
+        m.loot_bits = 1;
+        assert_ne!(m.stamp(), h0, "showing the card redraws");
+        let shown = m.stamp();
+        m.loot_bits = 1 | (4u64 << 16) | (9u64 << 32);
+        assert_ne!(m.stamp(), shown, "the next item redraws");
     }
 
     #[test]

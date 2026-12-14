@@ -120,6 +120,8 @@ pub enum Wid {
     Pool(u8),
     /// Lot, Pass, Lot all, Pass all.
     Loot(u8),
+    /// Floating Lot (0) or Pass (1) above the bar.
+    Bubble(u8),
     /// A Loot Rules switch, or 4 for Install loot-rules.
     Rule(u8),
     /// Opens the Loot Rules sheet.
@@ -258,6 +260,8 @@ pub struct FocusIn {
     pub map_tools: bool,
     /// Freehand drawing is on, so the tools spot is the Done plate.
     pub draw_on: bool,
+    /// The floating Lot / Pass card is drawn above the bar.
+    pub loot_card: bool,
 }
 
 impl Default for FocusIn {
@@ -309,6 +313,7 @@ impl Default for FocusIn {
             nav_sheet: false,
             map_tools: false,
             draw_on: false,
+            loot_card: false,
         }
     }
 }
@@ -1103,6 +1108,13 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         }
     }
     out.retain(|w| w.rect[2] > 1.0 && w.rect[3] > 1.0);
+    // Above the pill, so the clip that stops page rows at the bar does not eat them.
+    // Treasure keeps its own Lot and Pass row.
+    if page.loot_card && page.tab != thor_logic::TREASURE_TAB {
+        let card = thor_logic::loot_card(layout, bar.pill);
+        push(&mut out, Wid::Bubble(0), card.lot);
+        push(&mut out, Wid::Bubble(1), card.pass);
+    }
     push_nav(&mut out, &page_layout, page, &pins, pin_n);
     out
 }
@@ -1509,6 +1521,24 @@ mod tests {
             let done = widgets(&layout, &drawing);
             assert!(done.iter().any(|w| w.id == Wid::MapDraw), "Done plate {px:?}");
             assert!(!done.iter().any(|w| w.id == Wid::MapTools));
+        }
+    }
+
+    #[test]
+    fn the_loot_card_bubbles_take_pad_focus() {
+        for (px, density) in [([1240u32, 1080], 2.0), ([1080u32, 1920], 2.0), ([800u32, 480], 2.0)] {
+            let layout = thor_logic::screen_layout(px, density);
+            let page = FocusIn { loot_card: true, tab: 0, ..FocusIn::default() };
+            let ws = widgets(&layout, &page);
+            let lot = ws.iter().position(|w| w.id == Wid::Bubble(0)).expect("Lot");
+            let pass = ws.iter().position(|w| w.id == Wid::Bubble(1)).expect("Pass");
+            assert_eq!(step(&ws, lot, Dir::Right), Some(pass), "{px:?}");
+            assert_eq!(step(&ws, pass, Dir::Left), Some(lot), "{px:?}");
+            assert!(connected(&ws), "loot card graph {px:?}");
+            assert_moves_forward(&ws, &format!("loot card {px:?}"));
+            let treasure = FocusIn { loot_card: true, tab: thor_logic::TREASURE_TAB, ..FocusIn::default() };
+            let pool = widgets(&layout, &treasure);
+            assert!(pool.iter().all(|w| !matches!(w.id, Wid::Bubble(_))), "Treasure keeps its own buttons");
         }
     }
 

@@ -695,6 +695,11 @@ pub struct Config {
     /// before this field existed. Off leaves the companion on the tab the player picked.
     #[serde(default = "default_on")]
     pub thor_open_treasure: bool,
+    /// Lot and Pass on a card above the bar, on every tab except Treasure, while loot is waiting.
+    /// Default on, including a config saved before this field existed. Separate from
+    /// [`Self::thor_open_treasure`].
+    #[serde(default = "default_on")]
+    pub thor_loot_bubbles: bool,
     /// The companion's Bestiary tab. On, the tab is in the row. Default on, including a config saved
     /// before this field existed. Off leaves it out of the row.
     #[serde(default = "default_on")]
@@ -1274,6 +1279,7 @@ impl Default for Config {
             thor_progress_tab: true,
             thor_treasure_tab: true,
             thor_open_treasure: true,
+            thor_loot_bubbles: true,
             thor_bestiary_tab: true,
             thor_crossbar_top: false,
             thor_crossbar_top_migrated: true,
@@ -2205,6 +2211,19 @@ mod tests {
         assert!(!off.thor_open_treasure);
         let back: Config = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
         assert!(!back.thor_open_treasure);
+    }
+
+    /// Loot buttons on every tab are on unless the setting says off, including a config saved before the field existed.
+    #[test]
+    fn loot_card_setting_defaults_on() {
+        assert!(Config::default().thor_loot_bubbles);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(old.thor_loot_bubbles);
+        let off: Config = serde_json::from_str(r#"{"thor_loot_bubbles": false}"#).unwrap();
+        assert!(!off.thor_loot_bubbles);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!back.thor_loot_bubbles);
+        assert!(back.thor_open_treasure, "the two settings are separate");
     }
 
     /// The Bestiary tab is on unless the setting says off, including a config saved before the field existed.

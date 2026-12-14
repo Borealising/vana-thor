@@ -96,6 +96,21 @@ pub fn targets(slots: &[PoolSlot]) -> Vec<u8> {
     rows.into_iter().map(|s| s.index).collect()
 }
 
+/// The floating card's item: still waiting for this character, oldest StartTime, then the slot index.
+pub fn oldest_waiting(slots: &[PoolSlot]) -> Option<&PoolSlot> {
+    slots.iter().filter(|s| eligible(s)).min_by(|a, b| a.start.cmp(&b.start).then(a.index.cmp(&b.index)))
+}
+
+/// How many items this character can still lot or pass.
+pub fn waiting_count(slots: &[PoolSlot]) -> usize {
+    slots.iter().filter(|s| eligible(s)).count()
+}
+
+/// `1/N` when more than one item is still waiting. The card always shows the oldest, so the place is 1.
+pub fn waiting_mark(n: usize) -> Option<String> {
+    (n > 1).then(|| format!("1/{n}"))
+}
+
 /// Our lot, or Pass, for the row.
 pub fn mine_label(s: &PoolSlot) -> String {
     if passed(s) {
@@ -658,5 +673,35 @@ mod tests {
             assert!(list[1] + list[3] <= back[1] + 0.6, "sheet list covers Back");
             assert!((back[3] - chrome.lots[0][3]).abs() < 0.6, "Back is the same height as Lot");
         }
+    }
+
+    #[test]
+    fn the_loot_card_takes_the_oldest_item_still_waiting() {
+        // Lotted, passed, then two still waiting. The older start wins; an equal start keeps the lower slot.
+        let rows = vec![
+            slot(0, 2, 10, 50, 2, 0),
+            slot(1, 2, 11, 5, 1, 0),
+            slot(2, 2, 12, 40, 0, 0),
+            slot(3, 2, 13, 20, 0, 0),
+            slot(4, 2, 14, 20, 0, 0),
+            slot(5, 0, 15, 1, 0, 0),
+            slot(6, 2, 16, 8, 0, 4),
+            slot(7, 2, 17, 9, 0, -1),
+        ];
+        let oldest = oldest_waiting(&rows).unwrap();
+        assert_eq!(oldest.index, 3);
+        assert_eq!(oldest.item, 13);
+        assert_eq!(waiting_count(&rows), 3);
+        assert_eq!(waiting_mark(1), None);
+        assert_eq!(waiting_mark(3).as_deref(), Some("1/3"));
+        let left: Vec<u8> = [rows[2].clone(), rows[3].clone(), rows[4].clone()]
+            .iter()
+            .filter(|s| eligible(s))
+            .map(|s| s.index)
+            .collect();
+        assert_eq!(left, vec![2, 3, 4]);
+        let answered = [rows[0].clone(), rows[1].clone(), rows[6].clone(), rows[7].clone()];
+        assert!(answered.iter().all(|s| !eligible(s)));
+        assert!(oldest_waiting(&answered).is_none());
     }
 }
