@@ -2296,7 +2296,7 @@ pub const EVENTS: &[Event] = &[
     },
     Event {
         name: "sound_end",
-        doc: "A sound started with audio.play has ended. how: finished (it ran out), stopped (audio.stop), taken (the game was playing as many sounds as it allows and gave this one's place to a newer sound of a mod's) or failed (it could not be started). Every mod gets it for every mod's sounds: ignore a handle that is not yours.",
+        doc: "A sound started with audio.play has ended. how: finished (it ran out), stopped (audio.stop), taken (the mixer ended it to keep the mods' sounds to their share: a newer sound of a mod's took its place, or the limit on sounds at once dropped) or failed (it was not played). Every mod gets it for every mod's sounds: ignore a handle that is not yours.",
         args: &[("handle", "integer"), ("how", "string")],
     },
     Event {

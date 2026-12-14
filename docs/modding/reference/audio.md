@@ -3,19 +3,24 @@
 `audio` plays sounds: WAV files in your mod's folder, the game's sound effects and interface sounds,
 and it can take over the background music (hold a track of your choice, or silence it). No permission is needed.
 Every call is queued and the sound starts after the mod phase (in the lobby a call raises `not available in the lobby (before login)`); nothing plays without an audio device (a file's sound then ends as `failed`, on the frame it was asked for). Sounds play at the player's effects volume, so
-a `volume` of 1 is as loud as the game's effects. A mod's hold on the music ends when it gives it back or unloads.
+a `volume` of 1 is as loud as the game's effects, and a sound that is playing follows that setting when the player
+changes it. A cutscene that turns the world's sounds down does not turn a file's sound down. A mod's hold on the music ends when it gives it back or unloads.
 
 A file's sound has a handle: [`audio.play`](#audioplay) returns it, and with it you can stop the sound, change its
 volume, and ask whether it still plays. Several of your sounds can play at once. A game effect
 ([`audio.play_se`](#audioplay_se), [`audio.play_ui`](#audioplay_ui)) has no handle, and is skipped when the game is
 already playing as many sounds at once as it allows; a file's sound is not skipped then, but takes the place of the
-oldest effect that may give way, and no game effect takes a file's sound's place in turn.
+oldest effect that may give way, and the game's effects do not take a file's sound's place in turn (a looping
+ambient sound of the game's can, with nothing else left to give way; the file's sound then ends as `taken`).
 
 Mods' sounds count against the player's limit on sounds at once (Sound Effect Channels in the sound settings, 12
-by default), and all mods together may hold half of it, six at the default, and always at least one. One more
-than that takes the place of the oldest mod sound still playing, yours or another mod's, which ends as `taken`; the
-other half stays the game's, so a mod cannot silence the game's effects. If you keep many sounds going at once (loops
-of an ambience, say), expect the oldest to go, and listen for `sound_end`. When a file's sound ends,
+by default). All mods together may hold half of it, six at the default, and one where half would be none. One more
+than that takes the place of the oldest mod sound still playing, yours or another mod's, which ends as `taken`. The
+limit moves: the game raises it to 20 for some events, so the share is 10 until the event ends, and the player can
+change the setting. When it drops, the oldest mod sounds past the new share end as `taken` too. What the mods do not
+hold is left to the game's effects; with the setting at 1 that is nothing, and the game's effects wait while a mod's
+sound plays. If you keep many sounds going at once (loops of an ambience, say), expect the oldest to go, and listen
+for `sound_end`. A sound the mixer has no voice for at all ends as `failed`. When a file's sound ends,
 however it ends, the [`sound_end`](events.md#sound_end) event says so. A mod's sounds stop when the mod unloads
 (a reload too), and every mod's sounds stop at logout, with no event then.
 

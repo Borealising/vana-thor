@@ -43,8 +43,9 @@ struct Voice {
     /// The app has given it to the mixer. Until then it is on its way there in a queue, and is not looked for in
     /// the mixer's list.
     sent: bool,
-    /// Why it ends, once that is known: "stopped" (its mod's audio.stop) or "taken" (the mixer gave its voice to
-    /// another sound). A sound that leaves the list with neither has run out.
+    /// Why it ends, once that is known: "stopped" (its mod's audio.stop), "taken" (the mixer gave its voice to
+    /// another sound, or took it back for the game's share) or "failed" (the mixer had no voice for it). A sound
+    /// that leaves the list with none of them has run out.
     why: Option<&'static str>,
 }
 
@@ -108,10 +109,11 @@ impl Playing {
         }
     }
 
-    /// The mixer gave the sound's voice to another.
-    fn taken(&mut self, handle: u32) {
+    /// The mixer ended the sound itself: it gave its voice to another (or took it back for the game's share), or,
+    /// `unplayed`, never had a voice for it.
+    fn taken(&mut self, handle: u32, unplayed: bool) {
         if let Some(v) = self.voices.get_mut(&handle) {
-            v.why.get_or_insert("taken");
+            v.why.get_or_insert(if unplayed { "failed" } else { "taken" });
         }
     }
 
@@ -129,8 +131,8 @@ impl Playing {
     }
 
     /// The mixer's list of the sounds still playing, taken once a frame: the sounds given to it that have left the
-    /// list, each by its mod's handle with how it ended ("stopped", "taken" or "finished"), oldest first. They are
-    /// forgotten here.
+    /// list, each by its mod's handle with how it ended ("stopped", "taken", "failed" or "finished"), oldest
+    /// first. They are forgotten here.
     fn listed(&mut self, now: &std::collections::HashSet<u32>) -> Vec<(u64, &'static str)> {
         let gone: Vec<u32> = self.voices.iter().filter(|(h, v)| v.sent && !now.contains(h)).map(|(&h, _)| h).collect();
         let mut ended: Vec<(u64, &'static str)> = gone
@@ -196,8 +198,8 @@ pub(in crate::client) fn frame(host: &mut super::Host, mut a: Option<&mut crate:
         now.extend(a.alive().into_iter().filter(|h| crate::audio::MOD_HANDLES.contains(h)));
         // After the list: the mixer tells of a stolen voice before its list loses it, so a sound missing from
         // the list just read is among these if that is how it went.
-        for h in a.stolen() {
-            playing.taken(h);
+        for (h, unplayed) in a.stolen() {
+            playing.taken(h, unplayed);
         }
     }
     for (id, how) in playing.listed(&now) {
@@ -318,11 +320,13 @@ mod tests {
         // All are in the mixer's list but the last, which is still on its way to the app: none has ended.
         assert_eq!(p.listed(&set(&v[..4])), vec![]);
         assert!(p.stop("a", id[1]) == Some(v[1]) && p.stop("a", id[1]).is_none() && p.stop("b", id[2]).is_none());
-        p.taken(v[2]);
-        p.taken(v[1]); // stopped first: that is how it ended
+        p.taken(v[2], false);
+        p.taken(v[1], false); // stopped first: that is how it ended
         assert_eq!(p.listed(&set(&[v[3]])), vec![(id[0], "finished"), (id[1], "stopped"), (id[2], "taken")]);
         assert_eq!(p.listed(&set(&[v[3]])), vec![]);
-        assert_eq!(p.listed(&set(&[])), vec![(id[3], "finished")]);
+        // The mixer had no voice for it: failed, though it leaves the list like one that ran out.
+        p.taken(v[3], true);
+        assert_eq!(p.listed(&set(&[])), vec![(id[3], "failed")]);
         // The one never given to the mixer is still asked for, however often the list is taken.
         assert!(p.voice("a", id[4]).is_some() && p.voice("b", id[4]).is_none() && p.voice("a", id[3]).is_none());
     }
@@ -423,6 +427,42 @@ mod tests {
         host.sounds.push(Sound::Stop(voice));
         logout(&mut host, None);
         assert!(host.playing.borrow().voice("b", id).is_none() && host.sounds.is_empty());
+    }
+
+    /// From the mixer's lists to the event: a sound that has left the alive list ends as the stolen list says
+    /// (taken, or failed for one that never had a voice), and as finished with nothing said of it; one still in
+    /// the list has not ended.
+    #[test]
+    fn the_mixers_lists_give_each_end_its_reason() {
+        let mut host = Host::listening();
+        let (mut a, _requests) = crate::audio::Audio::for_test();
+        let h: Vec<(u64, u32)> = {
+            let mut p = host.playing.borrow_mut();
+            let h: Vec<_> = (0..4).map(|_| p.ask("a").unwrap()).collect();
+            h.iter().for_each(|x| p.sent(x.1));
+            h
+        };
+        a.status.alive.lock().unwrap().extend([h[0].1, 7]);
+        a.status.stolen.lock().unwrap().extend([(h[1].1, false), (h[2].1, true)]);
+        frame(&mut host, Some(&mut a));
+        let ended = |id: u64, how: &str| ("sound_end", vec![id.into(), how.into()]);
+        assert_eq!(
+            host.take_raised(),
+            vec![ended(h[1].0, "taken"), ended(h[2].0, "failed"), ended(h[3].0, "finished")]
+        );
+        assert!(a.status.stolen.lock().unwrap().is_empty());
+        frame(&mut host, Some(&mut a));
+        assert_eq!(host.take_raised(), vec![]);
+        // A stolen handle read a frame before the alive list loses the sound still gives its reason then.
+        let late = host.playing.borrow_mut().ask("a").unwrap();
+        host.playing.borrow_mut().sent(late.1);
+        a.status.alive.lock().unwrap().push(late.1);
+        a.status.stolen.lock().unwrap().push((late.1, false));
+        frame(&mut host, Some(&mut a));
+        assert_eq!(host.take_raised(), vec![]);
+        a.status.alive.lock().unwrap().retain(|&v| v != late.1);
+        frame(&mut host, Some(&mut a));
+        assert_eq!(host.take_raised(), vec![ended(late.0, "taken")]);
     }
 
     /// With no audio device a sound fails on the frame it was asked for, and the queue is emptied.

@@ -9,7 +9,7 @@
 ---| "logout" # The character is leaving the world.
 ---| "zone_change" # A new zone has loaded.
 ---| "settings_changed" # The user changed one of the mod's settings (its Extras page, or /lua set).
----| "sound_end" # A sound started with audio.play has ended. how: finished (it ran out), stopped (audio.stop), taken (the game was playing as many sounds as it allows and gave this one's place to a newer sound of a mod's) or failed (it could not be started). Every mod gets it for every mod's sounds: ignore a handle that is not yours.
+---| "sound_end" # A sound started with audio.play has ended. how: finished (it ran out), stopped (audio.stop), taken (the mixer ended it to keep the mods' sounds to their share: a newer sound of a mod's took its place, or the limit on sounds at once dropped) or failed (it was not played). Every mod gets it for every mod's sounds: ignore a handle that is not yours.
 ---| "focus_change" # The game window gained or lost the keyboard focus.
 ---| "emote" # Someone used an emote (s2c 0x05A): who, at whom (0 none), the emote id, its mode (motion only, text only...).
 ---| "party_invite" # We were invited to a party or an alliance (s2c 0x0DC).
@@ -1848,7 +1848,7 @@ function settings.get(key) end
 --   logout(): The character is leaving the world.
 --   zone_change(zone: integer, previous: integer?): A new zone has loaded.
 --   settings_changed(key: string, value: any): The user changed one of the mod's settings (its Extras page, or /lua set).
---   sound_end(handle: integer, how: string): A sound started with audio.play has ended. how: finished (it ran out), stopped (audio.stop), taken (the game was playing as many sounds as it allows and gave this one's place to a newer sound of a mod's) or failed (it could not be started). Every mod gets it for every mod's sounds: ignore a handle that is not yours.
+--   sound_end(handle: integer, how: string): A sound started with audio.play has ended. how: finished (it ran out), stopped (audio.stop), taken (the mixer ended it to keep the mods' sounds to their share: a newer sound of a mod's took its place, or the limit on sounds at once dropped) or failed (it was not played). Every mod gets it for every mod's sounds: ignore a handle that is not yours.
 --   focus_change(focused: boolean): The game window gained or lost the keyboard focus.
 --   emote(actor: integer, target: integer, emote: integer, mode: integer): Someone used an emote (s2c 0x05A): who, at whom (0 none), the emote id, its mode (motion only, text only...).
 --   party_invite(from: string, kind: 'party'|'alliance'): We were invited to a party or an alliance (s2c 0x0DC).

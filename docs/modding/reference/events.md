@@ -891,14 +891,15 @@ end)
 
 ## `sound_end`
 
-A sound started with [`audio.play`](audio.md#audioplay) has ended. It fires once for each such sound, on the frame
-after the sound ends, so a mod that plays one sound after another needs no `frame` handler to watch them. Every mod
+A sound started with [`audio.play`](audio.md#audioplay) has ended. It fires once for a sound that has ended, on the frame
+after it ends, so a mod that plays one sound after another needs no `frame` handler to watch them. Two kinds of
+sound get no event: those cut by logout, and one whose mod was unloaded before it started. Every mod
 gets it for every mod's sounds: ignore a handle that is not yours.
 
 | Argument | Type | Description |
 | --- | --- | --- |
 | `handle` | `integer` | What `audio.play` returned. |
-| `how` | `string` | `"finished"`: the sound ran out. `"stopped"`: [`audio.stop`](audio.md#audiostop) ended it. `"taken"`: another mod sound took this one's place (a game effect never does), because the game was playing as many sounds at once as it allows or the mods' sounds were at their share of that, half of it (see [audio](audio.md)). `"failed"`: the client could not start it (no audio device, for one). |
+| `how` | `string` | `"finished"`: the sound ran out (a sound cut because the player switched sound off reports this too). `"stopped"`: [`audio.stop`](audio.md#audiostop) ended it. `"taken"`: the mixer ended it to keep the mods' sounds to their share of the sounds the game plays at once (see [audio](audio.md)): another mod sound took its place, or the limit dropped under it. The game's effects do not take a mod sound's place; a looping ambient sound of the game's can, with nothing else left to give way. `"failed"`: it was not played (no audio device, a file that is not a sound, or no voice for it). |
 
 ```lua
 -- Say two lines, one after the other.
