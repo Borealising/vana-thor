@@ -211,7 +211,7 @@ pub fn window(m: &Modern, frame: &str, body: Rect, rc: CornerRadius) -> Shape {
     let (fa, fb) = if matches!(frame, "window_focused" | "window_alert") { (edge, edge) } else { (a, b) };
     v.push(beam(body.min.x + rad, body.max.x - rad, body.min.y + 0.75, 1.5, fa, fb));
     if look.anim > 0.0 && frame != "window_inactive" && body.width() > 60.0 {
-        // Each window's light starts at its own point of the cycle.
+        // Each window's light starts at a different point of the cycle.
         let phase = (body.min.x * 0.013 + body.min.y * 0.007) as f64;
         let (a, b, y) = (body.min.x + rad, body.max.x - rad, body.min.y + 0.75);
         v.push(sweep(a, b, y, t * look.anim as f64 + phase, 7.0, Color32::from_white_alpha(170)));

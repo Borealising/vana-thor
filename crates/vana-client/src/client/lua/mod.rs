@@ -4801,6 +4801,16 @@ impl Host {
         out
     }
 
+    /// Every window of the running mods as the modern UI keys it ("mod:MOD:WINDOW"), open or not.
+    pub(in crate::client) fn window_keys(&self) -> std::collections::HashSet<String> {
+        let running = self.vms.iter().filter(|v| v.suspended.is_none());
+        running
+            .flat_map(|vm| {
+                vm.st.borrow().windows.iter().map(|w| format!("mod:{}:{}", vm.manifest.id, w.id)).collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
     /// The open windows `keep` takes (copied: the caller draws them while it changes the world).
     pub(super) fn open_windows_where(&self, keep: impl Fn(&window::Window) -> bool) -> Vec<(String, window::Window)> {
         self.windows_where(|w| w.open && keep(w))

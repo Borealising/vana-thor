@@ -140,6 +140,8 @@ pub struct Modern {
     border_style: std::cell::Cell<borders::Style>,
     /// The game's window frame and hand for the Retro chrome (retail.rs), uploaded when a theme draws with them.
     retro: std::cell::RefCell<Option<retail::Art>>,
+    /// The running mods' windows this frame (None offscreen): a tab group hosted by one no longer there parts.
+    mod_keys: std::cell::RefCell<Option<std::collections::HashSet<String>>>,
     /// Textures made from game files and mods (icons, maps, mod images), with when each was last drawn (egui's
     /// time): one unseen for IMAGE_KEEP seconds goes (Modern::texture).
     images: std::cell::RefCell<std::collections::HashMap<String, (Option<egui::TextureHandle>, f64)>>,
@@ -261,6 +263,7 @@ impl Modern {
             row_style: std::cell::Cell::new(look.rows),
             border_style: std::cell::Cell::new(look.frame),
             retro: Default::default(),
+            mod_keys: Default::default(),
             images: Default::default(),
             images_pruned: Default::default(),
             log_found: Default::default(),
@@ -351,7 +354,7 @@ impl Modern {
         self.opacity.set(o.clamp(0.1, 1.0));
     }
 
-    /// egui's own widgets (scroll bars, the few plain labels) in the theme's colours, set once per theme.
+    /// egui's widgets (scroll bars, the few plain labels) in the theme's colours, set once per theme.
     fn style_egui(&mut self, ctx: &Context) {
         // egui's text (tooltips, the few labels without a size) a little larger than its defaults.
         if !self.styled {
@@ -471,6 +474,7 @@ impl Modern {
         let focus = focus_panel(w);
         let mode = modes::current(w, &self.engaged_at, focus);
         let mod_windows = w.lua.mode_windows();
+        *self.mod_keys.borrow_mut() = Some(w.lua.window_keys());
         let vis = modes::visibility(ctx, &cfg.modern_modes, mode, &mod_windows);
         // The layout editor shows what the mode hides, or what its Show list's mode shows; each element's mode buttons
         // say where it shows.
@@ -597,7 +601,7 @@ impl Modern {
         }
         let abouts = if p.editing { w.lua.descriptions() } else { Vec::new() };
         // The mods' windows not open, outlined in the editor as the built-in ones are (not the popups and prompts, nor
-        // those standing in for a built-in panel, which draw their own).
+        // those standing in for a built-in panel, which draw theirs).
         let shut: Vec<(String, String, f32)> = if p.editing {
             w.lua
                 .windows_where(|x| !x.open && !x.popup && !x.modal && x.anchor.is_none() && x.panel.is_none())
@@ -1199,6 +1203,8 @@ struct Show<'s> {
     cap: f32,
     /// The height it grows back to, when it folds or grows (the chat window): its whole room for ui.native.rect.
     full: Option<f32>,
+    /// Takes no input outside the layout editor (the top bar's boxes): clicks fall through to the world.
+    inert: bool,
 }
 
 impl Default for Show<'_> {
@@ -1214,6 +1220,7 @@ impl Default for Show<'_> {
             fold: 1.0,
             cap: 0.0,
             full: None,
+            inert: false,
         }
     }
 }
@@ -1303,6 +1310,9 @@ impl<'a> Panels<'a> {
             _ => None,
         });
         let mut p = saved.or_else(|| self.retail.get(id).cloned()).unwrap_or_else(|| default_place(id));
+        if p.tab.as_deref().is_some_and(|h| self.gone(h)) {
+            p.tab = None;
+        }
         if BOTTOM.contains(&id) && p.b <= 0.0 {
             p.b = default_place(id).b;
         }
@@ -1352,6 +1362,10 @@ impl<'a> Panels<'a> {
         if depth > 8 {
             return None;
         }
+        // A tab group's member stands where its host does, whichever tab is shown.
+        if let Some(h) = self.place(id).tab.filter(|h| h != id) {
+            return self.target(&h, depth + 1);
+        }
         if let Some(r) = self.this.get(id) {
             return Some(*r);
         }
@@ -1366,14 +1380,18 @@ impl<'a> Panels<'a> {
         Some(Rect::from_min_size(at, Vec2::ZERO))
     }
 
-    /// Whether `a` is held to `b`, directly or through others.
+    /// Whether `a` is held to `b`, directly or through others (a tab group's member through its host).
     fn rests_on(&self, a: &str, b: &str) -> bool {
         let mut cur = a.to_string();
         for _ in 0..8 {
-            match self.place(&cur).anchor {
-                Some(x) if x.to == b => return true,
-                Some(x) => cur = x.to,
-                None => return false,
+            let p = self.place(&cur);
+            cur = match (p.tab.filter(|h| *h != cur), p.anchor) {
+                (Some(h), _) => h,
+                (None, Some(x)) => x.to,
+                (None, None) => return false,
+            };
+            if cur == b {
+                return true;
             }
         }
         false
@@ -1399,12 +1417,18 @@ impl<'a> Panels<'a> {
         if let Some(h) = self.place(id).tab.filter(|h| h != id) {
             return Some(h);
         }
-        self.layout.values().any(|p| p.tab.as_deref() == Some(id)).then(|| id.to_string())
+        (!self.gone(id) && self.layout.values().any(|p| p.tab.as_deref() == Some(id))).then(|| id.to_string())
+    }
+
+    /// Whether `id` is a mod's window whose mod is not running (uninstalled, turned off): its saved tabs stay, unused.
+    fn gone(&self, id: &str) -> bool {
+        id.starts_with("mod:") && self.m.mod_keys.borrow().as_ref().is_some_and(|k| !k.contains(id))
     }
 
     /// A tab group's members, its host first.
     fn members(&self, host: &str) -> Vec<String> {
-        let rest = self.layout.iter().filter(|(k, p)| p.tab.as_deref() == Some(host) && k.as_str() != host);
+        let gone = self.gone(host);
+        let rest = self.layout.iter().filter(|(k, p)| !gone && p.tab.as_deref() == Some(host) && k.as_str() != host);
         std::iter::once(host.to_string()).chain(rest.map(|(k, _)| k.clone())).collect()
     }
 
@@ -1565,6 +1589,7 @@ impl<'a> Panels<'a> {
             .current_pos(pos)
             // The editor's window moves under the editor too (where it is kept: edit.rs toolbar).
             .movable((at.is_none() && !self.editing && held.is_none()) || id == "uiedit")
+            .interactable(!o.inert || self.editing)
             .constrain(at.is_none() && !exact && held.is_none())
             .show(ctx, |ui| {
                 ui.multiply_opacity(vis);
@@ -2223,6 +2248,9 @@ mod panel_tests {
         assert_eq!(p.anchor, Some(Anchor::on("party", 4.0, 0.0)));
         let saved = serde_json::to_string(&p).unwrap();
         assert!(!saved.contains("dock") && saved.contains("anchor"), "{saved}");
+        // A dock on an edge window was never drawn: the panel keeps its place.
+        let p: Place = serde_json::from_str(r#"{"x":0.4,"dock":{"to":"timers","gap":4.0,"dx":0.0}}"#).unwrap();
+        assert_eq!((p.anchor, p.x), (None, 0.4));
     }
 
     /// The layout editor joins a panel let go by another's edge, and outside it a drag on the joined panel moves both.
@@ -2303,6 +2331,11 @@ mod panel_tests {
         let (bar, tab) = (rects["helpwind"], rects["regime"]);
         assert!(bar.min.y > 30.0, "{bar:?}");
         assert!((tab.min.y - bar.max.y).abs() < 1.0, "{tab:?} under {bar:?}");
+        // Outside the editor the bar takes no input: a click on it is the world's.
+        let on_bar = bar.center();
+        t += 0.5;
+        frame(&mut layout, false, t, vec![egui::Event::PointerMoved(on_bar)]);
+        assert!(!ctx.is_pointer_over_egui(), "the top bar took the pointer");
         // The editor's window opens under the bar, and a drag on its text moves it.
         for _ in 0..3 {
             t += 0.1;

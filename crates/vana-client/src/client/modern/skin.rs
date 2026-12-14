@@ -1,5 +1,5 @@
 //! The frame the game-drawn windows wear while Modern is on (GameUi::modern_skin), by the theme: the pack's frame, the
-//! game's own in the theme's window style (Retro), or the theme's drawn style painted into the nine-slice image the
+//! game's in the theme's window style (Retro), or the theme's drawn style painted into the nine-slice image the
 //! game UI pass stretches.
 
 use super::borders::Style;
@@ -8,7 +8,7 @@ use egui::Color32;
 
 /// How the game-drawn windows are framed under a theme.
 pub enum Skin {
-    /// The game's own frames in this window style (the theme's, never the classic UI's Config choice).
+    /// The game's frames in this window style (the theme's, never the classic UI's Config choice).
     Game(usize),
     /// This nine-slice image round the interior's gradient.
     Frame(FrameImage),

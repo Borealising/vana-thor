@@ -7,13 +7,13 @@ Ten themes are built in (`crates/vana-client/assets/modern/themes`):
 
 - **Bronze**: the production pack's bronze frames, charcoal and gold. Every other theme starts from it.
 - **Neon**: deep navy glass, cyan and violet edges, glowing gauges, open animations.
-- **Retro 1 Blue .. Retro 8 Teal**: the game's own windows, one theme per game window style (1 Blue, 2 Steel, 3 Dusk,
+- **Retro 1 Blue .. Retro 8 Teal**: the game's windows, one theme per game window style (1 Blue, 2 Steel, 3 Dusk,
   4 Slate, 5 Smoke, 6 Navy, 7 Sand, 8 Teal): its background and frame, the menu hand on the cursor's row, buttons and
   fields as small game frames. The classic UI's window setting (Config) never changes them, and they never change it.
 
 Every window the modern UI shows follows the theme, from the first-run window and the login screen on: the lobby's
 windows, pop-ups, and the game-drawn windows the modern UI still shows (their frame is the theme's: its drawn style, or
-the Retro themes' own window style).
+the Retro themes' window style).
 
 ## Making a theme
 
@@ -55,10 +55,10 @@ Colours as `"#rrggbb"` or `"#rrggbbaa"`.
 | `badge_text`, `phrase` | The unread badge's text, auto-translate phrases in the chat line |
 | `timer_long`, `timer_mid`, `timer_short`, `timer_end` | Timers by time left (30 s, 20 s, 10 s, less) |
 | `scan_player`, `scan_npc`, `scan_monster` | Wide Scan's kinds |
-| `minimap_self`, `minimap_target` | The minimap's own arrow and target ring |
+| `minimap_self`, `minimap_target` | The minimap's arrow for the player and its target ring |
 | `cursor_box`, `net_good`, `net_fair`, `pointer_far` | Status icon cursor, network meter, target arrow out of range |
 
-Game colours (chat lines, the game's own text colours, mods' colours) are not theme colours.
+Game colours (chat lines, the game's text colours, mods' colours) are not theme colours.
 
 ### `[fonts]`
 

@@ -33,7 +33,7 @@ timer_long = "#46be5a"
 timer_mid = "#dcc83c"
 timer_short = "#e68c3c"
 timer_end = "#dc3c3c"
-# Wide Scan: players, NPCs, monsters; the minimap's own arrow and its target ring.
+# Wide Scan: players, NPCs, monsters; the minimap's arrow for the player and its target ring.
 scan_player = "#6eaaff"
 scan_npc = "#6ed278"
 scan_monster = "#eb5f5f"

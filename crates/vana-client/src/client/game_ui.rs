@@ -1667,7 +1667,7 @@ impl GameUi {
         }
     }
 
-    /// Window style `k`'s art (its own file's, whatever style the game windows use) and the hand's: the modern layer's
+    /// Window style `k`'s art (its file's, whatever style the game windows use) and the hand's: the modern layer's
     /// Retro chrome.
     pub fn retro_art(&self, k: usize) -> Option<super::modern::RetroSource<'_>> {
         let f = self.data.styles.get(k)?;
@@ -1680,7 +1680,7 @@ impl GameUi {
     }
 
     /// The window style in the world: the classic UI's Config choice (`config`, 0x12); with Modern on, the theme's (a
-    /// Retro theme's own, else the first). The two UIs never share it.
+    /// Retro theme's, else the first). The two UIs never share it.
     pub fn world_style(&mut self, config: usize) {
         let k = if self.skin_on { self.retro_style.unwrap_or(0) } else { config };
         self.set_style(k);
@@ -2006,7 +2006,7 @@ impl GameUi {
     }
 
     /// While Modern is on the retail windows' frames are the modern UI's by its theme (made and uploaded once per
-    /// theme): the theme's frame, or the game's own under a theme drawn with it (Retro).
+    /// theme): the theme's frame, or the game's under a theme drawn with it (Retro).
     pub fn modern_skin(&mut self, on: bool) {
         if on && self.modern_frame.is_none() {
             let tex = format!("modern frame {}", self.skin_theme);

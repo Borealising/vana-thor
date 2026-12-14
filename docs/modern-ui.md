@@ -208,7 +208,7 @@ Milestone 1:
   their places and by their fade rule (hudtop.rs fills a TopView). Each is a panel (Menu Title, Help Bar, Network;
   2026-12-05, the user: the editor must not leave it out): placed, joined and shown per mode as any window, the help
   line joined to the title and the network to it until moved; the editor shows them whatever the menus do. The
-  windows on the top edge stand under the boxes at the screen's top. The editor's own window stays over everything.
+  windows on the top edge stand under the boxes at the screen's top. The editor's window stays over everything.
 - The chat window runs the retail log's rule (logwin::LogAnim, shared with the retail log) on its wrapped rows:
   a period per new row up to the lines its room holds, a row off every period down to the min lines, Escape, the
   chat line's two rows (the line in the bottom row, an empty row above it), the eased height, the slide-in, the full
@@ -762,7 +762,7 @@ does.
   a dimmed screen, those not open as labelled outlines. A drag moves a panel alone; let go with an edge by another
   panel's opposite edge (start, middle or end aligned, 18 px reach) it is joined there and the link drawn; on another
   panel's title band it becomes a tab. Alt+drag moves a group; a right click parts a panel, or takes a tab out (the
-  host's tab parts the group). Grid, closed windows on or off, Reset Layout. `modern-shot --edit`. The editor's own
+  host's tab parts the group). Grid, closed windows on or off, Reset Layout. `modern-shot --edit`. The editor's
   window opens under the top bar, stays over everything (its open lists over it) and moves by a drag on it.
 - The editor shows what the UI modes hide, and each element the modes may hide has mode buttons by its label
   (Explore, Combat, Manage: lit where it shows; Pin), the same toggles as /uimodes (2026-12-05, the user: the editor's

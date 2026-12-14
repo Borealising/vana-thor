@@ -646,9 +646,14 @@ struct SavedPlace {
     edge: u8,
 }
 
+/// The edge windows a dock once named: those docks were never drawn (the panel stood at its place), so they are dropped.
+const DOCK_REFUSED: [&str; 7] =
+    ["timers", "minimap", "widescan", "regime", "timers_recasts", "timers_buffs", "timers_debuffs"];
+
 impl From<SavedPlace> for ModernPlace {
     fn from(s: SavedPlace) -> Self {
-        let anchor = s.anchor.or_else(|| s.dock.map(|d| d.anchor()));
+        let dock = s.dock.filter(|d| !DOCK_REFUSED.contains(&d.to.as_str()));
+        let anchor = s.anchor.or_else(|| dock.map(|d| d.anchor()));
         ModernPlace { x: s.x, y: s.y, w: s.w, h: s.h, b: s.b, anchor, tab: s.tab, float: s.float, edge: s.edge }
     }
 }

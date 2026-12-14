@@ -3,7 +3,7 @@
 //! an edge by another panel's opposite edge, it is held there (an anchor); let go with the pointer on another panel's
 //! title band, it becomes a tab of that panel. Alt+drag moves the whole group, a right click parts a panel from the one
 //! it is held to (on a tab: takes it out of the tabs). Outside the editor a group only ever moves as one. An edge window
-//! slides along its edge or goes to another, as its own drag does. Each element the UI modes may hide has its mode
+//! slides along its edge or goes to another, as its drag does. Each element the UI modes may hide has its mode
 //! buttons by its label (modes.rs: shown per mode, pinned); a mod's HUD group is outlined, placed by its mod. The
 //! toolbar's Show list narrows it to what one mode shows; each element says what it is (inside an outline, or hovered).
 
@@ -256,7 +256,8 @@ fn snap(p: &Panels, id: &str, r: Rect) -> Option<(Anchor, Vec2)> {
     let reach = SNAP_PX / p.ctx.pixels_per_point();
     let mut best: Option<(f32, Anchor, Vec2)> = None;
     for (to, t) in &p.this {
-        if to == id || p.fixed.contains(to) || to == "uiedit" || p.rests_on(to, id) {
+        // A tab group's member stands under its host's id too: the host is the one to hold to.
+        if to == id || member(p, to) || p.fixed.contains(to) || to == "uiedit" || p.rests_on(to, id) {
             continue;
         }
         for k in [0.0, 0.5, 1.0] {
@@ -650,7 +651,7 @@ fn overlay(
         }
         let resp = shown.inner;
         let ptr = ctx.input(|i| i.pointer.interact_pos());
-        // A right click on a tab takes that window out of the group (on the host's own tab, the group parts); else it
+        // A right click on a tab takes that window out of the group (on the host's tab, the group parts); else it
         // parts the window from the one it is held to.
         let tab = ptr.and_then(|at| tab_rects.iter().find(|(h, _, r)| h == id && r.contains(at)));
         if resp.secondary_clicked()
@@ -693,7 +694,7 @@ fn overlay(
             (d.grab, d.group)
         };
         let Some(at) = ptr else { continue };
-        // An edge window: along its edge or to another, as its own drag moves it; or joined to a window.
+        // An edge window: along its edge or to another, as its drag moves it; or joined to a window.
         if edge(p, id) {
             let s = ctx.content_rect();
             let (sw, sh) = (s.width().max(1.0), s.height().max(1.0));
@@ -785,6 +786,11 @@ fn overlay(
                 moves.push((id.clone(), pl));
             }
         }
+    }
+    // A drag whose panel went away before its release (never told drag_stopped) ends with the button.
+    if !ctx.input(|i| i.pointer.any_down()) && m.edit.borrow().drag.is_some() {
+        m.edit.borrow_mut().drag = None;
+        *m.edge_ghost.borrow_mut() = None;
     }
     // The links: a line from each held panel's point to the point it is held at.
     for (id, r) in &ids {

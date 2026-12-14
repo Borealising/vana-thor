@@ -1,10 +1,11 @@
 //! The modern top bar: retail's titlewin, helpwind and netstat, run by their rules (client/hudtop.rs steps them and
-//! fills a TopView), each a panel as any other (placed, joined, shown per mode, in the layout editor): side by side
-//! along the screen's top in retail's places until moved, the help line joined to the title and the network to it.
+//! fills a TopView), each a panel as any other (placed, joined, shown per mode, in the layout editor) but taking no
+//! input outside the editor: side by side along the screen's top in retail's places until moved, the help line joined
+//! to the title and the network to it.
 
 use super::super::hudtop::TopView;
 use super::{Modern, Panels, STRONG};
-use egui::{Align2, Color32, Context, FontFamily, FontId, Painter, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, Context, FontFamily, FontId, Order, Painter, Pos2, Rect, Sense, Ui, pos2, vec2};
 
 /// Edge margin, bar height, the side boxes' width and the gaps, in points (retail: 16, 30, 112, 2 px).
 const PAD: f32 = 16.0;
@@ -70,7 +71,13 @@ pub(super) fn draw(p: &mut Panels, v: &TopView) {
                 "Connection {}%: it falls while the server sends nothing.\nS {} / R {}: bytes sent and received a second.",
                 v.pct, v.sent, v.recv
             );
-            m.tip(ui, r, "Network", &body);
+            // Inert outside the editor: no window above it is the hover test there (layer_id_at skips it).
+            let free = |at: Pos2| ctx.layer_id_at(at).is_none_or(|l| l.order == Order::Background);
+            match ctx.input(|i| i.pointer.hover_pos()) {
+                _ if editing => m.tip(ui, r, "Network", &body),
+                Some(at) if r.contains(at) && free(at) => m.tip_at(ctx, at, "Network", &body),
+                _ => {}
+            }
         }));
     }
     // What the boxes at the screen's top (within a box's height of it) cover, for the windows on the top edge.
@@ -81,7 +88,7 @@ pub(super) fn draw(p: &mut Panels, v: &TopView) {
 
 /// One box `width` wide, H tall: its frame faded by `alpha`, `paint` given the frame's rect.
 fn boxed(p: &mut Panels, id: &str, width: f32, alpha: f32, paint: impl FnOnce(&Ui, Rect)) -> Option<Rect> {
-    let show = super::Show { size: vec2(width, 0.0), alpha, ..Default::default() };
+    let show = super::Show { size: vec2(width, 0.0), alpha, inert: true, ..Default::default() };
     p.show(id, show, |ui, room| {
         let mg = super::MARGIN;
         let (r, _) = ui.allocate_exact_size(vec2(room.x - mg.sum().x, H - mg.sum().y), Sense::hover());

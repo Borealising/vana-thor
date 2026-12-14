@@ -454,8 +454,6 @@ const PACKS: usize = 10;
 const MODS: usize = 11;
 const EXTRA_TABS: [&str; 4] = ["Maps", "Timers", "Battle", "Misc."];
 
-/// `in_game`: the volumes are the Gameplay page's there, so the Sound page leaves them out. `modern`: the minimap's and
-/// the Timers' place and size are set by dragging them there, so those rows are left out.
 /// Rows only the modern UI's Config page shows (it groups rows by name; no classic page holds them).
 const MODERN_ONLY: &[SRow] = &[
     row(
@@ -476,6 +474,8 @@ const MODERN_ONLY: &[SRow] = &[
     ),
 ];
 
+/// `in_game`: the volumes are the Gameplay page's there, so the Sound page leaves them out. `modern`: the minimap's and
+/// the Timers' place and size are set by dragging them there, so those rows are left out.
 fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] {
     use Val::*;
     use When::*;

@@ -556,13 +556,7 @@ fn edge_window_up(
     let tall = last.map_or(TAB_H, |r| r.height().max(TAB_H));
     let mut top = (screen.height() * place.y).clamp(screen.min.y, (screen.max.y - tall).max(screen.min.y));
     if grow != 0.0 && !folded && matches!(side, Side::Left | Side::Right) {
-        // Growth the screen's top stopped is owed: shrinking pays it back first, so the window does not creep down.
-        let owed_id = egui::Id::unique(("modern edge owed", key));
-        let owed = ctx.data(|d| d.get_temp::<f32>(owed_id)).unwrap_or(0.0);
-        let paid = if grow < 0.0 { owed.min(-grow) } else { 0.0 };
-        let want = top - grow - paid;
-        top = want.max(screen.min.y);
-        ctx.data_mut(|d| d.insert_temp(owed_id, owed - paid + (top - want)));
+        top = grown_top(ctx, key, top, grow, screen.min.y);
         let mut place = p.place(key);
         place.y = top / screen.height();
         p.layout.insert(key.to_string(), place);
@@ -729,6 +723,18 @@ pub(super) fn held_at(m: &super::Modern, place: &super::Place, screen: Rect, siz
     (side, at)
 }
 
+/// `top` moved up by `grow` (down when it shrinks), never above `min_y`. Growth the screen's top stopped is owed:
+/// shrinking pays it back first, so the window does not creep down.
+fn grown_top(ctx: &egui::Context, key: &str, top: f32, grow: f32, min_y: f32) -> f32 {
+    let owed_id = egui::Id::unique(("modern edge owed", key));
+    let owed = ctx.data(|d| d.get_temp::<f32>(owed_id)).unwrap_or(0.0);
+    let paid = if grow < 0.0 { owed.min(-grow) } else { 0.0 };
+    let want = top - grow - paid;
+    let top = want.max(min_y);
+    ctx.data_mut(|d| d.insert_temp(owed_id, owed - paid + (top - want)));
+    top
+}
+
 /// An edge window standing free, held to another window or in a tab group: a panel as any other (its heading, and its
 /// body unless folded), so it joins, tabs and moves as they do. Let go by a screen edge it is held there again; a tab
 /// group of edge windows too, as one (Panels::show).
@@ -746,7 +752,8 @@ fn as_panel(
     let mut place = p.place(key);
     // Grown up: its bottom stays where it was.
     if grow != 0.0 && !folded && place.anchor.is_none() && p.host(key).is_none() {
-        place.y = ((screen.height() * place.y - grow) / screen.height().max(1.0)).max(0.0);
+        let top = grown_top(p.ctx, key, screen.height() * place.y, grow, screen.min.y);
+        place.y = top / screen.height().max(1.0);
         p.layout.insert(key.to_string(), place.clone());
         *p.changed = true;
     }

@@ -8,7 +8,7 @@ use egui::{
 };
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -88,7 +88,7 @@ struct StyleFile {
 }
 
 impl ThemeFile {
-    /// `self` over `base`. Paths (fonts, sprites) are already resolved against their own theme's folder.
+    /// `self` over `base`. Paths (fonts, sprites) are already resolved against the folder of the theme that named them.
     fn over(self, base: ThemeFile) -> ThemeFile {
         let mut out = base;
         out.palette.extend(self.palette);
@@ -115,7 +115,7 @@ pub enum Chrome {
     #[default]
     Pack,
     Neon,
-    /// The game's own window art (retail.rs).
+    /// The game's window art (retail.rs).
     Retail,
 }
 
@@ -172,16 +172,20 @@ pub fn themes_dir() -> PathBuf {
     }
 }
 
-/// A disk theme's file by name, in any case.
-fn disk_file(name: &str) -> Option<PathBuf> {
-    let d = themes_dir();
-    let name = names().into_iter().find(|n| n.eq_ignore_ascii_case(name))?;
+/// A disk theme's file in `d` by name, in any case.
+fn disk_file(d: &Path, name: &str) -> Option<PathBuf> {
+    let name = names_in(d).into_iter().find(|n| n.eq_ignore_ascii_case(name))?;
     [d.join(&name).join("theme.toml"), d.join(format!("{name}.toml"))].into_iter().find(|p| p.is_file())
 }
 
 /// Every theme's name: the built-in ones, then those on disk by name.
 pub fn names() -> Vec<String> {
-    let mut disk: Vec<String> = std::fs::read_dir(themes_dir())
+    names_in(&themes_dir())
+}
+
+/// `names` with the disk themes in `d`.
+fn names_in(d: &Path) -> Vec<String> {
+    let mut disk: Vec<String> = std::fs::read_dir(d)
         .into_iter()
         .flatten()
         .flatten()
@@ -203,11 +207,11 @@ pub fn names() -> Vec<String> {
 }
 
 /// A theme file merged over its bases (the root theme last), with the files read.
-fn resolve(name: &str, depth: u8, files: &mut Vec<(PathBuf, Option<SystemTime>)>) -> ThemeFile {
+fn resolve(d: &Path, name: &str, depth: u8, files: &mut Vec<(PathBuf, Option<SystemTime>)>) -> ThemeFile {
     let builtin = BUILTIN.iter().find(|(n, _)| n.eq_ignore_ascii_case(name));
     let (text, dir) = match builtin {
         Some((_, t)) => (t.to_string(), None),
-        None => match disk_file(name) {
+        None => match disk_file(d, name) {
             Some(p) => {
                 files.push((p.clone(), std::fs::metadata(&p).and_then(|m| m.modified()).ok()));
                 match std::fs::read_to_string(&p) {
@@ -239,7 +243,7 @@ fn resolve(name: &str, depth: u8, files: &mut Vec<(PathBuf, Option<SystemTime>)>
     }
     let base = f.base.clone().unwrap_or_else(|| ROOT.to_string());
     let base = if base.eq_ignore_ascii_case(name) { ROOT.to_string() } else { base };
-    f.over(resolve(&base, depth + 1, files))
+    f.over(resolve(d, &base, depth + 1, files))
 }
 
 impl Theme {
@@ -250,8 +254,13 @@ impl Theme {
 
     /// A theme by name, built in or on disk (an unknown one is the root theme).
     pub fn named(name: &str) -> Self {
+        Self::named_in(&themes_dir(), name)
+    }
+
+    /// `named` with the disk themes in `d`.
+    fn named_in(d: &Path, name: &str) -> Self {
         let mut files = Vec::new();
-        let f = resolve(name, 0, &mut files);
+        let f = resolve(d, name, 0, &mut files);
         let colors = f.palette.iter().filter_map(|(k, v)| Some((k.clone(), hex(v)?))).collect();
         let size = |k: &str, d: f32| f.sizes.get(k).copied().filter(|v| (6.0..=64.0).contains(v)).unwrap_or(d);
         let chrome = |s: &Option<String>| match s.as_deref() {
@@ -271,7 +280,7 @@ impl Theme {
             anim: st.anim.unwrap_or(0.0).clamp(0.0, 4.0),
             window: st.window.unwrap_or(1).clamp(1, 8) as usize - 1,
         };
-        let name = names().into_iter().find(|n| n.eq_ignore_ascii_case(name)).unwrap_or_else(|| ROOT.to_string());
+        let name = names_in(d).into_iter().find(|n| n.eq_ignore_ascii_case(name)).unwrap_or_else(|| ROOT.to_string());
         Self {
             name,
             colors,
@@ -814,18 +823,17 @@ mod tests {
         let b = Theme::load();
         assert_eq!((b.look.frame, b.look.rows), (super::super::borders::Style::Pack, super::super::rows::Style::Gilt));
         assert_eq!((b.ui, b.title, b.small), (16.0, 18.0, 14.5));
-        let dir = std::env::temp_dir().join(format!("vana-themes-{}", std::process::id()));
+        // Under target/, never the system temp dir (tmpfs here).
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let dir = target.join(format!("vana-themes-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("Mine")).unwrap();
         std::fs::write(
             dir.join("Mine/theme.toml"),
             "base = \"Neon\"\n[palette]\ntext = \"#ff0000\"\n[sizes]\nui = 20\n[fonts]\ntitle = \"x.ttf\"\n",
         )
         .unwrap();
-        // SAFETY: no other test reads VANA_THEMES_DIR.
-        unsafe { std::env::set_var("VANA_THEMES_DIR", &dir) };
-        assert!(names().contains(&"Mine".to_string()));
-        let t = Theme::named("mine");
-        unsafe { std::env::remove_var("VANA_THEMES_DIR") };
+        assert!(names_in(&dir).contains(&"Mine".to_string()));
+        let t = Theme::named_in(&dir, "mine");
         std::fs::remove_dir_all(&dir).ok();
         let neon = Theme::named("Neon");
         assert_eq!(t.name, "Mine");
