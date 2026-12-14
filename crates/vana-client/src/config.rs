@@ -687,6 +687,10 @@ pub struct Config {
     /// before this field existed. Off leaves it out of the row.
     #[serde(default = "default_on")]
     pub thor_treasure_tab: bool,
+    /// Open the Treasure tab when an item enters the pool. Default on, including a config saved
+    /// before this field existed. Off leaves the companion on the tab the player picked.
+    #[serde(default = "default_on")]
+    pub thor_open_treasure: bool,
     /// The companion's Bestiary tab. On, the tab is in the row. Default on, including a config saved
     /// before this field existed. Off leaves it out of the row.
     #[serde(default = "default_on")]
@@ -1261,6 +1265,7 @@ impl Default for Config {
             thor_time_tab: true,
             thor_progress_tab: true,
             thor_treasure_tab: true,
+            thor_open_treasure: true,
             thor_bestiary_tab: true,
             thor_crossbar_top: true,
             thor_fps_migrated: true,
@@ -2151,6 +2156,18 @@ mod tests {
         assert!(old.thor_treasure_tab);
         let off: Config = serde_json::from_str(r#"{"thor_treasure_tab": false}"#).unwrap();
         assert!(!off.thor_treasure_tab);
+    }
+
+    /// Open Treasure on new loot is on unless the setting says off, including a config saved before the field existed.
+    #[test]
+    fn open_treasure_defaults_on() {
+        assert!(Config::default().thor_open_treasure);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(old.thor_open_treasure);
+        let off: Config = serde_json::from_str(r#"{"thor_open_treasure": false}"#).unwrap();
+        assert!(!off.thor_open_treasure);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!back.thor_open_treasure);
     }
 
     /// The Bestiary tab is on unless the setting says off, including a config saved before the field existed.
