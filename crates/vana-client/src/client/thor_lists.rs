@@ -70,23 +70,6 @@ pub fn skills(base: &[u16]) -> Count {
     Count::of(done, total)
 }
 
-/// Warp kinds in the teleport table: 0 home point, 1 outpost (telepoint), 2 survival guide, 3 waypoint.
-pub fn warps(points: &[(u16, u8)], open: impl Fn(u16, u8) -> bool) -> [Count; 4] {
-    let mut done = [0usize; 4];
-    let mut total = [0usize; 4];
-    for &(kind, bit) in points {
-        if kind > 3 {
-            continue;
-        }
-        let i = kind as usize;
-        total[i] += 1;
-        if open(kind, bit) {
-            done[i] += 1;
-        }
-    }
-    std::array::from_fn(|i| Count::of(done[i], total[i]))
-}
-
 pub fn keys(ids: &[u16], owned: impl Fn(u16) -> bool) -> Count {
     Count::of(ids.iter().filter(|id| owned(**id)).count(), ids.len())
 }
@@ -174,9 +157,11 @@ pub fn count_text(name: &str, c: Count) -> String {
     format!("{name}  {}/{}", c.done, c.total)
 }
 
-/// Group 0x13 name ids for the conquest regions that have an outpost, in the conquest map's order.
+/// Group 0x13 name ids (file 55654) for conquest regions that have a nation outpost, in the map's order.
+/// 4 is Ronfaure through 19 Elshimo Uplands, then 24 Tavnazian Archipelago.
+/// 20 Tu'Lia and 22 Movalpolos are on that map and have no nation outpost or Outpost Warp.
 /// 21 is Dynamis and 23 is the Tavnazian Marquisate. Neither is an outpost region.
-pub const OUTPOST_REGIONS: [u8; 19] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 24];
+pub const OUTPOST_REGIONS: [u8; 17] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 24];
 
 /// San d'Oria, Bastok and Windurst. Each nation keeps its own outpost set.
 /// The client is not sent those bits. They stay on the server.
@@ -230,19 +215,16 @@ mod tests {
         assert!(skill_in_list(2, 12));
         assert_eq!(skills(&base), Count { done: 2, total: 3 });
 
-        let points = [(0u16, 0u8), (0, 1), (2, 0), (3, 2), (9, 0)];
-        let open = |_kind: u16, bit: u8| bit == 0;
-        let w = warps(&points, open);
-        assert_eq!(w[0], Count { done: 1, total: 2 });
-        assert_eq!(w[1], Count { done: 0, total: 0 });
-        assert_eq!(w[2], Count { done: 1, total: 1 });
-        assert_eq!(w[3], Count { done: 0, total: 1 });
         assert_eq!(skill_label(1), "Hand-to-hand");
         assert_eq!(skill_label(48), "Fishing");
         assert_eq!(skill_label(0), "Skill");
         assert_eq!(count_text("Spells", Count { done: 1, total: 3 }), "Spells  1/3");
-        assert_eq!(OUTPOST_REGIONS.len() * OUTPOST_NATIONS.len(), 57);
+        assert_eq!(OUTPOST_REGIONS.len(), 17);
+        assert_eq!(OUTPOST_REGIONS.len() * OUTPOST_NATIONS.len(), 51);
+        assert!(!OUTPOST_REGIONS.contains(&20), "Tu'Lia has no nation outpost");
+        assert!(!OUTPOST_REGIONS.contains(&22), "Movalpolos has no nation outpost");
         assert!(!OUTPOST_REGIONS.contains(&21) && !OUTPOST_REGIONS.contains(&23));
+        assert!(OUTPOST_REGIONS.contains(&24), "Tavnazian Archipelago keeps its outpost");
         assert_eq!(OUTPOST_STATUS, "status not sent by the server");
         assert_ne!(fold(&[1, 0]), fold(&[0, 1]));
         assert_ne!(fold_words(&[1]), fold_words(&[2]));

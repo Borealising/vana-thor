@@ -9,8 +9,12 @@ use std::path::{Path, PathBuf};
 
 /// Kind 0 in the teleport table: a Home Point.
 pub const KIND_HOME: u16 = 0;
+/// Kind 1 in the teleport table: a crag telepoint.
+pub const KIND_TELE: u16 = 1;
 /// Kind 2 in the teleport table: a survival guide.
 pub const KIND: u16 = 2;
+/// Kind 3 in the teleport table: an Adoulin waypoint.
+pub const KIND_WAY: u16 = 3;
 /// Stars kept in the file. A longer file is read only up to this many ids.
 pub const FAV_CAP: usize = 256;
 const FILE_CAP: u64 = 16 * 1024;

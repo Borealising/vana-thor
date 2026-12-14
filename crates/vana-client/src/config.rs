@@ -684,7 +684,8 @@ pub struct Config {
     #[serde(default)]
     pub thor_time_group: u8,
     /// Which group the Progress tab's Warps section shows. 0 home points, 1 survival guides,
-    /// 2 outpost warps. A missing key is home points. The chips on that section write this.
+    /// 2 outpost warps, 3 telepoints, 4 waypoints. A missing key is home points. The chips on
+    /// that section write this.
     #[serde(default)]
     pub thor_warp_group: u8,
     /// The companion's Progress tab. On, the tab is in the row. Default on, including a config saved
