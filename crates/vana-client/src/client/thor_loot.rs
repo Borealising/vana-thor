@@ -206,6 +206,57 @@ pub fn pool_chrome(body: [f32; 4], target: f32, gap: f32) -> PoolChrome {
     PoolChrome { list, lots, rules: [body[0], rules_y, w.min(width), h] }
 }
 
+/// One pool row. `body` opens the item card. Waiting rows put Lot and Pass on the right.
+#[derive(Clone, Copy, Debug)]
+pub struct PoolRowGeom {
+    pub body: [f32; 4],
+    /// Room left for the name after the icon. The caller shortens the text into this width.
+    pub name: [f32; 4],
+    /// Zero when the row already shows Lot or Pass instead of the buttons.
+    pub lot: [f32; 4],
+    pub pass: [f32; 4],
+}
+
+/// `row` is the full row. `lead` is the icon and the gap before the name.
+/// Waiting rows keep two round bubbles at thumb size (`target`) on the right. The name uses what
+/// is left, and the caller runs `fit_label` on that width. Bubbles shrink only when a one-glyph
+/// name still will not fit beside them.
+pub fn pool_row(row: [f32; 4], target: f32, gap: f32, lead: f32, waiting: bool) -> PoolRowGeom {
+    let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
+    let lead = if lead.is_finite() { lead.max(0.0) } else { 0.0 };
+    let x = row[0];
+    let y = row[1];
+    let w = row[2].max(1.0);
+    let h = row[3].max(1.0);
+    if !waiting {
+        return PoolRowGeom {
+            body: [x, y, w, h],
+            name: [x + lead, y, (w - lead).max(1.0), h],
+            lot: [0.0; 4],
+            pass: [0.0; 4],
+        };
+    }
+    let min_name = super::thor_logic::GLYPH;
+    let mut side = target.max(4.0).min(h);
+    // lead, one glyph, a gap, then the two bubbles with a gap between them.
+    let overhead = lead + min_name + gap * 2.0;
+    if overhead + side * 2.0 > w {
+        side = ((w - overhead) / 2.0).max(4.0).min(side);
+    }
+    let pass_x = x + w - side;
+    let lot_x = pass_x - gap - side;
+    let name_x = x + lead;
+    let name_w = (lot_x - gap - name_x).max(1.0);
+    let by = y + ((h - side) * 0.5).max(0.0);
+    let body_w = (lot_x - gap - x).max(1.0).min(w);
+    PoolRowGeom {
+        body: [x, y, body_w, h],
+        name: [name_x, y, name_w, h],
+        lot: [lot_x, by, side, side],
+        pass: [pass_x, by, side, side],
+    }
+}
+
 /// The rules sheet: the scrolling list, and Back on the bottom edge of `body` (above the pill).
 pub fn rules_sheet(body: [f32; 4], target: f32, gap: f32) -> ([f32; 4], [f32; 4]) {
     let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
@@ -770,5 +821,106 @@ mod tests {
         assert_eq!(press_painted(&mut held, 0, 100, 10, &shifted), None);
         assert_eq!(oldest_waiting(&shifted).unwrap().item, 999);
         assert!(held);
+    }
+
+    /// A row bubble lots the item that row drew, not the oldest, and a shifted pool sends nothing.
+    #[test]
+    fn a_row_bubble_acts_on_its_painted_item_and_a_shifted_pool_refuses() {
+        let rows = vec![slot(0, 2, 100, 10, 0, 0), slot(1, 2, 200, 30, 0, 0)];
+        let mut held = false;
+        assert_eq!(press_painted(&mut held, 1, 200, 30, &rows), Some(1));
+        assert!(eligible(&rows[0]), "the other row was not lotted");
+        assert_eq!(press_painted(&mut held, 1, 200, 30, &rows), None, "the second tap waits for a new paint");
+        held = false;
+        let mut shifted = rows;
+        shifted[1].item = 100;
+        shifted[1].start = 10;
+        assert_eq!(press_painted(&mut held, 1, 200, 30, &shifted), None, "a shifted pool refuses");
+        assert!(eligible(&shifted[0]) && eligible(&shifted[1]));
+        assert!(held);
+    }
+
+    fn row_overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+        a[2] > 1.0
+            && b[2] > 1.0
+            && a[0] < b[0] + b[2] - 0.4
+            && b[0] < a[0] + a[2] - 0.4
+            && a[1] < b[1] + b[3] - 0.4
+            && b[1] < a[1] + a[3] - 0.4
+    }
+
+    fn inside_row(part: [f32; 4], row: [f32; 4]) -> bool {
+        part[0] + 0.6 >= row[0]
+            && part[1] + 0.6 >= row[1]
+            && part[0] + part[2] <= row[0] + row[2] + 0.6
+            && part[1] + part[3] <= row[1] + row[3] + 0.6
+    }
+
+    /// A long name does not shrink the bubbles. They shrink only once the name is down to one glyph.
+    #[test]
+    fn row_bubbles_shrink_only_after_the_name_is_one_glyph() {
+        let target = 40.0;
+        let gap = 4.0;
+        let lead = 28.0;
+        let h = 46.0;
+        let wide = [0.0, 0.0, 320.0, h];
+        let roomy = pool_row(wide, target, gap, lead, true);
+        assert!((roomy.lot[2] - target).abs() < 0.6, "a wide row keeps thumb bubbles {:?}", roomy.lot);
+        assert!(roomy.name[2] > thor_logic::GLYPH * 4.0, "the name keeps the spare width");
+        let tight_w = lead + thor_logic::GLYPH + gap * 2.0 + target * 2.0;
+        let tight = pool_row([0.0, 10.0, tight_w, h], target, gap, lead, true);
+        assert!((tight.lot[2] - target).abs() < 0.6, "one glyph still leaves the bubbles {:?}", tight.lot);
+        assert!((tight.name[2] - thor_logic::GLYPH).abs() < 1.5, "name {:?}", tight.name);
+        let narrow = pool_row([0.0, 20.0, tight_w - 24.0, h], target, gap, lead, true);
+        assert!(narrow.lot[2] + 0.6 < target, "the bubbles give way once the name cannot {:?}", narrow.lot);
+        assert!(narrow.name[2] + 0.6 >= thor_logic::GLYPH, "the name stays one glyph {:?}", narrow.name);
+        assert!((narrow.lot[2] - narrow.lot[3]).abs() < 0.6, "Lot stays round");
+        for (geom, row) in [(roomy, wide), (tight, [0.0, 10.0, tight_w, h]), (narrow, [0.0, 20.0, tight_w - 24.0, h])] {
+            assert!(inside_row(geom.lot, row) && inside_row(geom.pass, row), "{geom:?}");
+            assert!(!row_overlaps(geom.body, geom.lot));
+            assert!(!row_overlaps(geom.lot, geom.pass));
+            assert!(!row_overlaps(geom.name, geom.lot));
+        }
+        let answered = pool_row(wide, target, gap, lead, false);
+        assert_eq!(answered.lot, [0.0; 4]);
+        assert_eq!(answered.pass, [0.0; 4]);
+        assert!((answered.body[2] - wide[2]).abs() < 0.6, "an answered row is the whole row");
+    }
+
+    /// Landscape, portrait, and a narrow panel. The bubbles stay in the row and on the list.
+    #[test]
+    fn pool_rows_fit_landscape_portrait_and_narrow() {
+        for (px, density) in [([1240u32, 1080], 2.0), ([1080u32, 1920], 2.0), ([800u32, 480], 2.0)] {
+            let layout = thor_logic::screen_layout(px, density);
+            let bar = thor_logic::nav_geom(&layout, &thor_logic::DEFAULT_NAV_PINS, 5, false, 0);
+            let page = thor_logic::page_for(&layout, thor_logic::TREASURE_TAB, bar.occlude);
+            let chrome = pool_chrome(page.body, page.target, page.gap);
+            let list = chrome.list;
+            let row_h = (layout.target * 1.15).max(28.0).min(list[3].max(1.0));
+            let icon = (row_h * 0.72).min(layout.target);
+            let row = [list[0] + 2.0, list[1] + 4.0, (list[2] - 4.0).max(1.0), row_h];
+            let geom = pool_row(row, layout.target, layout.gap, icon + 8.0, true);
+            assert!(inside_row(geom.body, row), "body leaves the row on {px:?} {:?}", geom.body);
+            assert!(inside_row(geom.lot, row) && inside_row(geom.pass, row), "bubbles leave the row on {px:?}");
+            assert!(inside_row(geom.lot, list) && inside_row(geom.pass, list), "bubbles leave the list on {px:?}");
+            assert!((geom.lot[2] - geom.lot[3]).abs() < 0.6, "Lot is round on {px:?}");
+            assert!(!row_overlaps(geom.body, geom.lot), "body covers Lot on {px:?}");
+            assert!(!row_overlaps(geom.lot, geom.pass), "bubbles overlap on {px:?}");
+            assert!(!row_overlaps(geom.name, geom.lot), "the name covers Lot on {px:?}");
+            let thumb = geom.lot[2] + 0.6 >= layout.target * 0.75;
+            if thumb {
+                assert!(geom.name[2] > 1.0, "no name room on {px:?}");
+            } else {
+                assert!(
+                    geom.name[2] + 0.6 >= thor_logic::GLYPH,
+                    "bubbles shrank before the name on {px:?} {:?}",
+                    geom.name
+                );
+            }
+            for button in chrome.lots.iter().chain(std::iter::once(&chrome.rules)) {
+                assert!(!row_overlaps(geom.lot, *button), "Lot meets the bar on {px:?}");
+                assert!(!row_overlaps(geom.pass, *button), "Pass meets the bar on {px:?}");
+            }
+        }
     }
 }

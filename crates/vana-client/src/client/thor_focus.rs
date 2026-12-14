@@ -118,6 +118,8 @@ pub enum Wid {
     QuestStep(u16, u8),
     /// One treasure-pool row. The index is the pool slot.
     Pool(u8),
+    /// Lot (0) or Pass (1) on one treasure row. The first value is the pool slot.
+    RowBubble(u8, u8),
     /// Lot, Pass, Lot all, Pass all.
     Loot(u8),
     /// Floating Lot (0) or Pass (1) above the bar.
@@ -992,6 +994,13 @@ fn push(out: &mut Vec<Widget>, id: Wid, rect: [f32; 4]) {
     }
 }
 
+/// One painted treasure row. Lot and Pass rects are zero when that row already shows its state.
+pub fn push_pool_row(out: &mut Vec<Widget>, slot: u8, body: [f32; 4], lot: [f32; 4], pass: [f32; 4]) {
+    push(out, Wid::Pool(slot), body);
+    push(out, Wid::RowBubble(slot, 0), lot);
+    push(out, Wid::RowBubble(slot, 1), pass);
+}
+
 /// Focusable widgets for one page. Only what is on screen: a scrolled-away key is reached by the stick.
 #[cfg(test)]
 pub fn widgets(layout: &ScreenLayout, page: &FocusIn) -> Vec<Widget> {
@@ -1540,6 +1549,55 @@ mod tests {
             let treasure = FocusIn { loot_card: true, tab: thor_logic::TREASURE_TAB, ..FocusIn::default() };
             let pool = widgets(&layout, &treasure);
             assert!(pool.iter().all(|w| !matches!(w.id, Wid::Bubble(_))), "Treasure keeps its own buttons");
+        }
+    }
+
+    /// The list rect contains the rows, so it is dropped once a row is painted. Right reaches Lot, then Pass.
+    #[test]
+    fn a_treasure_row_lot_and_pass_take_pad_focus() {
+        for (px, density) in [([1240u32, 1080], 2.0), ([1080u32, 1920], 2.0), ([800u32, 480], 2.0)] {
+            let layout = thor_logic::screen_layout(px, density);
+            let page = FocusIn { tab: thor_logic::TREASURE_TAB, ..FocusIn::default() };
+            let mut ws = widgets(&layout, &page);
+            ws.retain(|w| w.id != Wid::List);
+            let shown = thor_logic::Shown {
+                gm: page.gm_tab,
+                time: page.time_tab,
+                progress: page.progress_tab,
+                treasure: page.treasure_tab,
+                bestiary: page.bestiary_tab,
+            };
+            let (pins, n) = thor_logic::visible_pins(&page.nav_pins, page.nav_n, shown);
+            let bar = thor_logic::nav_geom(&layout, &pins, n, false, page.tab);
+            let page_layout = thor_logic::page_for(&layout, page.tab, bar.occlude);
+            let chrome = crate::client::thor_loot::pool_chrome(page_layout.body, page_layout.target, page_layout.gap);
+            let list = chrome.list;
+            let row_h = (layout.target * 1.15).max(28.0).min((list[3] * 0.45).max(1.0));
+            let icon = (row_h * 0.72).min(layout.target);
+            let row_at = |i: f32| {
+                let y = list[1] + 4.0 + i * (row_h + 2.0);
+                crate::client::thor_loot::pool_row(
+                    [list[0] + 2.0, y, (list[2] - 4.0).max(1.0), row_h],
+                    layout.target,
+                    layout.gap,
+                    icon + 8.0,
+                    true,
+                )
+            };
+            let top = row_at(0.0);
+            let next = row_at(1.0);
+            push_pool_row(&mut ws, 0, top.body, top.lot, top.pass);
+            push_pool_row(&mut ws, 1, next.body, next.lot, next.pass);
+            let at = |id: Wid| ws.iter().position(|w| w.id == id).unwrap_or_else(|| panic!("missing {id:?} on {px:?}"));
+            let body = at(Wid::Pool(0));
+            let lot = at(Wid::RowBubble(0, 0));
+            let pass = at(Wid::RowBubble(0, 1));
+            assert_eq!(step(&ws, body, Dir::Right), Some(lot), "{px:?}");
+            assert_eq!(step(&ws, lot, Dir::Right), Some(pass), "{px:?}");
+            assert_eq!(step(&ws, pass, Dir::Left), Some(lot), "{px:?}");
+            assert_eq!(step(&ws, pass, Dir::Down), Some(at(Wid::RowBubble(1, 1))), "{px:?}");
+            assert!(connected(&ws), "treasure rows {px:?}");
+            assert_moves_forward(&ws, &format!("treasure rows {px:?}"));
         }
     }
 

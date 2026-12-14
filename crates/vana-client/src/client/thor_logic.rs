@@ -2863,6 +2863,9 @@ pub struct LootStep {
 /// `tab` is the page showing now. `blocked` is a chat line, the IME, or a picker or popup on another page.
 /// A tab that is not the one this returned last time was picked by the player: an empty pool does not send them back.
 /// The Treasure tab being off, or Open Treasure on new loot being off, changes nothing.
+/// `waiting` is how many of `pool` this character can still lot or pass. `open_at` is the setting,
+/// clamped to 1..=10. Treasure opens when a new drop arrives and at least that many are still waiting.
+/// Fewer leaves the current tab alone. An empty pool still returns.
 pub fn watch_loot(
     w: &mut LootWatch,
     tab: u8,
@@ -2870,6 +2873,8 @@ pub fn watch_loot(
     open_on_loot: bool,
     blocked: bool,
     pool: &[PoolDrop],
+    waiting: usize,
+    open_at: u8,
 ) -> LootStep {
     if w.shown.is_some_and(|shown| shown != tab) {
         w.back = None;
@@ -2883,8 +2888,11 @@ pub fn watch_loot(
         w.shown = Some(tab);
         return stay;
     }
-    if entered {
+    let open_at = usize::from(open_at.clamp(1, 10));
+    if entered && waiting >= open_at {
         w.held = true;
+    } else if waiting < open_at {
+        w.held = false;
     }
     if pool.is_empty() {
         w.held = false;
@@ -4475,17 +4483,29 @@ mod tests {
         PoolDrop { slot, item, start: u32::from(item) }
     }
 
-    /// An item entering opens Treasure and remembers the tab. An empty pool goes back there.
+    /// Threshold 1, and every listed drop still waiting. That is the open-on-any-drop behaviour.
+    fn watch(
+        w: &mut LootWatch,
+        tab: u8,
+        treasure_on: bool,
+        open_on_loot: bool,
+        blocked: bool,
+        pool: &[PoolDrop],
+    ) -> LootStep {
+        watch_loot(w, tab, treasure_on, open_on_loot, blocked, pool, pool.len(), 1)
+    }
+
+    /// With the open count at 1, an item entering opens Treasure and remembers the tab. An empty pool goes back there.
     #[test]
     fn loot_opens_treasure_and_returns_when_the_pool_empties() {
         let mut w = LootWatch::new();
         let a = [drop(0, 10)];
-        assert_eq!(watch_loot(&mut w, 0, true, true, false, &[]).tab, 0);
-        let step = watch_loot(&mut w, 0, true, true, false, &a);
+        assert_eq!(watch(&mut w, 0, true, true, false, &[]).tab, 0);
+        let step = watch(&mut w, 0, true, true, false, &a);
         assert_eq!(step.tab, TREASURE_TAB);
         assert!(step.show_pool);
-        assert_eq!(watch_loot(&mut w, TREASURE_TAB, true, true, false, &a).tab, TREASURE_TAB);
-        assert_eq!(watch_loot(&mut w, TREASURE_TAB, true, true, false, &[]).tab, 0);
+        assert_eq!(watch(&mut w, TREASURE_TAB, true, true, false, &a).tab, TREASURE_TAB);
+        assert_eq!(watch(&mut w, TREASURE_TAB, true, true, false, &[]).tab, 0);
     }
 
     /// A tab the player picked is kept when the pool empties.
@@ -4493,9 +4513,9 @@ mod tests {
     fn a_manual_tab_is_not_restored_when_the_pool_empties() {
         let mut w = LootWatch::new();
         let a = [drop(0, 10)];
-        assert_eq!(watch_loot(&mut w, 2, true, true, false, &a).tab, TREASURE_TAB);
-        assert_eq!(watch_loot(&mut w, CHAT_TAB, true, true, false, &a).tab, CHAT_TAB);
-        assert_eq!(watch_loot(&mut w, CHAT_TAB, true, true, false, &[]).tab, CHAT_TAB);
+        assert_eq!(watch(&mut w, 2, true, true, false, &a).tab, TREASURE_TAB);
+        assert_eq!(watch(&mut w, CHAT_TAB, true, true, false, &a).tab, CHAT_TAB);
+        assert_eq!(watch(&mut w, CHAT_TAB, true, true, false, &[]).tab, CHAT_TAB);
     }
 
     /// Typing (or a picker) holds the switch. It happens once that closes, if the drop is still there.
@@ -4503,21 +4523,21 @@ mod tests {
     fn typing_defers_the_switch_until_the_line_closes() {
         let mut w = LootWatch::new();
         let a = [drop(1, 20)];
-        assert_eq!(watch_loot(&mut w, 0, true, true, true, &a).tab, 0);
-        assert_eq!(watch_loot(&mut w, 0, true, true, true, &a).tab, 0);
-        assert_eq!(watch_loot(&mut w, 0, true, true, false, &a).tab, TREASURE_TAB);
+        assert_eq!(watch(&mut w, 0, true, true, true, &a).tab, 0);
+        assert_eq!(watch(&mut w, 0, true, true, true, &a).tab, 0);
+        assert_eq!(watch(&mut w, 0, true, true, false, &a).tab, TREASURE_TAB);
         let mut w = LootWatch::new();
-        assert_eq!(watch_loot(&mut w, 4, true, true, true, &a).tab, 4);
-        assert_eq!(watch_loot(&mut w, CHAT_TAB, true, true, true, &a).tab, CHAT_TAB);
-        assert_eq!(watch_loot(&mut w, CHAT_TAB, true, true, false, &a).tab, TREASURE_TAB);
-        assert_eq!(watch_loot(&mut w, TREASURE_TAB, true, true, false, &[]).tab, CHAT_TAB);
+        assert_eq!(watch(&mut w, 4, true, true, true, &a).tab, 4);
+        assert_eq!(watch(&mut w, CHAT_TAB, true, true, true, &a).tab, CHAT_TAB);
+        assert_eq!(watch(&mut w, CHAT_TAB, true, true, false, &a).tab, TREASURE_TAB);
+        assert_eq!(watch(&mut w, TREASURE_TAB, true, true, false, &[]).tab, CHAT_TAB);
         let mut w = LootWatch::new();
-        assert_eq!(watch_loot(&mut w, 4, true, true, true, &a).tab, 4);
-        assert_eq!(watch_loot(&mut w, 4, true, true, false, &[]).tab, 4);
+        assert_eq!(watch(&mut w, 4, true, true, true, &a).tab, 4);
+        assert_eq!(watch(&mut w, 4, true, true, false, &[]).tab, 4);
         let mut w = LootWatch::new();
-        assert_eq!(watch_loot(&mut w, 0, true, true, false, &a).tab, TREASURE_TAB);
-        assert_eq!(watch_loot(&mut w, TREASURE_TAB, true, true, true, &[]).tab, TREASURE_TAB);
-        assert_eq!(watch_loot(&mut w, TREASURE_TAB, true, true, false, &[]).tab, 0);
+        assert_eq!(watch(&mut w, 0, true, true, false, &a).tab, TREASURE_TAB);
+        assert_eq!(watch(&mut w, TREASURE_TAB, true, true, true, &[]).tab, TREASURE_TAB);
+        assert_eq!(watch(&mut w, TREASURE_TAB, true, true, false, &[]).tab, 0);
     }
 
     /// The Treasure tab off, or the setting off, does not move. Drops already seen are not new when it comes back on.
@@ -4525,14 +4545,14 @@ mod tests {
     fn treasure_off_or_the_setting_off_does_not_switch() {
         let mut w = LootWatch::new();
         let a = [drop(0, 10)];
-        assert_eq!(watch_loot(&mut w, 0, false, true, false, &a).tab, 0);
-        assert_eq!(watch_loot(&mut w, 0, true, true, false, &a).tab, 0);
+        assert_eq!(watch(&mut w, 0, false, true, false, &a).tab, 0);
+        assert_eq!(watch(&mut w, 0, true, true, false, &a).tab, 0);
         let mut w = LootWatch::new();
-        assert_eq!(watch_loot(&mut w, 3, true, false, false, &a).tab, 3);
-        assert_eq!(watch_loot(&mut w, 3, true, true, false, &a).tab, 3);
+        assert_eq!(watch(&mut w, 3, true, false, false, &a).tab, 3);
+        assert_eq!(watch(&mut w, 3, true, true, false, &a).tab, 3);
         let mut w = LootWatch::new();
-        assert_eq!(watch_loot(&mut w, 0, true, true, false, &a).tab, TREASURE_TAB);
-        assert_eq!(watch_loot(&mut w, TREASURE_TAB, true, false, false, &[]).tab, TREASURE_TAB);
+        assert_eq!(watch(&mut w, 0, true, true, false, &a).tab, TREASURE_TAB);
+        assert_eq!(watch(&mut w, TREASURE_TAB, true, false, false, &[]).tab, TREASURE_TAB);
     }
 
     /// A different slot at the same count, or one more drop, is an arrival.
@@ -4540,13 +4560,69 @@ mod tests {
     fn a_new_slot_or_a_higher_count_opens_treasure() {
         let mut w = LootWatch::new();
         let a = [drop(0, 10)];
-        assert_eq!(watch_loot(&mut w, 0, true, true, false, &a).tab, TREASURE_TAB);
-        assert_eq!(watch_loot(&mut w, 0, true, true, false, &a).tab, 0);
+        assert_eq!(watch(&mut w, 0, true, true, false, &a).tab, TREASURE_TAB);
+        assert_eq!(watch(&mut w, 0, true, true, false, &a).tab, 0);
         let b = [drop(2, 11)];
-        assert_eq!(watch_loot(&mut w, 0, true, true, false, &b).tab, TREASURE_TAB);
-        assert_eq!(watch_loot(&mut w, 0, true, true, false, &b).tab, 0);
+        assert_eq!(watch(&mut w, 0, true, true, false, &b).tab, TREASURE_TAB);
+        assert_eq!(watch(&mut w, 0, true, true, false, &b).tab, 0);
         let both = [drop(2, 11), drop(3, 12)];
-        assert_eq!(watch_loot(&mut w, 0, true, true, false, &both).tab, TREASURE_TAB);
+        assert_eq!(watch(&mut w, 0, true, true, false, &both).tab, TREASURE_TAB);
+    }
+
+    /// Treasure opens at N items this character can still lot or pass, not at a shorter pool.
+    #[test]
+    fn auto_open_fires_at_n_waiting_not_below() {
+        let mut w = LootWatch::new();
+        let one = [drop(0, 10)];
+        let two = [drop(0, 10), drop(1, 11)];
+        let three = [drop(0, 10), drop(1, 11), drop(2, 12)];
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &one, 1, 3).tab, 0);
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &two, 2, 3).tab, 0);
+        let step = watch_loot(&mut w, 0, true, true, false, &three, 3, 3);
+        assert_eq!(step.tab, TREASURE_TAB);
+        assert!(step.show_pool);
+        // Three drops in the pool, two still waiting: the answered one does not count.
+        let mut w = LootWatch::new();
+        assert_eq!(watch_loot(&mut w, 4, true, true, false, &three, 2, 3).tab, 4);
+        // The setting stops at 10. Nine waiting stays; the tenth opens. 0 and 99 clamp.
+        let mut nine = Vec::new();
+        for i in 0..9u8 {
+            nine.push(drop(i, 20 + u16::from(i)));
+        }
+        let mut w = LootWatch::new();
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &nine, 9, 10).tab, 0);
+        nine.push(drop(9, 40));
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &nine, 10, 10).tab, TREASURE_TAB);
+        let mut w = LootWatch::new();
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &one, 1, 0).tab, TREASURE_TAB);
+        let mut w = LootWatch::new();
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &nine, 9, 99).tab, 0);
+        // A deferred open is dropped when the count falls before the line closes.
+        let mut w = LootWatch::new();
+        assert_eq!(watch_loot(&mut w, 0, true, true, true, &three, 3, 3).tab, 0);
+        assert_eq!(watch_loot(&mut w, 0, true, true, true, &three, 2, 3).tab, 0);
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &three, 2, 3).tab, 0);
+        let mut w = LootWatch::new();
+        assert_eq!(watch_loot(&mut w, 0, true, true, true, &three, 3, 3).tab, 0);
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &three, 3, 3).tab, TREASURE_TAB);
+        // The empty-pool return still runs after an open at N.
+        assert_eq!(watch_loot(&mut w, TREASURE_TAB, true, true, false, &[], 0, 3).tab, 0);
+    }
+
+    /// Below N the tab stays put, so the floating card (hidden on Treasure) is what shows.
+    #[test]
+    fn below_n_the_floating_card_shows_on_the_other_tab() {
+        let mut w = LootWatch::new();
+        let two = [drop(0, 10), drop(1, 11)];
+        let step = watch_loot(&mut w, 0, true, true, false, &two, 2, 3);
+        assert_eq!(step.tab, 0);
+        assert!(!step.show_pool);
+        let gate = LootGate { waiting: true, treasure: step.tab == TREASURE_TAB, ..LootGate::ready() };
+        assert!(gate.shows(), "two waiting drops keep Lot and Pass on the card");
+        let three = [drop(0, 10), drop(1, 11), drop(2, 12)];
+        let step = watch_loot(&mut w, 0, true, true, false, &three, 3, 3);
+        assert_eq!(step.tab, TREASURE_TAB);
+        assert!(!LootGate { treasure: true, ..gate }.shows(), "the card hides once Treasure is the page");
     }
 
     #[test]

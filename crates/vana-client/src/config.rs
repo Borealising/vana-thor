@@ -414,6 +414,11 @@ fn default_on() -> bool {
     true
 }
 
+/// How many items still waiting open Treasure. An older config has no key, so it gets 3.
+fn default_treasure_at() -> u8 {
+    3
+}
+
 /// True when a saved config already had a pin row the owner filled or marked ready.
 /// An empty `thor_pins` with ready still false is not a row yet: the defaults still belong there.
 /// A bare `thor_recent` key does not count. Those keys have been written empty since the row existed.
@@ -691,10 +696,15 @@ pub struct Config {
     /// before this field existed. Off leaves it out of the row.
     #[serde(default = "default_on")]
     pub thor_treasure_tab: bool,
-    /// Open the Treasure tab when an item enters the pool. Default on, including a config saved
-    /// before this field existed. Off leaves the companion on the tab the player picked.
+    /// Open the Treasure tab when enough items are still waiting. Default on, including a config
+    /// saved before this field existed. Off leaves the companion on the tab the player picked.
+    /// How many is [`Self::thor_treasure_at`].
     #[serde(default = "default_on")]
     pub thor_open_treasure: bool,
+    /// Items still waiting for this character before Treasure opens. 1 to 10. Default 3, including
+    /// a config saved before this field existed. [`Self::thor_open_treasure`] still turns that off.
+    #[serde(default = "default_treasure_at")]
+    pub thor_treasure_at: u8,
     /// Lot and Pass on a card above the bar, on every tab except Treasure, while loot is waiting.
     /// Default on, including a config saved before this field existed. Separate from
     /// [`Self::thor_open_treasure`].
@@ -1279,6 +1289,7 @@ impl Default for Config {
             thor_progress_tab: true,
             thor_treasure_tab: true,
             thor_open_treasure: true,
+            thor_treasure_at: 3,
             thor_loot_bubbles: true,
             thor_bestiary_tab: true,
             thor_crossbar_top: false,
@@ -2224,6 +2235,20 @@ mod tests {
         let back: Config = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
         assert!(!back.thor_loot_bubbles);
         assert!(back.thor_open_treasure, "the two settings are separate");
+    }
+
+    /// Open Treasure at N drops is 3 unless the setting says otherwise, including a config saved
+    /// before the field existed.
+    #[test]
+    fn treasure_opens_at_three_drops_including_an_old_config() {
+        assert_eq!(Config::default().thor_treasure_at, 3);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.thor_treasure_at, 3);
+        let five: Config = serde_json::from_str(r#"{"thor_treasure_at": 5}"#).unwrap();
+        assert_eq!(five.thor_treasure_at, 5);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&five).unwrap()).unwrap();
+        assert_eq!(back.thor_treasure_at, 5);
+        assert!(back.thor_open_treasure, "the count and the switch are separate");
     }
 
     /// The Bestiary tab is on unless the setting says off, including a config saved before the field existed.
