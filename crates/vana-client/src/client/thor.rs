@@ -818,6 +818,8 @@ fn state_hash(
             h
         }
         super::thor_logic::TIME_TAB => {
+            // Countdown text, once a real second, and only on this tab. Other tabs leave it out.
+            // The key is the shown lines, so a second that does not change them does not repaint.
             let (local_hour, local_minute) = super::thor_time::local_hm();
             let now = super::thor_time::Now {
                 vana: w.clock.map(|_| super::vana_now(w)),

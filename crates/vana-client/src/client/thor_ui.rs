@@ -497,8 +497,9 @@ pub struct Model {
     gm_tab: bool,
     /// Config `thor_time_tab`. Off, the Time tab is not in the row.
     time_tab: bool,
-    /// Config `thor_time_group`. Which departure chip is on. The clock minute is not in [`Self::stamp`]:
-    /// other tabs must not redraw when it ticks. The open Time tab mixes that minute in on its own.
+    /// Config `thor_time_group`. Which departure chip is on. The countdown is not in [`Self::stamp`]:
+    /// other tabs must not redraw when it ticks. The open Time tab mixes the shown text in on its own,
+    /// once a real second, and only when that text changes.
     time_group: u8,
     /// Set when a filter chip is tapped, so the choice is written once.
     time_group_tapped: bool,
@@ -6309,7 +6310,9 @@ impl Model {
         self.hits.push((r, kind));
     }
 
-    /// Vana'diel time in a card, then departures soonest first. The list scrolls clear of the pill.
+    /// Vana'diel time in a card, then departures soonest first. Waits are Earth seconds from the
+    /// exact timestamp, so the column moves once a real second while this tab is up. The list
+    /// scrolls clear of the pill.
     fn time_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         let body = layout.body;
         let now = time_now(w);
@@ -6318,9 +6321,7 @@ impl Model {
         let labels: Vec<&str> = chips.iter().map(|(_, s)| *s).collect();
         let geom = super::thor_time::time_geom(body, layout.target, &labels, full);
         let card = super::thor_time::clock_card(&now);
-        let rows = super::thor_time::vana_minute(&now)
-            .map(|m| super::thor_time::departures(m, self.time_group))
-            .unwrap_or_default();
+        let rows = now.vana.map(|t| super::thor_time::departures(t, self.time_group)).unwrap_or_default();
         let guilds = if full && self.time_group == super::thor_time::GROUP_ALL {
             super::thor_time::guild_lines(&now)
         } else {
@@ -6344,7 +6345,14 @@ impl Model {
             if row_in(geom.list, cy, row, scroll) {
                 let y = geom.list[1] + cy - scroll + (row - 16.0).max(0.0) / 2.0;
                 let ink = if i == 0 { YELLOW } else { WHITE };
-                self.paint_departure(gu, &geom, row_d.name, super::thor_time::wait_text(row_d.wait), y, ink);
+                self.paint_departure(
+                    gu,
+                    &geom,
+                    row_d.name,
+                    super::thor_time::depart_text(row_d.at, row_d.wait),
+                    y,
+                    ink,
+                );
             }
         }
         if !guilds.is_empty() {
