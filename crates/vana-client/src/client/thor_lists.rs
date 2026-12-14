@@ -87,32 +87,6 @@ pub fn warps(points: &[(u16, u8)], open: impl Fn(u16, u8) -> bool) -> [Count; 4]
     std::array::from_fn(|i| Count::of(done[i], total[i]))
 }
 
-/// What a map needs before it can be shown. `Nothing` and `Always` are not maps the player owns.
-/// `Always` is a town with no map key item.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MapNeed {
-    Always,
-    Nothing,
-    Item(u16),
-}
-
-/// One count per map key item. Floors that share an item count once. Towns with no item are left out.
-pub fn maps(needs: &[MapNeed], owned: impl Fn(u16) -> bool) -> Count {
-    let mut done = 0;
-    let mut total = 0;
-    for (i, n) in needs.iter().enumerate() {
-        let MapNeed::Item(id) = n else { continue };
-        if needs[..i].iter().any(|p| matches!(p, MapNeed::Item(x) if x == id)) {
-            continue;
-        }
-        total += 1;
-        if owned(*id) {
-            done += 1;
-        }
-    }
-    Count::of(done, total)
-}
-
 pub fn keys(ids: &[u16], owned: impl Fn(u16) -> bool) -> Count {
     Count::of(ids.iter().filter(|id| owned(**id)).count(), ids.len())
 }
@@ -224,16 +198,6 @@ mod tests {
 
         let owned = |id: u16| id == 4 || id == 8;
         assert_eq!(keys(&[1, 4, 8, 9], owned), Count { done: 2, total: 4 });
-        // Always (a town) and Nothing are not maps. Two floors share item 4, so it counts once.
-        let needs = [
-            MapNeed::Always,
-            MapNeed::Nothing,
-            MapNeed::Item(4),
-            MapNeed::Item(4),
-            MapNeed::Item(5),
-            MapNeed::Item(8),
-        ];
-        assert_eq!(maps(&needs, owned), Count { done: 2, total: 3 });
 
         // Slot 0 ignored. 0xffff absent. 0 present but not done. 12 done. 0x8005 is a capped rank, done.
         // 0x8000 is unused (13), automaton (22) or a skill this job cannot use (25). A named slot with

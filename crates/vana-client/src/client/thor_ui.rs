@@ -227,7 +227,8 @@ enum Kind {
     GuideStar(u16),
     /// Travel to a guide the open menu already offered.
     GuideGo(u16),
-    /// A Progress section: 0 guides, 1 quests, then the checklists.
+    /// A Progress section. 0 guides, 1 quests, 2 warps, 3 spells, 4 trusts, 6 keys, 7 skills.
+    /// 5 was Maps; that index opens Guides.
     ListSec(u8),
     /// 0 shows every row of a checklist, 1 only the missing ones.
     ListShow(u8),
@@ -584,7 +585,7 @@ pub struct Model {
     guide_btns: Vec<(u16, u8, [f32; 4])>,
     /// Button specs for the paint in progress. Kept so a frame does not allocate a new list.
     guide_paint: Vec<(u16, u8, [f32; 4], bool)>,
-    /// Which Progress section is open. 0 guides, 1 quests, then the checklists.
+    /// Which Progress section is open. See [`progress_section`].
     list_sec: u8,
     /// A checklist shows only its missing rows.
     list_missing: bool,
@@ -592,7 +593,7 @@ pub struct Model {
     check_rows: Vec<GRow>,
     check_key: u64,
     /// Section and filter buttons from the last paint, for the pad.
-    /// 0..7 is a section, 8 all, 9 missing, 10..15 the quest bar.
+    /// Sections are 0..4 and 6..7 (5 was Maps). 8 all, 9 missing, 10..15 the quest bar.
     list_btns: Vec<(u8, [f32; 4])>,
     /// 0 current quests, 1 current missions, 2 completed.
     quest_view: u8,
@@ -3516,7 +3517,7 @@ impl Model {
                 }
             }
             Kind::ListSec(i) => {
-                let i = i.min(7);
+                let i = progress_section(i);
                 if self.list_sec != i {
                     self.list_sec = i;
                     self.quest_open = None;
@@ -5654,14 +5655,15 @@ impl Model {
         // Buttons from the page underneath would take the tap and the pad.
         let page_open = ws.iter().any(|w| w.id == super::thor_focus::Wid::List);
         if page.tab == super::thor_logic::PROGRESS_TAB && page_open {
-            if self.list_sec == 0 {
+            let sec = self.open_section();
+            if sec == 0 {
                 for &(id, sub, rect) in &self.guide_btns {
                     if rect[2] > 1.0 && rect[3] > 1.0 {
                         ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Guide(id, sub), rect });
                     }
                 }
             }
-            if self.list_sec == 1 {
+            if sec == 1 {
                 for &(id, sub, rect) in &self.quest_btns {
                     if rect[2] > 1.0 && rect[3] > 1.0 {
                         ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::QuestStep(id, sub), rect });
@@ -5715,11 +5717,12 @@ impl Model {
     /// What the Progress tab is showing, besides the cached rows. The dirty hash uses this.
     /// A checklist does not follow where you stand, so walking does not redraw it.
     pub(super) fn progress_wake(&self, w: &super::World) -> u64 {
-        let view = self.guide_meta ^ list_view(self.list_sec, self.list_missing) ^ loaded(w);
-        if self.list_sec == 1 {
+        let sec = self.open_section();
+        let view = self.guide_meta ^ list_view(sec, self.list_missing) ^ loaded(w);
+        if sec == 1 {
             return view ^ self.quest_wake(w);
         }
-        if self.list_sec != 0 {
+        if sec != 0 {
             return view ^ list_bits(w);
         }
         super::thor_guides::world_key(
@@ -5748,8 +5751,19 @@ impl Model {
         self.hits_stale = true;
     }
 
+    /// The section on screen. A saved Maps index (5) is Guides.
+    fn open_section(&self) -> u8 {
+        progress_section(self.list_sec)
+    }
+
+    /// Writes [`Self::open_section`] back, so a saved Maps index does not stay selected.
+    fn settle_list_sec(&mut self) {
+        self.list_sec = self.open_section();
+    }
+
     /// Guides, then the checklists. Rows are rebuilt when [`Self::progress_key`] changes, then drawn as-is.
     fn progress_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        self.settle_list_sec();
         let body = layout.body;
         let t = layout.target;
         let row = (t * 0.72).max(16.0);
@@ -5827,20 +5841,19 @@ impl Model {
 
     /// The section buttons. They stay put while the list below them scrolls.
     fn list_bar(&mut self, gu: &mut GameUi, body: [f32; 4], y0: f32, row: f32) -> f32 {
-        const LISTS: [&str; 8] = ["Guides", "Quests", "Warps", "Spells", "Trusts", "Maps", "Keys", "Skills"];
         let mut x = body[0];
         let mut y = y0;
         let gap = 4.0;
-        for (i, label) in LISTS.iter().enumerate() {
+        for &(id, label) in &PROGRESS_SECTIONS {
             let w = button_w(label, body[2]);
             if x > body[0] && x + w > body[0] + body[2] {
                 x = body[0];
                 y += row + 2.0;
             }
             let r = [x, y, w, row];
-            let ink = if self.list_sec == i as u8 { YELLOW } else { WHITE };
-            self.key_face(gu, r, label, Kind::ListSec(i as u8), ink);
-            self.list_btns.push((i as u8, r));
+            let ink = if self.list_sec == id { YELLOW } else { WHITE };
+            self.key_face(gu, r, label, Kind::ListSec(id), ink);
+            self.list_btns.push((id, r));
             x += w + gap;
         }
         y + row
@@ -5895,7 +5908,7 @@ impl Model {
 
     /// Checklists ignore where you stand. A new spell or key item changes this. Walking does not.
     fn check_cache_key(&self, w: Option<&super::World>) -> u64 {
-        let view = list_view(self.list_sec, self.list_missing) ^ self.guide_meta;
+        let view = list_view(self.open_section(), self.list_missing) ^ self.guide_meta;
         let Some(world) = w else { return view };
         view ^ list_bits(world) ^ loaded(world)
     }
@@ -9456,6 +9469,38 @@ fn chat_ready(w: &super::World, now: std::time::Instant) -> bool {
     time_ok && waiting < 21
 }
 
+/// Progress section buttons, in pad order. The number is the id `list_sec` and the pad store.
+/// 5 was Maps. It is not a button; a saved 5 opens Guides. Keys stay 6 and Skills stay 7,
+/// so All / Missing (8, 9) and the quest bar (10..) stay where they are.
+const PROGRESS_SECTIONS: [(u8, &str); 7] =
+    [(0, "Guides"), (1, "Quests"), (2, "Warps"), (3, "Spells"), (4, "Trusts"), (6, "Keys"), (7, "Skills")];
+
+/// The section a saved index opens. Maps (5) and any other unknown index open Guides (0).
+fn progress_section(saved: u8) -> u8 {
+    if PROGRESS_SECTIONS.iter().any(|&(id, _)| id == saved) { saved } else { 0 }
+}
+
+/// Checklist rows a section id draws. Guides and quests are not checklists. Maps (5) is not a section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Checklist {
+    Warps,
+    Spells,
+    Trusts,
+    Keys,
+    Skills,
+}
+
+fn checklist_for(sec: u8) -> Option<Checklist> {
+    match sec {
+        2 => Some(Checklist::Warps),
+        3 => Some(Checklist::Spells),
+        4 => Some(Checklist::Trusts),
+        6 => Some(Checklist::Keys),
+        7 => Some(Checklist::Skills),
+        _ => None,
+    }
+}
+
 fn list_view(sec: u8, missing: bool) -> u64 {
     (sec as u64) << 8 ^ (missing as u64) << 3
 }
@@ -9521,14 +9566,13 @@ fn check_rows(sec: u8, missing: bool, w: Option<&super::World>, gu: &GameUi) -> 
         rows.push(check_head("Waiting for the game.".into(), GREY));
         return rows;
     };
-    match sec {
-        2 => warp_rows(&mut rows, missing, world, gu),
-        3 => spell_rows(&mut rows, missing, world, false),
-        4 => spell_rows(&mut rows, missing, world, true),
-        5 => map_rows(&mut rows, missing, world, gu),
-        6 => key_rows(&mut rows, missing, world),
-        7 => skill_list(&mut rows, missing, world),
-        _ => rows.push(check_head("Nothing in this list.".into(), GREY)),
+    match checklist_for(sec) {
+        Some(Checklist::Warps) => warp_rows(&mut rows, missing, world, gu),
+        Some(Checklist::Spells) => spell_rows(&mut rows, missing, world, false),
+        Some(Checklist::Trusts) => spell_rows(&mut rows, missing, world, true),
+        Some(Checklist::Keys) => key_rows(&mut rows, missing, world),
+        Some(Checklist::Skills) => skill_list(&mut rows, missing, world),
+        None => rows.push(check_head("Nothing in this list.".into(), GREY)),
     }
     rows
 }
@@ -9622,59 +9666,6 @@ fn spell_rows(rows: &mut Vec<GRow>, missing: bool, w: &super::World, trust: bool
     }
     if shown == 0 {
         rows.push(check_head("Nothing missing.".into(), GREY));
-    }
-}
-
-fn map_rows(rows: &mut Vec<GRow>, missing: bool, w: &super::World, gu: &GameUi) {
-    let regions = gu.map_regions();
-    if regions.is_empty() {
-        rows.push(check_head("Waiting for the map table.".into(), GREY));
-        return;
-    }
-    if w.key_items.is_empty() {
-        rows.push(check_head("Waiting for your key items.".into(), GREY));
-        return;
-    }
-    let needs: Vec<super::thor_lists::MapNeed> = regions
-        .iter()
-        .map(|r| match r.need() {
-            super::map::Need::Always => super::thor_lists::MapNeed::Always,
-            super::map::Need::Nothing => super::thor_lists::MapNeed::Nothing,
-            super::map::Need::Item(id) => super::thor_lists::MapNeed::Item(id),
-        })
-        .collect();
-    let owned = |id: u16| w.has_key_item(id);
-    let count = super::thor_lists::maps(&needs, owned);
-    rows.push(check_head(super::thor_lists::count_text("Maps", count), YELLOW));
-    let mut shown = 0usize;
-    let mut seen = Vec::<u16>::new();
-    for n in &needs {
-        let super::thor_lists::MapNeed::Item(id) = n else { continue };
-        if seen.contains(id) {
-            continue;
-        }
-        seen.push(*id);
-        let on = owned(*id);
-        if missing && on {
-            continue;
-        }
-        shown += 1;
-        let mut places = Vec::new();
-        for (r, n2) in regions.iter().zip(&needs) {
-            let super::thor_lists::MapNeed::Item(other) = n2 else { continue };
-            if other != id {
-                continue;
-            }
-            let place = if r.zone >= 0 { zone_label(Some(w), r.zone as u16) } else { format!("Zone {}", r.zone) };
-            if !places.contains(&place) {
-                places.push(place);
-            }
-        }
-        let state = if on { "owned" } else { "missing" };
-        rows.push(check_head(format!("{}  {state}", places.join(", ")), if on { WHITE } else { GREY }));
-    }
-    if shown == 0 {
-        rows.push(check_head(if missing { "Nothing missing." } else { "No maps in the table." }.into(), GREY));
     }
 }
 
@@ -10789,6 +10780,7 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::GmFallback => Kind::GmFallback,
         Wid::Guide(id, 0) => Kind::GuideStar(id),
         Wid::Guide(id, _) => Kind::GuideGo(id),
+        // 0..7 are section slots. 5 was Maps; pressing it opens Guides. 8 and 9 stay the filters.
         Wid::Prog(i) if i < 8 => Kind::ListSec(i),
         Wid::Prog(8) => Kind::ListShow(0),
         Wid::Prog(9) => Kind::ListShow(1),
@@ -10959,6 +10951,47 @@ mod tests {
     use super::{ImeLine, Kind, Mark, Model, PickAct, PickChoice, Touch, dot_shown, menu_hit, nm_ink};
     use crate::client::swipe;
     use crate::client::thor_focus::{self, Wid};
+
+    #[test]
+    fn progress_has_no_maps_section() {
+        let names: Vec<&str> = super::PROGRESS_SECTIONS.iter().map(|(_, name)| *name).collect();
+        assert!(!names.contains(&"Maps"));
+        assert_eq!(names, ["Guides", "Quests", "Warps", "Spells", "Trusts", "Keys", "Skills"]);
+        assert_eq!(super::PROGRESS_SECTIONS.map(|(id, _)| id), [0, 1, 2, 3, 4, 6, 7]);
+
+        // A saved Maps index (5) opens Guides. Keys (6) and Skills (7) stay on their rows.
+        assert_eq!(super::progress_section(5), 0);
+        assert_eq!(super::progress_section(6), 6);
+        assert_eq!(super::progress_section(7), 7);
+        assert_eq!(super::checklist_for(5), None);
+        assert_eq!(super::checklist_for(6), Some(super::Checklist::Keys));
+        assert_eq!(super::checklist_for(7), Some(super::Checklist::Skills));
+        assert_eq!(super::checklist_for(2), Some(super::Checklist::Warps));
+
+        let mut m = Model::new();
+        m.list_sec = 5;
+        assert_eq!(m.open_section(), 0);
+        m.settle_list_sec();
+        assert_eq!(m.list_sec, 0, "a saved Maps index opens Guides");
+
+        let mut span = 1.0;
+        m.list_sec = 5;
+        m.act(Kind::ListSec(5), None, &mut span);
+        assert_eq!(m.list_sec, 0);
+        m.act(Kind::ListSec(6), None, &mut span);
+        assert_eq!(m.list_sec, 6);
+        assert_eq!(super::checklist_for(m.list_sec), Some(super::Checklist::Keys));
+        m.act(Kind::ListSec(7), None, &mut span);
+        assert_eq!(m.list_sec, 7);
+        assert_eq!(super::checklist_for(m.list_sec), Some(super::Checklist::Skills));
+
+        // 5 stays a section slot, so it does not become the quest bar. 8 and 9 stay the filters.
+        assert!(matches!(super::kind_of(Wid::Prog(5), 0), Some(Kind::ListSec(5))));
+        assert!(matches!(super::kind_of(Wid::Prog(6), 0), Some(Kind::ListSec(6))));
+        assert!(matches!(super::kind_of(Wid::Prog(7), 0), Some(Kind::ListSec(7))));
+        assert!(matches!(super::kind_of(Wid::Prog(8), 0), Some(Kind::ListShow(0))));
+        assert!(matches!(super::kind_of(Wid::Prog(9), 0), Some(Kind::ListShow(1))));
+    }
 
     #[test]
     fn renaming_a_pin_backspaces_the_name_only() {

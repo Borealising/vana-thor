@@ -105,7 +105,8 @@ pub enum Wid {
     /// A survival-guide row. `sub` is 0 for the star and 1 for travel.
     Guide(u16, u8),
     /// A Progress section, its filter, or a quest-bar button.
-    /// 0..7 sections, 8 all, 9 missing, 10 current, 11 missions, 12 completed, 13 back, 14 pin, 15 fold.
+    /// Sections are 0..4 and 6..7 (5 was Maps and opens Guides). 8 all, 9 missing,
+    /// 10 current, 11 missions, 12 completed, 13 back, 14 pin, 15 fold.
     Prog(u8),
     /// One quest row. `sub` 0 opens it, 1 is its Guide button.
     QuestStep(u16, u8),
