@@ -244,6 +244,10 @@ enum Kind {
     Lot(u8),
     /// A Loot Rules switch, or 4 for Install loot-rules.
     Rule(u8),
+    /// Opens the Loot Rules sheet.
+    LootRules,
+    /// Back from that sheet to the pool.
+    RulesBack,
     /// Bestiary filters: 0 zone, 1 family, 2 NMs.
     Beast(u8),
     /// One crossbar slot. The index is the layer times 8 plus the button.
@@ -489,6 +493,10 @@ pub struct Model {
     progress_tab: bool,
     /// Config `thor_treasure_tab`. Off, the Treasure tab is not in the row.
     treasure_tab: bool,
+    /// Which tab to restore when the pool empties, and which drops have already opened it.
+    loot_watch: super::thor_logic::LootWatch,
+    /// The Loot Rules sheet is open. The pool page itself is only the rows and the Lot line.
+    rules_open: bool,
     /// The pool slot the last tap selected, with the item it showed. Lot and Pass send only
     /// while that slot still holds that item.
     pool_at: Option<PoolPick>,
@@ -968,6 +976,8 @@ impl Model {
             time_lines: Vec::new(),
             progress_tab: true,
             treasure_tab: true,
+            loot_watch: super::thor_logic::LootWatch::new(),
+            rules_open: false,
             pool_at: None,
             pool_rows: Vec::new(),
             rules: super::thor_loot::Rules::defaults(),
@@ -1276,6 +1286,7 @@ impl Model {
         let fold = |h: u64, v: u64| h.wrapping_mul(0x100000001b3).wrapping_add(v);
         let pick = self.pool_at.map(|p| p.slot as u64 ^ (p.item as u64) << 8 ^ p.start as u64).unwrap_or(0);
         h = fold(h, pick);
+        h = fold(h, self.rules_open as u64);
         let mut note = 0u64;
         for b in self.loot_note.bytes().take(120) {
             note = note.wrapping_mul(131).wrapping_add(b as u64);
@@ -1557,7 +1568,10 @@ impl Model {
         self.persist_guide(cfg);
         self.note_cross(cfg, w.as_deref_mut(), now);
         self.take_cross(cfg, w.as_deref_mut());
-        self.tick_hold(now, w.as_deref_mut(), cfg)
+        let held = self.tick_hold(now, w.as_deref_mut(), cfg);
+        // After this frame's taps, so a press aimed at the page underneath is not retargeted onto Treasure.
+        self.note_pool_open(cfg.thor_open_treasure, w.as_deref_mut());
+        held
     }
 
     /// Writes a tapped guide setting. Tests skip the file so they cannot replace the player's config.
@@ -2808,7 +2822,17 @@ impl Model {
         let spots = if self.tab == super::thor_logic::CAMPS_TAB { self.spot_hits() } else { Vec::new() };
         // `page_widgets` shortens a reserved page itself. The key's identity uses that same page.
         let ws = self.page_widgets(&layout, &page, &spots);
-        let id = ws.iter().rev().find(|w| in_rect(p, w.rect)).map(|w| w.id)?;
+        let id = ws.iter().rev().find(|w| in_rect(p, w.rect)).map(|w| w.id);
+        // The painted card does this too. A stale frame has no hits yet: a tap on the page, outside the card, closes it.
+        if id.is_none() && page.help && page.tab == super::thor_logic::TREASURE_TAB {
+            let bar = self.current_nav(&layout);
+            let help_layout = thor_logic::help_page(&layout, bar.occlude);
+            let card = thor_logic::help_frame(help_layout.body, help_layout.target, page.help_rows.max(1));
+            if in_rect(p, help_layout.body) && !in_rect(p, card) {
+                return Some(Kind::Close);
+            }
+        }
+        let id = id?;
         use super::thor_focus::Wid;
         match id {
             Wid::Key(i) => self.key_kind_at(&page_layout, i),
@@ -3220,6 +3244,7 @@ impl Model {
         self.pin_edit = None;
         self.draw_on = false;
         self.tab = t;
+        self.rules_open = false;
         self.cross_edit = 0;
         // The poll for this frame already ran. A layer it still held would flash the overlay on the new tab.
         self.clear_cross_held();
@@ -3596,12 +3621,25 @@ impl Model {
                             self.pool_at = Some(PoolPick { slot: i, item: slot.item, start: slot.start });
                             self.help = Some((slot.item, 255, 255, false));
                             self.help_page = 0;
+                            // The card is not in this frame's hits. The next tap reads the layout, including a tap outside it.
+                            self.hits_stale = true;
                         }
                     }
                 }
             }
             Kind::Lot(i) => self.lot_press(w.as_deref_mut(), i),
             Kind::Rule(i) => self.rule_press(w.as_deref_mut(), i),
+            Kind::LootRules => {
+                self.rules_open = true;
+                self.help = None;
+                self.scroll = 0.0;
+                self.hits_stale = true;
+            }
+            Kind::RulesBack => {
+                self.rules_open = false;
+                self.scroll = 0.0;
+                self.hits_stale = true;
+            }
             Kind::Beast(i) => {
                 self.beast_key = u64::MAX;
                 self.scroll = 0.0;
@@ -4517,6 +4555,7 @@ impl Model {
             time_tab: self.time_tab,
             progress_tab: self.progress_tab,
             treasure_tab: self.treasure_tab,
+            rules_open: self.rules_open,
             bestiary_tab: self.bestiary_tab,
             picker: self.picker_open(),
             picker_zone: self.show_zone_button(),
@@ -4597,6 +4636,7 @@ impl Model {
         if !on && self.tab == super::thor_logic::TREASURE_TAB {
             self.tab = 0;
             self.scroll = 0.0;
+            self.rules_open = false;
         }
     }
 
@@ -4656,6 +4696,65 @@ impl Model {
                 super::treasure::cast_lot(world, index, item);
             }
         }
+    }
+
+    /// Opens Treasure when a drop arrives, and goes back when the pool is empty, unless the player
+    /// picked a tab. Typing, or a picker on another page, holds the switch until that closes.
+    fn note_pool_open(&mut self, open: bool, mut w: Option<&mut super::World>) {
+        let Some(world) = w.as_deref() else { return };
+        let mut drops = [super::thor_logic::PoolDrop { slot: 0, item: 0, start: 0 }; 10];
+        let mut n = 0usize;
+        for (i, slot) in world.treasure.iter().enumerate().take(drops.len()) {
+            if slot.state == 2 && slot.item != 0 {
+                drops[n] = super::thor_logic::PoolDrop { slot: i as u8, item: slot.item, start: slot.start };
+                n += 1;
+            }
+        }
+        let blocked = self.pool_blocked(Some(world));
+        let step = super::thor_logic::watch_loot(
+            &mut self.loot_watch,
+            self.tab,
+            self.treasure_tab,
+            open,
+            blocked,
+            &drops[..n],
+        );
+        // A new drop shows the pool: the rules sheet and an open item card would hide the row.
+        if step.show_pool && (self.rules_open || self.help.is_some()) {
+            self.rules_open = false;
+            self.help = None;
+            self.scroll = 0.0;
+            self.hits_stale = true;
+        }
+        if step.tab == self.tab {
+            return;
+        }
+        let t = if super::thor_logic::tab_visible(step.tab, self.shown()) { step.tab } else { 0 };
+        self.change_tab(t, w.as_deref_mut());
+    }
+
+    /// Chat line, the software keyboard, the Android keyboard, a prompt, or a picker or popup on another page.
+    fn pool_blocked(&self, w: Option<&super::World>) -> bool {
+        if w.is_some_and(|world| world.typing || world.swkbd.is_some())
+            || self.ime_page_up()
+            || self.tell.is_some()
+            || self.search_on
+            || self.finding()
+            || self.ask.is_some()
+            || self.pin_edit.is_some()
+        {
+            return true;
+        }
+        if self.tab == super::thor_logic::TREASURE_TAB {
+            return false;
+        }
+        self.picker_open()
+            || self.popup.is_some()
+            || self.help.is_some()
+            || self.gear.is_some()
+            || self.cross_edit != 0
+            || self.server_menu
+            || self.nav_sheet
     }
 
     fn note_loot(&mut self, _cfg: &crate::config::Config, w: Option<&super::World>) {
@@ -4827,7 +4926,7 @@ impl Model {
         self.loot_note.clear();
     }
 
-    /// Loot Rules from its settings file, and Loot Tracker's saved rows, under the pool.
+    /// Loot Rules' switches, and Loot Tracker's saved rows. Drawn in the sheet, not on the pool.
     fn paint_loot_rest(
         &mut self,
         gu: &mut GameUi,
@@ -5698,17 +5797,26 @@ impl Model {
     }
 
     /// The pool: icon, name, quantity, time left, the high lot, and ours. A tap opens the item card.
+    /// Loot Rules is one button on the Lot row. Its switches and Loot Tracker live in the sheet.
     fn treasure_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
-        let (list, buttons) = super::thor_loot::bar(layout.body, layout.target, layout.gap);
+        if self.rules_open {
+            self.paint_rules_sheet(gu, w, layout);
+            return;
+        }
+        let chrome = super::thor_loot::pool_chrome(layout.body, layout.target, layout.gap);
+        let list = chrome.list;
         self.hits.push((list, Kind::List));
         self.pool_rows.clear();
+        self.rule_rows.clear();
         let Some(world) = w else {
             gu.parts().0.set_clip(Some(list));
-            let cy = self.paint_loot_rest(gu, None, list, 4.0, layout.target);
+            if self.scroll < 4.0 {
+                gu.companion_text("Nothing in the treasure pool.", list[0] + 8.0, list[1] + 8.0, 0, WHITE);
+            }
             gu.parts().0.set_clip(None);
-            self.paint_lot_bar(gu, buttons);
-            self.page_max = (cy - list[3]).max(0.0);
-            self.scroll = self.scroll.clamp(0.0, self.page_max);
+            self.paint_lot_bar(gu, &chrome);
+            self.page_max = 0.0;
+            self.scroll = 0.0;
             return;
         };
         if self.pool_at.is_some_and(|pick| {
@@ -5765,19 +5873,33 @@ impl Model {
             }
             cy += row_h + 2.0;
         }
-        cy = self.paint_loot_rest(gu, Some(world), list, cy, row_h);
         gu.parts().0.set_clip(None);
-        self.paint_lot_bar(gu, buttons);
+        self.paint_lot_bar(gu, &chrome);
         self.page_max = (cy - list[3]).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.page_max);
     }
 
-    /// Lot / Pass sit after the scrolled rows, so a row that meets the bar cannot take their taps.
-    fn paint_lot_bar(&mut self, gu: &mut GameUi, buttons: [[f32; 4]; 4]) {
-        for (i, r) in buttons.iter().enumerate() {
+    /// Loot Rules and Loot Tracker, with Back on the bottom edge. Back returns to the pool.
+    fn paint_rules_sheet(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        let (list, back) = super::thor_loot::rules_sheet(layout.body, layout.target, layout.gap);
+        self.hits.push((list, Kind::List));
+        self.pool_rows.clear();
+        gu.parts().0.set_clip(Some(list));
+        let cy = self.paint_loot_rest(gu, w, list, 4.0, layout.target);
+        gu.parts().0.set_clip(None);
+        self.button(gu, back, "Back", Kind::RulesBack);
+        self.page_max = (cy - list[3]).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, self.page_max);
+    }
+
+    /// Lot / Pass and Loot Rules sit after the scrolled rows, so a row that meets them cannot take their taps.
+    fn paint_lot_bar(&mut self, gu: &mut GameUi, chrome: &super::thor_loot::PoolChrome) {
+        for (i, r) in chrome.lots.iter().enumerate() {
             let label = fit_label(gu, super::thor_loot::LOT_LABELS[i], r[2] - 8.0);
             self.button(gu, *r, &label, Kind::Lot(i as u8));
         }
+        let label = fit_label(gu, super::thor_loot::RULES_BUTTON, chrome.rules[2] - 8.0);
+        self.button(gu, chrome.rules, &label, Kind::LootRules);
     }
 
     /// Vana'diel time, weather and the fixed hours. The lines are rebuilt when the minute changes.
@@ -8428,6 +8550,12 @@ impl Model {
         self.help_pages = pages;
         let card = thor_logic::help_frame(layout.body, layout.target, rows);
         let [x, y, fw, fh] = card;
+        // The pool's card sits over the page. A solid plate keeps the rows from showing through the
+        // frame, and a tap on the page outside the card closes it. The card's own hits are pushed after.
+        if self.tab == super::thor_logic::TREASURE_TAB {
+            gu.rect(x, y, fw, fh, [0.05, 0.06, 0.10, 1.0]);
+            self.hits.push((layout.body, Kind::Close));
+        }
         // The card is drawn last. This hit sits under Close and the page buttons, and above the tab bar.
         self.hits.push((card, Kind::List));
         gu.parts().0.set_clip(Some(card));
@@ -10883,6 +11011,8 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Pool(i) => 52 << 16 | i as u64,
         Wid::Loot(i) => 53 << 16 | i as u64,
         Wid::Rule(i) => 54 << 16 | i as u64,
+        Wid::LootRules => 62 << 16,
+        Wid::RulesBack => 63 << 16,
         Wid::Beast(i) => 55 << 16 | i as u64,
         Wid::Cross(i) => 56 << 16 | i as u64,
         Wid::CrossBar(i) => 57 << 16 | i as u64,
@@ -10954,6 +11084,8 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Pool(i) => Kind::Pool(i),
         Wid::Loot(i) => Kind::Lot(i),
         Wid::Rule(i) => Kind::Rule(i),
+        Wid::LootRules => Kind::LootRules,
+        Wid::RulesBack => Kind::RulesBack,
         Wid::Beast(i) => Kind::Beast(i),
         Wid::Cross(i) => Kind::Cross(i),
         Wid::CrossBar(i) => Kind::CrossBar(i),

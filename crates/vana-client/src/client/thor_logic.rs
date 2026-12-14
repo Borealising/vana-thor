@@ -2468,6 +2468,106 @@ pub fn menu_split(body: [f32; 4], target: f32, gap: f32, options: usize) -> Menu
     MenuSplit { title, list, rows, back }
 }
 
+/// One drop in the pool. A `(slot, item, start)` that was not there last time is an item entering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolDrop {
+    pub slot: u8,
+    pub item: u16,
+    pub start: u32,
+}
+
+/// Remembers which tab to restore, and which drops have already been seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LootWatch {
+    back: Option<u8>,
+    /// An arrival happened while typing or a picker was open. Applied once that closes, if drops remain.
+    held: bool,
+    shown: Option<u8>,
+    prev: [Option<PoolDrop>; 10],
+}
+
+impl LootWatch {
+    pub const fn new() -> Self {
+        Self { back: None, held: false, shown: None, prev: [None; 10] }
+    }
+
+    fn seen(&self, drop: &PoolDrop) -> bool {
+        self.prev.iter().flatten().any(|p| p == drop)
+    }
+
+    fn remember(&mut self, pool: &[PoolDrop]) {
+        self.prev = [None; 10];
+        for (i, drop) in pool.iter().take(self.prev.len()).enumerate() {
+            self.prev[i] = Some(*drop);
+        }
+    }
+}
+
+/// What to do with the companion's tab after one look at the pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LootStep {
+    pub tab: u8,
+    /// A new drop was acted on. The rules sheet should close so the pool is what is showing.
+    pub show_pool: bool,
+}
+
+/// `tab` is the page showing now. `blocked` is a chat line, the IME, or a picker or popup on another page.
+/// A tab that is not the one this returned last time was picked by the player: an empty pool does not send them back.
+/// The Treasure tab being off, or Open Treasure on new loot being off, changes nothing.
+pub fn watch_loot(
+    w: &mut LootWatch,
+    tab: u8,
+    treasure_on: bool,
+    open_on_loot: bool,
+    blocked: bool,
+    pool: &[PoolDrop],
+) -> LootStep {
+    if w.shown.is_some_and(|shown| shown != tab) {
+        w.back = None;
+    }
+    let entered = pool.iter().any(|drop| !w.seen(drop));
+    w.remember(pool);
+    let stay = LootStep { tab, show_pool: false };
+    if !treasure_on || !open_on_loot {
+        w.held = false;
+        w.back = None;
+        w.shown = Some(tab);
+        return stay;
+    }
+    if entered {
+        w.held = true;
+    }
+    if pool.is_empty() {
+        w.held = false;
+        // Typing or a picker holds every switch, including the return. An empty pool while that is
+        // still up does not open Treasure; it goes back once the line or the list closes.
+        if blocked {
+            w.shown = Some(tab);
+            return stay;
+        }
+        if tab == TREASURE_TAB
+            && let Some(back) = w.back.take().filter(|back| *back != TREASURE_TAB)
+        {
+            w.shown = Some(back);
+            return LootStep { tab: back, show_pool: false };
+        }
+        w.shown = Some(tab);
+        return stay;
+    }
+    if w.held && !blocked {
+        w.held = false;
+        if tab != TREASURE_TAB {
+            w.back = Some(tab);
+            w.shown = Some(TREASURE_TAB);
+            return LootStep { tab: TREASURE_TAB, show_pool: true };
+        }
+        w.shown = Some(tab);
+        return LootStep { tab, show_pool: true };
+    }
+    w.shown = Some(tab);
+    stay
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3951,5 +4051,83 @@ mod tests {
         let (_, back) = crate::client::thor_cross::split_list(foot, layout.target, layout.gap);
         assert!(back[1] + back[3] <= bar.pill[1] + 0.6, "the picker Back stays above the button {back:?}");
         assert!(reserves_bar(GM_TAB) && reserves_bar(CAMPS_TAB));
+    }
+
+    fn drop(slot: u8, item: u16) -> PoolDrop {
+        PoolDrop { slot, item, start: u32::from(item) }
+    }
+
+    /// An item entering opens Treasure and remembers the tab. An empty pool goes back there.
+    #[test]
+    fn loot_opens_treasure_and_returns_when_the_pool_empties() {
+        let mut w = LootWatch::new();
+        let a = [drop(0, 10)];
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &[]).tab, 0);
+        let step = watch_loot(&mut w, 0, true, true, false, &a);
+        assert_eq!(step.tab, TREASURE_TAB);
+        assert!(step.show_pool);
+        assert_eq!(watch_loot(&mut w, TREASURE_TAB, true, true, false, &a).tab, TREASURE_TAB);
+        assert_eq!(watch_loot(&mut w, TREASURE_TAB, true, true, false, &[]).tab, 0);
+    }
+
+    /// A tab the player picked is kept when the pool empties.
+    #[test]
+    fn a_manual_tab_is_not_restored_when_the_pool_empties() {
+        let mut w = LootWatch::new();
+        let a = [drop(0, 10)];
+        assert_eq!(watch_loot(&mut w, 2, true, true, false, &a).tab, TREASURE_TAB);
+        assert_eq!(watch_loot(&mut w, CHAT_TAB, true, true, false, &a).tab, CHAT_TAB);
+        assert_eq!(watch_loot(&mut w, CHAT_TAB, true, true, false, &[]).tab, CHAT_TAB);
+    }
+
+    /// Typing (or a picker) holds the switch. It happens once that closes, if the drop is still there.
+    #[test]
+    fn typing_defers_the_switch_until_the_line_closes() {
+        let mut w = LootWatch::new();
+        let a = [drop(1, 20)];
+        assert_eq!(watch_loot(&mut w, 0, true, true, true, &a).tab, 0);
+        assert_eq!(watch_loot(&mut w, 0, true, true, true, &a).tab, 0);
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &a).tab, TREASURE_TAB);
+        let mut w = LootWatch::new();
+        assert_eq!(watch_loot(&mut w, 4, true, true, true, &a).tab, 4);
+        assert_eq!(watch_loot(&mut w, CHAT_TAB, true, true, true, &a).tab, CHAT_TAB);
+        assert_eq!(watch_loot(&mut w, CHAT_TAB, true, true, false, &a).tab, TREASURE_TAB);
+        assert_eq!(watch_loot(&mut w, TREASURE_TAB, true, true, false, &[]).tab, CHAT_TAB);
+        let mut w = LootWatch::new();
+        assert_eq!(watch_loot(&mut w, 4, true, true, true, &a).tab, 4);
+        assert_eq!(watch_loot(&mut w, 4, true, true, false, &[]).tab, 4);
+        let mut w = LootWatch::new();
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &a).tab, TREASURE_TAB);
+        assert_eq!(watch_loot(&mut w, TREASURE_TAB, true, true, true, &[]).tab, TREASURE_TAB);
+        assert_eq!(watch_loot(&mut w, TREASURE_TAB, true, true, false, &[]).tab, 0);
+    }
+
+    /// The Treasure tab off, or the setting off, does not move. Drops already seen are not new when it comes back on.
+    #[test]
+    fn treasure_off_or_the_setting_off_does_not_switch() {
+        let mut w = LootWatch::new();
+        let a = [drop(0, 10)];
+        assert_eq!(watch_loot(&mut w, 0, false, true, false, &a).tab, 0);
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &a).tab, 0);
+        let mut w = LootWatch::new();
+        assert_eq!(watch_loot(&mut w, 3, true, false, false, &a).tab, 3);
+        assert_eq!(watch_loot(&mut w, 3, true, true, false, &a).tab, 3);
+        let mut w = LootWatch::new();
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &a).tab, TREASURE_TAB);
+        assert_eq!(watch_loot(&mut w, TREASURE_TAB, true, false, false, &[]).tab, TREASURE_TAB);
+    }
+
+    /// A different slot at the same count, or one more drop, is an arrival.
+    #[test]
+    fn a_new_slot_or_a_higher_count_opens_treasure() {
+        let mut w = LootWatch::new();
+        let a = [drop(0, 10)];
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &a).tab, TREASURE_TAB);
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &a).tab, 0);
+        let b = [drop(2, 11)];
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &b).tab, TREASURE_TAB);
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &b).tab, 0);
+        let both = [drop(2, 11), drop(3, 12)];
+        assert_eq!(watch_loot(&mut w, 0, true, true, false, &both).tab, TREASURE_TAB);
     }
 }

@@ -120,21 +120,60 @@ pub fn high_label(s: &PoolSlot) -> String {
     }
 }
 
-/// The list above the Lot / Pass row, and the four buttons. The buttons stay when the pool is empty.
-pub fn bar(body: [f32; 4], target: f32, gap: f32) -> ([f32; 4], [[f32; 4]; 4]) {
+/// The pool list, the Lot / Pass row, and one Loot Rules button of the same height.
+/// Five controls share the bottom row when each is still a finger target. Otherwise Loot Rules
+/// is the row above that, and the four lot buttons keep the bottom edge. `body` already stops
+/// at the nav pill, so these controls sit above it.
+pub struct PoolChrome {
+    pub list: [f32; 4],
+    pub lots: [[f32; 4]; 4],
+    pub rules: [f32; 4],
+}
+
+pub fn pool_chrome(body: [f32; 4], target: f32, gap: f32) -> PoolChrome {
+    let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
+    let width = body[2].max(1.0);
+    let mut h = target.min((body[3] * 0.45).max(1.0)).max(1.0);
+    let five = (width - gap * 4.0) / 5.0;
+    let one_row = five + 0.5 >= h * 0.75;
+    let rows = if one_row { 1.0 } else { 2.0 };
+    let need = rows * h + gap * (rows - 1.0);
+    if need + gap > body[3] {
+        h = ((body[3] - gap * rows) / rows).max(1.0);
+    }
+    let lots_y = body[1] + (body[3] - h).max(0.0);
+    let rules_y = if one_row { lots_y } else { (lots_y - gap - h).max(body[1]) };
+    let top = rules_y.min(lots_y);
+    let list = [body[0], body[1], width, (top - gap - body[1]).max(1.0)];
+    if one_row {
+        let w = five.max(1.0);
+        let mut lots = [[0.0; 4]; 4];
+        for i in 0..4 {
+            lots[i] = [body[0] + (w + gap) * i as f32, lots_y, w, h];
+        }
+        let rules = [body[0] + (w + gap) * 4.0, rules_y, w, h];
+        return PoolChrome { list, lots, rules };
+    }
+    let w = ((width - gap * 3.0) / 4.0).max(1.0);
+    let mut lots = [[0.0; 4]; 4];
+    for i in 0..4 {
+        lots[i] = [body[0] + (w + gap) * i as f32, lots_y, w, h];
+    }
+    PoolChrome { list, lots, rules: [body[0], rules_y, w.min(width), h] }
+}
+
+/// The rules sheet: the scrolling list, and Back on the bottom edge of `body` (above the pill).
+pub fn rules_sheet(body: [f32; 4], target: f32, gap: f32) -> ([f32; 4], [f32; 4]) {
+    let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
     let h = target.min((body[3] - gap).max(1.0) * 0.45).max(1.0);
     let y = body[1] + (body[3] - h).max(0.0);
-    let list_h = (y - gap - body[1]).max(1.0);
-    let list = [body[0], body[1], body[2], list_h];
-    let w = ((body[2] - gap * 3.0) / 4.0).max(1.0);
-    let mut buttons = [[0.0; 4]; 4];
-    for i in 0..4 {
-        buttons[i] = [body[0] + (w + gap) * i as f32, y, w, h];
-    }
-    (list, buttons)
+    let list = [body[0], body[1], body[2].max(1.0), (y - gap - body[1]).max(1.0)];
+    let back = [body[0], y, (body[2] * 0.45).max(h).min(body[2].max(1.0)), h];
+    (list, back)
 }
 
 pub const LOT_LABELS: [&str; 4] = ["Lot", "Pass", "Lot all", "Pass all"];
+pub const RULES_BUTTON: &str = "Loot Rules";
 
 /// Rows the tab lists: in the pool, oldest first.
 pub fn listed(slots: &[PoolSlot]) -> Vec<PoolSlot> {
@@ -451,6 +490,7 @@ pub fn file_stamp(path: &std::path::Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::thor_logic;
 
     fn slot(index: u8, state: u8, item: u16, start: u32, acted: u32, own: i16) -> PoolSlot {
         PoolSlot {
@@ -577,5 +617,46 @@ mod tests {
         assert_eq!(live[1].item, "Beetle Jaw");
         assert!(drops_from_line("Forest Hare: 1 killed").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+        a[0] < b[0] + b[2] - 0.4 && b[0] < a[0] + a[2] - 0.4 && a[1] < b[1] + b[3] - 0.4 && b[1] < a[1] + a[3] - 0.4
+    }
+
+    /// The pool page is the list plus one control row. The rules toggles are not on it, and the row
+    /// sits above the nav pill at the Thor's size.
+    #[test]
+    fn pool_page_fits_above_the_nav_pill_at_thor_size() {
+        for density in [2.0_f32, 2.5] {
+            let layout = thor_logic::screen_layout([1240, 1080], density);
+            let bar = thor_logic::nav_geom(&layout, &thor_logic::DEFAULT_NAV_PINS, 5, false, 0);
+            let page = thor_logic::page_for(&layout, thor_logic::TREASURE_TAB, bar.occlude);
+            let chrome = pool_chrome(page.body, page.target, page.gap);
+            let pill = bar.pill[1];
+            assert!(
+                (chrome.rules[1] - chrome.lots[0][1]).abs() < 0.6,
+                "Loot Rules shares the Lot row at Thor size, d={density}: {:?}",
+                chrome.rules
+            );
+            assert!((chrome.rules[3] - chrome.lots[0][3]).abs() < 0.6, "same height");
+            let between = chrome.rules[1] - (chrome.list[1] + chrome.list[3]);
+            assert!(between < page.gap + 1.0, "no rules rows between the list and the buttons: gap {between}");
+            let mut rects = chrome.lots.to_vec();
+            rects.push(chrome.rules);
+            for r in &rects {
+                assert!(r[1] + r[3] <= pill + 0.6, "control {r:?} meets the pill at {pill}");
+                assert!(r[1] + r[3] <= page.body[1] + page.body[3] + 0.6, "control {r:?} leaves the page");
+                assert!(r[3] + 0.6 >= page.target * 0.5, "short control {r:?}");
+            }
+            for (i, a) in rects.iter().enumerate() {
+                for b in rects.iter().skip(i + 1) {
+                    assert!(!overlaps(*a, *b), "{a:?} overlaps {b:?}");
+                }
+            }
+            let (list, back) = rules_sheet(page.body, page.target, page.gap);
+            assert!(back[1] + back[3] <= pill + 0.6, "sheet Back {back:?} meets the pill");
+            assert!(list[1] + list[3] <= back[1] + 0.6, "sheet list covers Back");
+            assert!((back[3] - chrome.lots[0][3]).abs() < 0.6, "Back is the same height as Lot");
+        }
     }
 }

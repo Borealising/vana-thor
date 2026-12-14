@@ -116,6 +116,10 @@ pub enum Wid {
     Loot(u8),
     /// A Loot Rules switch, or 4 for Install loot-rules.
     Rule(u8),
+    /// Opens the Loot Rules sheet.
+    LootRules,
+    /// Back from that sheet to the pool.
+    RulesBack,
     /// Bestiary filters: 0 zone, 1 family, 2 NMs.
     Beast(u8),
     /// One crossbar slot. The index is the layer times 8 plus the button.
@@ -224,6 +228,8 @@ pub struct FocusIn {
     pub progress_tab: bool,
     /// The Treasure tab is in the row. Tests that build a page with `..default()` keep it on.
     pub treasure_tab: bool,
+    /// The Loot Rules sheet covers the pool.
+    pub rules_open: bool,
     /// The Bestiary tab is in the row. Tests that build a page with `..default()` keep it on.
     pub bestiary_tab: bool,
     /// A GM picker is using the keyboard page: keys sit under the list.
@@ -280,6 +286,7 @@ impl Default for FocusIn {
             time_tab: true,
             progress_tab: true,
             treasure_tab: true,
+            rules_open: false,
             bestiary_tab: true,
             picker: false,
             picker_zone: false,
@@ -1039,10 +1046,17 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         thor_logic::TIME_TAB => push(&mut out, Wid::List, page_layout.body),
         thor_logic::PROGRESS_TAB => push(&mut out, Wid::List, page_layout.body),
         thor_logic::TREASURE_TAB => {
-            let (list, buttons) = super::thor_loot::bar(page_layout.body, page_layout.target, page_layout.gap);
-            push(&mut out, Wid::List, list);
-            for (i, r) in buttons.iter().enumerate() {
-                push(&mut out, Wid::Loot(i as u8), *r);
+            if page.rules_open {
+                let (list, back) = super::thor_loot::rules_sheet(page_layout.body, page_layout.target, page_layout.gap);
+                push(&mut out, Wid::List, list);
+                push(&mut out, Wid::RulesBack, back);
+            } else {
+                let chrome = super::thor_loot::pool_chrome(page_layout.body, page_layout.target, page_layout.gap);
+                push(&mut out, Wid::List, chrome.list);
+                for (i, r) in chrome.lots.iter().enumerate() {
+                    push(&mut out, Wid::Loot(i as u8), *r);
+                }
+                push(&mut out, Wid::LootRules, chrome.rules);
             }
         }
         thor_logic::BESTIARY_TAB => {
