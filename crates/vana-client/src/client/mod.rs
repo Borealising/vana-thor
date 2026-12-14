@@ -701,8 +701,8 @@ struct Entity {
     /// +0x13c bit 0 (event op 0xac sub 4; only the entity reset clears it): 0x00E leaves its position alone, and an
     /// event end reseats it though it is reserved (FUN_100ae3f0).
     keep_event_pos: bool,
-    /// +0x12c bit 17 (event op 0x94): none of the actor's culls but the missing box and the fade (`box_shown`); never
-    /// cleared.
+    /// +0x12c bit 17 (event op 0x94 writes it from its u8 @1: FUN_100b9da0 in 30261204_0): the actor's box does not
+    /// cull it: not a missing one, nor the near plane, the draw distance, the viewport or occlusion (`box_shown`).
     no_occlusion: bool,
     /// +0x12c bit 26 (event op 0xa4): the eye near it does not fade it (FUN_100c63d0 sets model +0x664 to 1); cleared
     /// when an event unbinds it (FUN_100ae3f0).
@@ -7567,8 +7567,8 @@ fn box_on_screen(
         .then_some(([lo.x, lo.y, hi.x, hi.y], lo.z + 0.25 * (hi.z - lo.z)))
 }
 
-/// Tests 3-5 for one actor's box: Some when the actor is drawn, holding the rect and depth of the occlusion test
-/// that follows when there is one.
+/// Tests 1 and 3-5 for one actor's box (`corners`, None for a skeleton without one): Some when the box does not
+/// cull the actor, holding the rect and depth of the occlusion test that follows when there is one.
 ///
 /// FUN_100c64c0 (30261204_0) culls a box with all 8 corners behind the near plane (0x100c7cc4), unless the entity's
 /// +0x12c bit 17 is set (event op 0x94): it reads the bit once at its top through vtable +0x148 (FUN_10084c90,
@@ -7577,25 +7577,49 @@ fn box_on_screen(
 /// box's screen rect to the viewport, returns 0 for an empty one and else runs the occlusion test on it.
 /// FUN_100cbed0 calls it only with bit 17 and +0x130 bit 0 (the 0x00E's u32 @0x28 bit 7) both clear.
 ///
-/// So `uncullable` (bit 17) is drawn wherever its box is, and `untested` (+0x130 bit 0) with its box off the screen
-/// but not behind the camera. Cutscenes need the first: a fight's motions carry the model many yalms from where the
-/// actor stands (zone 258 event 0, 10 to 14), and the camera follows the model, not the box.
+/// A skeleton without a box (vt+0x3c8 gives null) sets +0xb2 bit 0 and goes on at 0x100c7d04, past the corner
+/// tests to the same branch at 0x100c7dd1: with bit 17 that branch clears +0xb2 bit 0 again, so the missing box
+/// does not cull the actor either. (The branch is also taken, bit 17 or not, when vt+0x304 gives true and
+/// DAT_10489130 is set: 0x100c7dbe. What those two are was not read, and ours has no such case.)
+///
+/// So `uncullable` (bit 17) is drawn wherever its box is and without one, and `untested` (+0x130 bit 0) with its box
+/// off the screen but not behind the camera. Cutscenes need the first: a fight's motions carry the model many yalms
+/// from where the actor stands (zone 258 event 0, 10 to 14), and the camera follows the model, not the box.
 fn box_shown(
     view: glam::Mat4,
     proj: glam::Mat4,
     model: glam::Mat4,
-    corners: &[Vec3; 8],
+    corners: Option<&[Vec3; 8]>,
     uncullable: bool,
     untested: bool,
 ) -> Option<Option<([f32; 4], f32)>> {
     if uncullable {
         return Some(None);
     }
+    let corners = corners?;
     if untested {
         let behind = corners.iter().all(|c| view.transform_point3(model.transform_point3(*c)).z > -0.1);
         return (!behind).then_some(None);
     }
     box_on_screen(view, proj, model, corners).map(Some)
+}
+
+/// Ours, not retail's: the screen rect a faded actor's two passes are kept to (render `faded_rect`), None for the
+/// whole viewport. It is the box's rect, which holds the model only while the model is at its box. An actor marked
+/// to skip the viewport test (`uncullable`, `untested`) gets the viewport: op 0x94's are away from their boxes in
+/// the scene this was found in, and for the 0x00E's bit it is the safe reading (render `faded_one` has what
+/// retail does there; the rect is our saving).
+fn fade_screen(
+    view: glam::Mat4,
+    proj: glam::Mat4,
+    model: glam::Mat4,
+    corners: Option<&[Vec3; 8]>,
+    marked: bool,
+) -> Option<[f32; 4]> {
+    if marked {
+        return None;
+    }
+    box_on_screen(view, proj, model, corners?).map(|(rect, _)| rect)
 }
 
 /// The view depth of a box's farthest corner (FUN_100c63d0: -min z_view, against the actors' draw distance).
@@ -21113,11 +21137,11 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
             );
         }
         // Tests 1-5 of FUN_100c63d0 / FUN_100cbde0: a box, faded in, in front and on screen.
+        let corners = bx.map(box_corners);
         if drawn
             && !far_out.contains(id)
             && a.alpha > 0.0
-            && let Some(b) = bx
-            && let Some(test) = box_shown(cview, cproj, model, &box_corners(b), uncullable, untested)
+            && let Some(test) = box_shown(cview, cproj, model, corners.as_ref(), uncullable, untested)
         {
             visible.insert(*id);
             match test {
@@ -21131,7 +21155,7 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
                 }
             }
         }
-        let screen = bx.and_then(|b| box_on_screen(cview, cproj, model, &box_corners(b))).map(|(rect, _)| rect);
+        let screen = fade_screen(cview, cproj, model, corners.as_ref(), uncullable || untested);
         let g = a.gpu.as_mut().unwrap();
         g.screen = screen;
         // FUN_100cbde0: k = model alpha x the near-camera fade, drawn as 1 from 0.8 up, else 1.25 k; then
@@ -22808,16 +22832,30 @@ mod tests {
 
     use super::*;
 
-    /// An actor event op 0x94 marked is drawn wherever its box is; one the 0x00E's bit marked with its box off the
-    /// screen but not behind the camera; any other actor needs its box on the screen.
+    /// An actor event op 0x94 marked is drawn wherever its box is and without a box; one the 0x00E's bit marked with
+    /// its box off the screen but not behind the camera; an unmarked actor needs its box on the screen. A marked
+    /// actor's faded passes are not kept to its box's rect.
     #[test]
     fn marked_actors_drawn_with_box_off_screen() {
         let view = glam::camera::rh::view::look_at_mat4(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), Vec3::NEG_Y);
         let proj = glam::camera::rh::proj::directx::perspective(1.0, 1.5, 0.1, 1000.0);
         let cs = box_corners([-1.8, 0.0, 0.4, -0.4, 0.4, -0.4]);
+        let at = |x: f32, z: f32| glam::Mat4::from_translation(Vec3::new(x, 0.0, z));
         let shown = |x: f32, z: f32, uncullable: bool, untested: bool| {
-            box_shown(view, proj, glam::Mat4::from_translation(Vec3::new(x, 0.0, z)), &cs, uncullable, untested)
+            box_shown(view, proj, at(x, z), Some(&cs), uncullable, untested)
         };
+        // No box: only op 0x94's.
+        assert_eq!(box_shown(view, proj, at(0.0, -10.0), None, false, false), None);
+        assert_eq!(box_shown(view, proj, at(0.0, -10.0), None, true, false), Some(None));
+        assert_eq!(box_shown(view, proj, at(0.0, -10.0), None, false, true), None);
+        // Faded: an unmarked actor's passes keep to its box's rect (here the box is half off the screen's edge), a
+        // marked one's take the viewport, as do those of an actor with no box or with its box off the screen.
+        let edge = at(-8.1, -10.0);
+        let rect = fade_screen(view, proj, edge, Some(&cs), false).expect("a rect");
+        assert!(rect[0] > 0.5 && rect[0] < 1.0 && rect[2] > 1.0, "{rect:?}");
+        assert_eq!(fade_screen(view, proj, edge, Some(&cs), true), None);
+        assert_eq!(fade_screen(view, proj, edge, None, false), None);
+        assert_eq!(fade_screen(view, proj, at(40.0, -10.0), Some(&cs), false), None);
         // In view: all drawn, and only the unmarked one gets an occlusion test.
         assert!(matches!(shown(0.0, -10.0, false, false), Some(Some(_))));
         assert_eq!(shown(0.0, -10.0, true, false), Some(None));
