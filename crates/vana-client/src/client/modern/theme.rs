@@ -206,6 +206,8 @@ pub struct Theme {
 struct Read {
     files: Vec<(PathBuf, Option<SystemTime>)>,
     problems: Vec<String>,
+    /// The themes read so far, the one asked for first (a base that comes back is a cycle).
+    chain: Vec<String>,
 }
 
 /// "#rrggbb" or "#rrggbbaa".
@@ -240,30 +242,33 @@ pub fn names() -> Vec<String> {
 
 /// `names` with the disk themes in `d`.
 fn names_in(d: &Path) -> Vec<String> {
-    let mut disk: Vec<String> = std::fs::read_dir(d)
+    // Each with whether it is a folder.
+    let mut disk: Vec<(String, bool)> = std::fs::read_dir(d)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| {
             let p = e.path();
-            let name = if p.is_dir() && p.join("theme.toml").is_file() {
-                p.file_name()?.to_str()?.to_string()
+            let (name, folder) = if p.is_dir() && p.join("theme.toml").is_file() {
+                (p.file_name()?.to_str()?.to_string(), true)
             } else if p.extension().is_some_and(|x| x == "toml") {
-                p.file_stem()?.to_str()?.to_string()
+                (p.file_stem()?.to_str()?.to_string(), false)
             } else {
                 return None;
             };
-            (!BUILTIN.iter().any(|(b, _)| b.eq_ignore_ascii_case(&name))).then_some(name)
+            (!BUILTIN.iter().any(|(b, _)| b.eq_ignore_ascii_case(&name))).then_some((name, folder))
         })
         .collect();
-    disk.sort_by_key(|n| n.to_lowercase());
-    // A folder and a NAME.toml by one name (in any case) are one theme: the folder's (disk_file reads it first).
-    disk.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    BUILTIN.iter().map(|(n, _)| n.to_string()).chain(disk).collect()
+    disk.sort_by_key(|(n, folder)| (n.to_lowercase(), !folder));
+    // A folder and a NAME.toml by one name (in any case) are one theme: the folder's, by its spelling (disk_file then
+    // finds its theme.toml first).
+    disk.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    BUILTIN.iter().map(|(n, _)| n.to_string()).chain(disk.into_iter().map(|(n, _)| n)).collect()
 }
 
 /// A theme file merged over its bases (the root theme last), with the files read.
-fn resolve(d: &Path, name: &str, depth: u8, read: &mut Read) -> ThemeFile {
+fn resolve(d: &Path, name: &str, read: &mut Read) -> ThemeFile {
+    read.chain.push(name.to_string());
     let builtin = BUILTIN.iter().find(|(n, _)| n.eq_ignore_ascii_case(name));
     let (text, dir) = match builtin {
         Some((_, t)) => (t.to_string(), None),
@@ -303,13 +308,17 @@ fn resolve(d: &Path, name: &str, depth: u8, read: &mut Read) -> ThemeFile {
             read.files.push((p, t));
         }
     }
-    let is_root = builtin.is_some_and(|(n, _)| *n == ROOT);
-    if is_root || depth > 8 {
+    if builtin.is_some_and(|(n, _)| *n == ROOT) {
         return f;
     }
-    let base = f.base.clone().unwrap_or_else(|| ROOT.to_string());
-    let base = if base.eq_ignore_ascii_case(name) { ROOT.to_string() } else { base };
-    f.over(resolve(d, &base, depth + 1, read))
+    let mut base = f.base.clone().unwrap_or_else(|| ROOT.to_string());
+    if read.chain.iter().any(|n| n.eq_ignore_ascii_case(&base)) {
+        let cycle = format!("{} -> {base}", read.chain.join(" -> "));
+        log::warn!("theme {name}: base cycle {cycle}, using {ROOT}");
+        read.problems.push(format!("{}: base cycle {cycle}, using {ROOT}", read.chain[0]));
+        base = ROOT.to_string();
+    }
+    f.over(resolve(d, &base, read))
 }
 
 impl Theme {
@@ -326,7 +335,7 @@ impl Theme {
     /// `named` with the disk themes in `d`.
     fn named_in(d: &Path, name: &str) -> Self {
         let mut read = Read::default();
-        let f = resolve(d, name, 0, &mut read);
+        let f = resolve(d, name, &mut read);
         let colors = f.palette.iter().filter_map(|(k, v)| Some((k.clone(), hex(v)?))).collect();
         // Out-of-range sizes were left out as the file was read (ThemeFile::checked).
         let size = |k: &str, d: f32| f.sizes.get(k).copied().unwrap_or(d);
@@ -923,10 +932,24 @@ mod tests {
             "base = \"Neon\"\n[palette]\naccent = \"#zz\"\n[style]\nframe = \"wobbly\"\nwindow = -1\n",
         )
         .unwrap();
-        assert!(names_in(&dir).contains(&"Mine".to_string()));
+        // Two themes each the other's base: the root theme under them, the cycle said.
+        std::fs::write(dir.join("Cyc1.toml"), "base = \"Cyc2\"\n[palette]\ntext = \"#00ff00\"\n").unwrap();
+        std::fs::write(dir.join("Cyc2.toml"), "base = \"cyc1\"\n").unwrap();
+        // A folder and a file by one name in two spellings: the folder's.
+        std::fs::create_dir_all(dir.join("Dup")).unwrap();
+        std::fs::write(dir.join("Dup/theme.toml"), "[palette]\ntext = \"#00ff00\"\n").unwrap();
+        std::fs::write(dir.join("dup.toml"), "[palette]\ntext = \"#0000ff\"\n").unwrap();
+        let names = names_in(&dir);
+        assert!(names.contains(&"Mine".to_string()));
+        assert_eq!(names.iter().filter(|n| n.eq_ignore_ascii_case("dup")).collect::<Vec<_>>(), ["Dup"]);
         let t = Theme::named_in(&dir, "mine");
         let bad = Theme::named_in(&dir, "Bad");
+        let cyc = Theme::named_in(&dir, "Cyc1");
+        let dup = Theme::named_in(&dir, "dup");
         std::fs::remove_dir_all(&dir).ok();
+        assert_eq!((cyc.color("text"), cyc.color("accent")), (Color32::from_rgb(0, 255, 0), b.color("accent")));
+        assert_eq!(cyc.problems, ["Cyc1: base cycle Cyc1 -> Cyc2 -> cyc1, using Bronze"]);
+        assert_eq!(dup.color("text"), Color32::from_rgb(0, 255, 0));
         let neon = Theme::named("Neon");
         assert_eq!(t.name, "Mine");
         assert_eq!(t.color("text"), Color32::from_rgb(255, 0, 0));
@@ -952,8 +975,10 @@ mod tests {
         std::fs::write(dir.join("Broken/half.ttf"), b"<html>not a font</html>").unwrap();
         let t = Theme::named_in(&dir, "Broken");
         let ctx = Context::default();
-        install_fonts(&ctx, &t);
+        let problems = install_fonts(&ctx, &t);
         std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("half.ttf") && problems[0].contains("not a TTF or OTF font"), "{problems:?}");
         // The fonts set take effect the pass after.
         for _ in 0..2 {
             crate::client::egui_pass(&ctx, egui::RawInput::default(), |ui| {

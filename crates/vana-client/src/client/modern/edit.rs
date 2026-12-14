@@ -264,7 +264,7 @@ fn snap(p: &Panels, id: &str, r: Rect) -> Option<(Anchor, Vec2)> {
     let mut best: Option<(f32, Anchor, Vec2)> = None;
     for (to, t) in &p.this {
         // A tab group's member stands under its host's id too: the host is the one to hold to.
-        if to == id || member(p, to) || p.fixed.contains(to) || to == EDITOR || p.rests_on(to, id) {
+        if to == id || member(p, to) || p.fixed.contains(to) || p.rests_on(to, id) {
             continue;
         }
         for k in [0.0, 0.5, 1.0] {
@@ -299,10 +299,12 @@ fn member(p: &Panels, id: &str) -> bool {
 /// panel's group (or the panel itself), and the band.
 fn merge_target(p: &Panels, id: &str, at: Pos2) -> Option<(String, Rect)> {
     let band_h: f32 = 40.0;
-    // Of panels overlapping there, the one on top.
+    // Of panels overlapping there, the one on top: a group by the member it shows, an edge window by its edge area.
     let depth = |to: &str| {
-        let layer = egui::LayerId::new(Order::Middle, Id::unique(("modern panel", to)));
-        p.ctx.memory(|m| m.layer_ids().position(|l| l == layer))
+        let shown = p.m.tabs_drawn.borrow().get(to).cloned().unwrap_or_else(|| to.to_string());
+        let layers = [("modern panel", shown.as_str()), ("modern edge", to)]
+            .map(|k| egui::LayerId::new(Order::Middle, Id::unique(k)));
+        p.ctx.memory(|m| m.layer_ids().enumerate().filter(|(_, l)| layers.contains(l)).map(|(i, _)| i).max())
     };
     let mut hits: Vec<(&String, &Rect)> = p.this.iter().collect();
     hits.sort_by_key(|(to, _)| std::cmp::Reverse(depth(to)));
@@ -312,7 +314,6 @@ fn merge_target(p: &Panels, id: &str, at: Pos2) -> Option<(String, Rect)> {
         let ok = to != id
             && !member(p, to)
             && !p.fixed.contains(to)
-            && to != EDITOR
             && host != id
             && !p.rests_on(to, id)
             && band.contains(at);
@@ -597,7 +598,7 @@ fn overlay(
     let mut ids: Vec<(String, Rect)> = p
         .this
         .iter()
-        .filter(|(id, _)| !p.fixed.contains(*id) && id.as_str() != EDITOR && !member(p, id))
+        .filter(|(id, _)| !p.fixed.contains(*id) && !member(p, id))
         .map(|(k, r)| (k.clone(), *r))
         .collect();
     ids.sort_by(|a, b| a.0.cmp(&b.0));
@@ -723,11 +724,6 @@ fn overlay(
                 anchor: None,
                 ..p.place(id)
             };
-            // Pulled off the window it was held to: free where it stands, then moved as any.
-            if resp.dragged() && p.place(id).anchor.is_some() {
-                p.layout.insert(id.clone(), free(p, r.min));
-                *p.changed = true;
-            }
             let moved = Rect::from_min_size(at - grab, r.size());
             let join = if group { None } else { snap(p, id, moved) };
             if let Some((a, d)) = &join
@@ -879,8 +875,11 @@ pub fn draw(
     {
         let mut e = p.m.edit.borrow_mut();
         e.ghosts.clear();
+        // Only a new size takes a key (this runs every frame, the editor open or not).
         for (id, r) in &p.this {
-            e.seen.insert(id.clone(), r.size());
+            if e.seen.get(id) != Some(&r.size()) {
+                e.seen.insert(id.clone(), r.size());
+            }
         }
         // Opened or closed mid-drag: no drag of either kind goes on across it (its release is never seen).
         if std::mem::replace(&mut e.was_on, p.editing) != p.editing {

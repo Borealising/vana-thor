@@ -19,9 +19,10 @@ the Retro themes' window style).
 
 Themes on disk live in the `themes` folder of vana-client's data (`~/.local/share/vana-client/themes` on Linux;
 `VANA_THEMES_DIR` points elsewhere). A theme is either a folder holding `theme.toml` and the fonts and PNGs it uses,
-or a single `NAME.toml`. Its name is the folder's or file's name.
+or a single `NAME.toml`. Its name is the folder's or file's name; a folder and a file by one name are the folder's theme.
 
-A theme names only what it changes. `base` picks the theme it starts from (Bronze when left out):
+A theme names only what it changes. `base` picks the theme it starts from (Bronze when left out; a base that leads
+back to the theme is reported and Bronze is used there):
 
 ```toml
 base = "Neon"

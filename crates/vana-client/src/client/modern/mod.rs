@@ -334,6 +334,18 @@ impl Modern {
         self.tab_rects.borrow_mut().clear();
     }
 
+    /// A tab group that drew nothing (its shown member closed, the members that came before it passed over) keeps last
+    /// frame's rect, and egui runs the pass again: the group's members are then the ones that came, so one shows.
+    fn hold_blank_groups(&self, ctx: &Context, this: &mut HashMap<String, Rect>) {
+        for host in self.tabs_now.borrow().keys().filter(|h| !self.tabs_drawn.borrow().contains_key(*h)) {
+            if let Some(r) = self.rects.borrow().get(host).copied() {
+                this.entry(host.clone()).or_insert(r);
+                ctx.request_discard("a tab group's shown member closed");
+                ctx.request_repaint();
+            }
+        }
+    }
+
     /// Switches to theme `name` (fonts, sprites, chrome), keeping the mods' colours.
     pub fn set_theme(&mut self, ctx: &Context, name: &str) {
         let mut t = Theme::named(name);
@@ -675,14 +687,7 @@ impl Modern {
         w.ctx_menu_open = self.ctx_menu.borrow().is_some() || self.chat_menu.borrow().is_some();
         keyboard::draw(&mut p, w);
         let mut this = std::mem::take(&mut p.this);
-        // A tab group whose shown member closed after the others came drew nothing: it keeps last frame's rect, so what
-        // stands on it holds still for the frame it takes to show the next.
-        for host in self.tabs_now.borrow().keys().filter(|h| !self.tabs_drawn.borrow().contains_key(*h)) {
-            if let Some(r) = self.rects.borrow().get(host).copied() {
-                this.entry(host.clone()).or_insert(r);
-                ctx.request_repaint();
-            }
-        }
+        self.hold_blank_groups(ctx, &mut this);
         // Where each panel is, for mods (ui.native.rect, HUD anchors), in window pixels: not the editor's outlines of
         // closed ones, nor its window.
         let outlined = self.edit.borrow().outlines().clone();
@@ -2381,50 +2386,49 @@ mod panel_tests {
     use super::*;
     use crate::client::egui_pass;
 
-    /// A group whose shown tab closes is drawn that frame by the next member to come.
+    /// A group whose shown tab closes is drawn that frame: by the next member to come, or (one that came before it)
+    /// in egui's second pass.
     #[test]
     fn a_closed_tab_hands_the_group_on_at_once() {
-        let ctx = egui::Context::default();
-        egui_pass(&ctx, egui::RawInput::default(), |_| {});
-        let m = Modern::new(&ctx);
-        let mut layout = Layout::new();
-        layout.insert("a".into(), Place { x: 0.3, y: 0.3, ..Default::default() });
-        for k in ["m", "b"] {
-            layout.insert(k.into(), Place { tab: Some("a".into()), ..Default::default() });
-        }
-        m.tab_pick.borrow_mut().insert("a".into(), "m".into());
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
-        for f in 0..4 {
-            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(f as f64 * 0.5), ..Default::default() };
-            egui_pass(&ctx, raw, |ui| {
-                m.new_frame();
-                let mut ps = PanelState::default();
-                let mut p = Panels::new(&m, ui.ctx(), None, &mut layout, &mut ps);
-                // "m" is shown until it closes in the last frame.
-                let ids: &[&str] = if f < 3 { &["a", "m", "b"] } else { &["a", "b"] };
-                let drawn: Vec<&str> = ids
-                    .iter()
-                    .filter(|id| {
-                        p.panel(id, None, 200.0, |ui| {
-                            ui.label("x");
+        // The members drawn each frame ("m" shown until it closes in the last), and the one each frame shows.
+        let cases: [(&[&str], &[&str], [&str; 4]); 2] =
+            [(&["a", "m", "b"], &["a", "b"], ["a", "m", "m", "b"]), (&["a", "m"], &["a"], ["a", "m", "m", "a"])];
+        for (open, after, want) in cases {
+            let ctx = egui::Context::default();
+            egui_pass(&ctx, egui::RawInput::default(), |_| {});
+            let m = Modern::new(&ctx);
+            let mut layout = Layout::new();
+            layout.insert("a".into(), Place { x: 0.3, y: 0.3, ..Default::default() });
+            for k in &open[1..] {
+                layout.insert(k.to_string(), Place { tab: Some("a".into()), ..Default::default() });
+            }
+            m.tab_pick.borrow_mut().insert("a".into(), "m".into());
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+            for (f, want) in want.iter().enumerate() {
+                let raw =
+                    egui::RawInput { screen_rect: Some(screen), time: Some(f as f64 * 0.5), ..Default::default() };
+                // The last pass's: a pass egui runs again shows nothing.
+                let drawn = std::cell::RefCell::new(Vec::new());
+                egui_pass(&ctx, raw, |ui| {
+                    m.new_frame();
+                    let mut ps = PanelState::default();
+                    let mut p = Panels::new(&m, ui.ctx(), None, &mut layout, &mut ps);
+                    let ids = if f < 3 { open } else { after };
+                    *drawn.borrow_mut() = ids
+                        .iter()
+                        .filter(|id| {
+                            p.panel(id, None, 200.0, |ui| {
+                                ui.label("x");
+                            })
+                            .is_some()
                         })
-                        .is_some()
-                    })
-                    .copied()
-                    .collect();
-                let want: &[&str] = if f == 0 {
-                    &["a", "m", "b"]
-                } else if f < 3 {
-                    &["m"]
-                } else {
-                    &["b"]
-                };
-                // The first frame no member was seen yet: each is alone.
-                if f > 0 {
-                    assert_eq!(drawn, want, "frame {f}");
-                }
-                *m.rects.borrow_mut() = std::mem::take(&mut p.this);
-            });
+                        .copied()
+                        .collect();
+                    m.hold_blank_groups(ui.ctx(), &mut p.this);
+                    *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+                });
+                assert_eq!(drawn.into_inner(), [*want], "{open:?} frame {f}");
+            }
         }
     }
 
