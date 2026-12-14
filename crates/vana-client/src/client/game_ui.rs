@@ -475,7 +475,7 @@ impl GameUi {
             views: Vec::new(),
             batch: UiBatch::default(),
             modern_frame: None,
-            skin_theme: "Bronze".into(),
+            skin_theme: "Neon".into(),
             retro_style: None,
             skin_on: false,
             modern_scale: 1.0,

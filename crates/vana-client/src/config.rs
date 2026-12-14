@@ -901,7 +901,7 @@ impl Default for Config {
             modern_ui: false,
             modern_scale: 60,
             modern_opacity: 0.85,
-            modern_theme: "Bronze".into(),
+            modern_theme: "Neon".into(),
             modern_places: Default::default(),
             modern_chat_font: 15.0,
             modern_folded: Default::default(),

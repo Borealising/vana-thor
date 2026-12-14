@@ -6,7 +6,7 @@ needed. Pick one in Settings > Interface > Theme (config `modern_theme`).
 Ten themes are built in (`crates/vana-client/assets/modern/themes`):
 
 - **Bronze**: the production pack's bronze frames, charcoal and gold. Every other theme starts from it.
-- **Neon**: deep navy glass, cyan and violet edges, glowing gauges, open animations.
+- **Neon** (the default): deep navy glass, cyan and violet edges, glowing gauges, open animations.
 - **Retro 1 Blue .. Retro 8 Teal**: the game's windows, one theme per game window style (1 Blue, 2 Steel, 3 Dusk,
   4 Slate, 5 Smoke, 6 Navy, 7 Sand, 8 Teal): its background and frame, the menu hand on the cursor's row, buttons and
   fields as small game frames. The classic UI's window setting (Config) never changes them, and they never change it.

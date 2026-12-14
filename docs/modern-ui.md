@@ -754,7 +754,7 @@ The user's plan: the UI completely themeable without a mod, an edit mode showing
 windows, a modern and flashy look ("neon accents, gradients, something like FFXIV"), and no change to what anything
 does.
 
-- Themes are data (docs/modern-ui-themes.md): Bronze (the look before, pixel for pixel) and Neon built in, others in
+- Themes are data (docs/modern-ui-themes.md): Bronze (the look before, pixel for pixel) and Neon (the default) built in, others in
   the themes folder on disk; Settings > Interface > Theme; edits apply live. `modern-shot --theme NAME`.
 - Every control, bar and frame is drawn through one place (chrome.rs, borders.rs, rows.rs, tabs.rs): the pack's
   sprites or the neon chrome (neon.rs). A sprite a mod or a theme replaces is drawn as that sprite in every style.
