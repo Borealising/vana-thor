@@ -2705,10 +2705,17 @@ impl Model {
             ) && matches!(
                 self.press,
                 None | Some(
-                    Kind::List | Kind::Pool(_) | Kind::Rule(_) | Kind::Cross(_) | Kind::CrossRow(_) | Kind::CrossBar(_)
+                    Kind::List
+                        | Kind::Pool(_)
+                        | Kind::RowBubble(_, _)
+                        | Kind::Rule(_)
+                        | Kind::Cross(_)
+                        | Kind::CrossRow(_)
+                        | Kind::CrossBar(_)
                 )
             ) {
-                // GM and Camps scroll in pixels. The item list below counts rows.
+                // GM and Camps scroll in pixels. A drag that starts on a row bubble scrolls the pool.
+                // A lift that moved is not a tap, so the bubble does not fire.
                 self.scroll = (self.scroll - dy).clamp(0.0, self.page_max);
             } else if matches!(self.press, Some(Kind::List | Kind::Item(_, _)))
                 && self.tab != super::thor_logic::CHAT_TAB
@@ -3437,6 +3444,11 @@ impl Model {
         self.pin_edit = None;
         self.draw_on = false;
         self.map_tools = false;
+        // The pool's last paint must not lot an item after the player has left Treasure.
+        if self.tab == super::thor_logic::TREASURE_TAB && t != super::thor_logic::TREASURE_TAB {
+            self.pool_rows.clear();
+            self.row_paint = [None; 10];
+        }
         self.tab = t;
         self.rules_open = false;
         self.cross_edit = 0;
@@ -4949,29 +4961,37 @@ impl Model {
     /// Lot or Pass on one treasure row, for the item that row drew. A second press does nothing
     /// until the row is drawn again. The row's selection is put back afterwards.
     fn row_bubble_press(&mut self, w: Option<&mut super::World>, slot: u8, pass: bool) {
+        let owned = w.as_deref().map(pool_slots).unwrap_or_default();
+        self.row_bubble_on(slot, pass, &owned, w);
+    }
+
+    /// True when this lift would send Lot or Pass. False when the press is spent, or the pool no
+    /// longer holds the item the row drew.
+    fn row_bubble_on(
+        &mut self,
+        slot: u8,
+        pass: bool,
+        slots: &[super::thor_loot::PoolSlot],
+        w: Option<&mut super::World>,
+    ) -> bool {
         let i = slot as usize;
         if i >= self.row_paint.len() {
-            return;
+            return false;
         }
-        let Some(pick) = self.row_paint[i] else { return };
+        let Some(pick) = self.row_paint[i] else { return false };
         if pick.slot != slot {
-            return;
+            return false;
         }
-        let owned = w.as_deref().map(pool_slots);
-        let hit = super::thor_loot::press_painted(
-            &mut self.row_held[i],
-            pick.slot,
-            pick.item,
-            pick.start,
-            owned.as_deref().unwrap_or(&[]),
-        );
+        let hit = super::thor_loot::press_painted(&mut self.row_held[i], pick.slot, pick.item, pick.start, slots);
         let kept = self.pool_at;
         self.pool_at = Some(pick);
-        if hit.is_some() {
+        let send = hit.is_some();
+        if send {
             self.lot_press(w, if pass { 1 } else { 0 });
         }
         self.pool_at = kept;
         self.loot_snap_ok = false;
+        send
     }
 
     /// The card's hash bits from the last [`Self::note_loot_card`]. The frame syncs that before the hash.
@@ -6194,14 +6214,22 @@ impl Model {
         self.scroll = self.scroll.clamp(0.0, self.page_max);
     }
 
+    /// The items this paint drew. A finger or a held button leaves the last draw alone, so the
+    /// lift still acts on that item and refuses a drop that took the slot.
+    fn paint_row_picks(&mut self, picks: &[Option<PoolPick>; 10]) {
+        if self.finger_down() || self.press.is_some() {
+            return;
+        }
+        self.row_paint = *picks;
+        self.row_held = [false; 10];
+    }
+
     /// The pool: icon, name, quantity, time left, and the high lot. A waiting row has Lot and Pass
     /// on the right; a row already answered shows that instead. A tap on the row body opens the item
     /// card. Lot all, Pass all and Loot Rules stay on the bottom row.
     fn treasure_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
-        // A new paint arms each row again. A second tap in the same frame still sees the flag.
-        self.row_paint = [None; 10];
-        self.row_held = [false; 10];
         if self.rules_open {
+            self.paint_row_picks(&[None; 10]);
             self.paint_rules_sheet(gu, w, layout);
             return;
         }
@@ -6211,6 +6239,7 @@ impl Model {
         self.pool_rows.clear();
         self.rule_rows.clear();
         let Some(world) = w else {
+            self.paint_row_picks(&[None; 10]);
             gu.parts().0.set_clip(Some(list));
             if self.scroll < 4.0 {
                 gu.companion_text("Nothing in the treasure pool.", list[0] + 8.0, list[1] + 8.0, 0, WHITE);
@@ -6238,6 +6267,7 @@ impl Model {
         let icon = (row_h * 0.72).min(layout.target);
         let scroll = self.scroll;
         let mut cy = 4.0_f32;
+        let mut picks = [None; 10];
         if shown.is_empty() {
             if row_in(list, cy, row_h, scroll) {
                 let y = list[1] + cy - scroll + (row_h - 16.0).max(0.0) / 2.0;
@@ -6290,14 +6320,16 @@ impl Model {
                     // The body hit is already pushed, so a point on a bubble hits the bubble.
                     self.paint_loot_bubble(gu, lot, "Lot", Kind::RowBubble(slot.index, 0));
                     self.paint_loot_bubble(gu, pass, "Pass", Kind::RowBubble(slot.index, 1));
-                    if (slot.index as usize) < self.row_paint.len() {
-                        self.row_paint[slot.index as usize] =
+                    if (slot.index as usize) < picks.len() {
+                        picks[slot.index as usize] =
                             Some(PoolPick { slot: slot.index, item: slot.item, start: slot.start });
                     }
                 }
             }
             cy += row_h + 2.0;
         }
+        // After the rows, so a hold keeps the item the finger went down on.
+        self.paint_row_picks(&picks);
         gu.parts().0.set_clip(None);
         self.paint_lot_bar(gu, &chrome);
         self.page_max = (cy - list[3]).max(0.0);
@@ -7015,15 +7047,23 @@ impl Model {
     fn draw_hand(&mut self, gu: &mut GameUi, layout: &thor_logic::ScreenLayout) {
         let spots = self.spot_hits();
         let ws = self.page_widgets(layout, &self.focus_in(), &spots);
-        let known = self.focus.is_some_and(|id| ws.iter().any(|w| w.id == id));
-        if !known {
-            self.focus = ws.first().map(|w| w.id);
-        }
+        self.place_hand(&ws);
         if let Some(id) = self.focus
             && let Some(w) = ws.iter().find(|w| w.id == id)
         {
             gu.cursor(w.rect[0] + 2.0, w.rect[1] + w.rect[3] * 0.5);
         }
+    }
+
+    /// Keep the pad on a control that is still drawn. A row Lot or Pass that has gone moves to
+    /// that row, or to the next row's Lot.
+    fn place_hand(&mut self, ws: &[super::thor_focus::Widget]) {
+        let known = self.focus.is_some_and(|id| ws.iter().any(|w| w.id == id));
+        if known {
+            return;
+        }
+        let landed = self.focus.and_then(|id| next_row_focus(id, ws));
+        self.focus = landed.or_else(|| ws.first().map(|w| w.id));
     }
 
     /// The floating bar. Labels are static strings. Widths use the glyph model, so the measure
@@ -11699,6 +11739,29 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
     }
 }
 
+/// Where the pad goes after a row Lot or Pass leaves the screen. The row's body, if it is still
+/// drawn; otherwise the next higher slot's Lot. When this was the last row, the first Lot still
+/// drawn.
+fn next_row_focus(gone: super::thor_focus::Wid, ws: &[super::thor_focus::Widget]) -> Option<super::thor_focus::Wid> {
+    use super::thor_focus::Wid;
+    let Wid::RowBubble(slot, _) = gone else { return None };
+    if ws.iter().any(|w| w.id == Wid::Pool(slot)) {
+        return Some(Wid::Pool(slot));
+    }
+    let mut first = None;
+    let mut next_slot = None;
+    for w in ws {
+        let Wid::RowBubble(s, 0) = w.id else { continue };
+        if first.is_none() {
+            first = Some(w.id);
+        }
+        if s > slot && next_slot.is_none_or(|n| s < n) {
+            next_slot = Some(s);
+        }
+    }
+    next_slot.map(|s| Wid::RowBubble(s, 0)).or(first)
+}
+
 fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
     use super::thor_focus::Wid;
     Some(match id {
@@ -11936,7 +11999,7 @@ mod tests {
         nm_ink,
     };
     use crate::client::swipe;
-    use crate::client::thor_focus::{self, Wid};
+    use crate::client::thor_focus::{self, Wid, Widget};
 
     #[test]
     fn progress_has_no_maps_section() {
@@ -12733,6 +12796,131 @@ mod tests {
         m.row_bubble_press(None, 1, true);
         assert_eq!(m.pool_at, Some(kept), "the next press waits until the row is drawn again");
         assert!(!m.row_held[0]);
+    }
+
+    #[test]
+    fn a_slot_replaced_while_pressed_refuses_on_lift() {
+        let mut m = Model::new();
+        let shown = PoolPick { slot: 1, item: 8, start: 2 };
+        let dropped = PoolPick { slot: 1, item: 9, start: 4 };
+        m.row_paint[1] = Some(shown);
+        m.row_held[1] = true;
+        m.down_at = Some(std::time::Instant::now());
+        m.press = Some(Kind::RowBubble(1, 0));
+        let layout = thor_logic::screen_layout([1240, 1080], 2.0);
+        let mut gu = super::super::game_ui::GameUi::with_font(crate::dat::font::Font::mono(8));
+        m.treasure_page(&mut gu, None, &layout);
+        assert_eq!(m.row_paint[1], Some(shown), "a paint during the hold keeps the item the row drew");
+        assert!(m.row_held[1], "the paint does not arm the row again while the finger is down");
+
+        // The press has not fired yet. The pool now holds a different drop in that slot.
+        m.row_held[1] = false;
+        let mut picks = [None; 10];
+        picks[1] = Some(dropped);
+        m.paint_row_picks(&picks);
+        assert_eq!(m.row_paint[1], Some(shown), "the new drop does not replace the item under the finger");
+        let slot = crate::client::thor_loot::PoolSlot {
+            index: 1,
+            state: 2,
+            item: dropped.item,
+            qty: 1,
+            start: dropped.start,
+            seen: None,
+            acted: 0,
+            own_lot: 0,
+            high_lot: 0,
+            high_name: String::new(),
+        };
+        assert!(!m.row_bubble_on(1, false, &[slot.clone()], None), "the lift refuses the item that replaced it");
+        let mut probe = Model::new();
+        probe.row_paint[1] = Some(dropped);
+        assert!(
+            probe.row_bubble_on(1, false, &[slot], None),
+            "that same drop would lot once a paint is allowed to draw it"
+        );
+
+        m.down_at = None;
+        m.press = None;
+        m.paint_row_picks(&picks);
+        assert_eq!(m.row_paint[1], Some(dropped), "once the finger is up, the next paint draws the new drop");
+        assert!(!m.row_held[1], "that paint arms the row again");
+    }
+
+    #[test]
+    fn leaving_treasure_drops_the_pool_rows() {
+        let mut m = Model::new();
+        m.tab = thor_logic::TREASURE_TAB;
+        m.pool_rows.push(PoolRowHit {
+            slot: 1,
+            body: [4.0, 40.0, 80.0, 24.0],
+            lot: [40.0, 40.0, 20.0, 20.0],
+            pass: [0.0; 4],
+        });
+        m.row_paint[1] = Some(PoolPick { slot: 1, item: 8, start: 2 });
+        m.change_tab(0, None);
+        assert_eq!(m.tab, 0);
+        assert!(m.pool_rows.is_empty(), "a row from Treasure is not a hit on the next tab");
+        assert!(m.row_paint.iter().all(|p| p.is_none()));
+        let slot = crate::client::thor_loot::PoolSlot {
+            index: 1,
+            state: 2,
+            item: 8,
+            qty: 1,
+            start: 2,
+            seen: None,
+            acted: 0,
+            own_lot: 0,
+            high_lot: 0,
+            high_name: String::new(),
+        };
+        assert!(!m.row_bubble_on(1, false, &[slot], None), "the lift cannot lot an item the player cannot see");
+    }
+
+    #[test]
+    fn a_drag_on_a_row_bubble_scrolls_and_a_moved_lift_does_not_lot() {
+        let mut m = Model::new();
+        m.tab = thor_logic::TREASURE_TAB;
+        m.page_max = 200.0;
+        m.scroll = 10.0;
+        m.press = Some(Kind::RowBubble(1, 0));
+        m.row_paint[1] = Some(PoolPick { slot: 1, item: 8, start: 2 });
+        m.scroll_by([0.0, -30.0], [200, 200], [200, 200]);
+        assert!(m.scroll > 10.0, "a drag that starts on a bubble scrolls the list: {}", m.scroll);
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        m.release_primary(
+            [0.0, 0.0],
+            true,
+            std::time::Instant::now(),
+            None,
+            &mut span,
+            [200, 200],
+            [200, 200],
+            &mut cfg,
+        );
+        assert!(m.press.is_none());
+        assert!(!m.row_held[1], "a moved lift never fires");
+    }
+
+    #[test]
+    fn a_row_lot_moves_focus_to_that_row_or_the_next_lot() {
+        let mut m = Model::new();
+        let lot_all = Widget { id: Wid::Loot(0), rect: [0.0, 400.0, 40.0, 24.0] };
+        let body = Widget { id: Wid::Pool(1), rect: [0.0, 40.0, 80.0, 24.0] };
+        let next_lot = Widget { id: Wid::RowBubble(2, 0), rect: [200.0, 80.0, 24.0, 24.0] };
+        m.focus = Some(Wid::RowBubble(1, 0));
+        m.place_hand(&[lot_all, body, next_lot]);
+        assert_eq!(m.focus, Some(Wid::Pool(1)), "the pad stays on the row that was lotted");
+
+        m.focus = Some(Wid::RowBubble(1, 1));
+        m.place_hand(&[lot_all, next_lot]);
+        assert_eq!(m.focus, Some(Wid::RowBubble(2, 0)), "a row that has left moves to the next row's Lot");
+
+        m.focus = Some(Wid::RowBubble(3, 0));
+        let earlier = Widget { id: Wid::RowBubble(0, 0), rect: [200.0, 20.0, 24.0, 24.0] };
+        m.place_hand(&[lot_all, earlier]);
+        assert_eq!(m.focus, Some(Wid::RowBubble(0, 0)), "the last row's Lot goes to a Lot that is still drawn");
+        assert_ne!(m.focus, Some(lot_all.id));
     }
 
     #[test]

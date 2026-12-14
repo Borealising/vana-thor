@@ -1572,14 +1572,15 @@ mod tests {
             let page_layout = thor_logic::page_for(&layout, page.tab, bar.occlude);
             let chrome = crate::client::thor_loot::pool_chrome(page_layout.body, page_layout.target, page_layout.gap);
             let list = chrome.list;
-            let row_h = (layout.target * 1.15).max(28.0).min((list[3] * 0.45).max(1.0));
-            let icon = (row_h * 0.72).min(layout.target);
+            // The height treasure_page draws, so the pad steps land on those rows.
+            let row_h = (page_layout.target * 1.15).max(28.0).min(list[3].max(1.0));
+            let icon = (row_h * 0.72).min(page_layout.target);
             let row_at = |i: f32| {
                 let y = list[1] + 4.0 + i * (row_h + 2.0);
                 crate::client::thor_loot::pool_row(
                     [list[0] + 2.0, y, (list[2] - 4.0).max(1.0), row_h],
-                    layout.target,
-                    layout.gap,
+                    page_layout.target,
+                    page_layout.gap,
                     icon + 8.0,
                     true,
                 )
