@@ -465,6 +465,10 @@ pub struct LootGate {
     pub keyboard: bool,
     /// A text field has focus.
     pub text: bool,
+    /// A finger is down. The card stays off so it does not flash before Treasure opens.
+    pub finger: bool,
+    /// A press is in progress. Same as [`Self::finger`].
+    pub press: bool,
 }
 
 impl LootGate {
@@ -485,6 +489,8 @@ impl LootGate {
             cross: false,
             keyboard: false,
             text: false,
+            finger: false,
+            press: false,
         }
     }
 
@@ -503,7 +509,15 @@ impl LootGate {
             && !self.cross
             && !self.keyboard
             && !self.text
+            && !self.finger
+            && !self.press
     }
+}
+
+/// The zoom readout and the note above the pill. Off while the loot card is up: both use that
+/// strip, and a narrow panel cannot keep them clear of the card.
+pub fn map_foot_shown(card_up: bool) -> bool {
+    !card_up
 }
 
 /// The floating card: icon, name, and two round buttons, sitting above `pill`.
@@ -3924,7 +3938,12 @@ mod tests {
             }
             for i in 0..controls.len() {
                 for j in (i + 1)..controls.len() {
-                    assert!(!strict_overlap(controls[i], controls[j]), "{:?} covers {:?} on {px:?}", controls[i], controls[j]);
+                    assert!(
+                        !strict_overlap(controls[i], controls[j]),
+                        "{:?} covers {:?} on {px:?}",
+                        controls[i],
+                        controls[j]
+                    );
                 }
             }
         }
@@ -4549,6 +4568,8 @@ mod tests {
             LootGate { cross: true, ..open },
             LootGate { keyboard: true, ..open },
             LootGate { text: true, ..open },
+            LootGate { finger: true, ..open },
+            LootGate { press: true, ..open },
         ];
         for gate in covered {
             assert!(!gate.shows(), "{gate:?}");
@@ -4592,5 +4613,18 @@ mod tests {
         assert_eq!(loot_hit(mid(c.pass), &c, page), Some(LootHit::Pass));
         assert_eq!(loot_hit(mid(c.name), &c, page), Some(LootHit::Open));
         assert_eq!(loot_hit([4.0, 4.0], &c, page), Some(LootHit::Page));
+    }
+
+    #[test]
+    fn the_loot_card_covers_the_map_note_on_a_narrow_panel() {
+        assert!(!map_foot_shown(true));
+        assert!(map_foot_shown(false));
+        let l = screen_layout([800, 480], 2.0);
+        let pill = nav_geom(&l, &DEFAULT_NAV_PINS, 5, false, 0).pill;
+        let card = loot_card(&l, pill);
+        let map = map_layout(&l);
+        let note = [map.map[0], pill[1] - 2.0 - MAP_NOTE_H, map.map[2], MAP_NOTE_H];
+        assert!(strict_overlap(card.card, note), "the note runs through the card");
+        assert!(strict_overlap(card.card, map.level), "the zoom readout runs through the card");
     }
 }

@@ -378,6 +378,11 @@ pub(super) fn after_frame(
     if let Some(ui) = gu.as_deref() {
         g.model.note_region_tables(ui.region_groups().len(), ui.map_regions().len());
     }
+    // One read of the pool for this frame's hash. The tick and the paint reuse it until a pass.
+    match phase {
+        Phase::World(w) => g.model.begin_loot_frame(Some(w.as_ref())),
+        _ => g.model.begin_loot_frame(None),
+    }
     let hash = state_hash(phase, &g.model, span_now, region, screen, g.density) ^ view_key(g.view.as_ref());
     let dirty = pending || hot || finger || held_changed || g.view.as_ref().is_none_or(|v| v.hash != Some(hash));
     // Zero so a trigger press or release is drawn on this frame, once the read has seen it.
@@ -737,7 +742,7 @@ fn state_hash(
     h ^= density.to_bits() as u64;
     let Phase::World(w) = phase else { return h ^ 0x9e37 };
     // The floating card is drawn on every tab. A new drop, a lot, or a pass has to wake the panel.
-    h = mix(h, model.loot_card_bits(Some(w)));
+    h = mix(h, model.loot_card_bits());
     // A server menu covers every tab. Its open, cursor, and text have to wake the panel, or the
     // bottom screen stays on the page underneath while the top screen has already hidden its window.
     h = hash_gmtell(h, w);

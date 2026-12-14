@@ -1047,9 +1047,11 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         push_nav(&mut out, &help_layout, page, &pins, pin_n);
         return out;
     }
-    // The same rectangle `draw` uses, shrunk or expanded. Page targets then stop at the pill
-    // so the stick can step onto it; a row that draws under the pill is not a focus stop.
-    let page_layout = thor_logic::page_for(layout, page.tab, bar.occlude);
+    // The same rectangle `draw` uses. While the loot card is up the page stops at the card,
+    // not at the pill, so a fixed footer is not a focus stop under the card.
+    let loot =
+        (page.loot_card && page.tab != thor_logic::TREASURE_TAB).then(|| thor_logic::loot_card(layout, bar.pill));
+    let page_layout = thor_logic::page_for(layout, page.tab, bar.occlude + loot.map(|c| c.inset).unwrap_or(0.0));
     if page.tab == 0 && page.map_tools {
         map_tool_widgets(&mut out, layout);
         return out;
@@ -1098,7 +1100,7 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         thor_logic::CROSSBAR_TAB => push(&mut out, Wid::List, page_layout.body),
         _ => {}
     }
-    let stop = bar.pill[1];
+    let stop = loot.map(|c| c.card[1]).unwrap_or(bar.pill[1]);
     for w in &mut out {
         let bottom = w.rect[1] + w.rect[3];
         if w.rect[1] >= stop {
@@ -1108,10 +1110,9 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         }
     }
     out.retain(|w| w.rect[2] > 1.0 && w.rect[3] > 1.0);
-    // Above the pill, so the clip that stops page rows at the bar does not eat them.
+    // Above the clip, so the line that stops page rows at the card does not eat the bubbles.
     // Treasure keeps its own Lot and Pass row.
-    if page.loot_card && page.tab != thor_logic::TREASURE_TAB {
-        let card = thor_logic::loot_card(layout, bar.pill);
+    if let Some(card) = loot {
         push(&mut out, Wid::Bubble(0), card.lot);
         push(&mut out, Wid::Bubble(1), card.pass);
     }
@@ -1539,6 +1540,39 @@ mod tests {
             let treasure = FocusIn { loot_card: true, tab: thor_logic::TREASURE_TAB, ..FocusIn::default() };
             let pool = widgets(&layout, &treasure);
             assert!(pool.iter().all(|w| !matches!(w.id, Wid::Bubble(_))), "Treasure keeps its own buttons");
+        }
+    }
+
+    #[test]
+    fn the_loot_card_lifts_a_fixed_footer_to_the_painted_edge() {
+        for (px, density) in [([1240u32, 1080], 2.0), ([1080u32, 1920], 2.0), ([800u32, 480], 2.0)] {
+            let layout = thor_logic::screen_layout(px, density);
+            let page = FocusIn { loot_card: true, tab: 1, ..FocusIn::default() };
+            let shown = thor_logic::Shown {
+                gm: page.gm_tab,
+                time: page.time_tab,
+                progress: page.progress_tab,
+                treasure: page.treasure_tab,
+                bestiary: page.bestiary_tab,
+            };
+            let (pins, n) = thor_logic::visible_pins(&page.nav_pins, page.nav_n, shown);
+            let bar = thor_logic::nav_geom(&layout, &pins, n, false, page.tab);
+            let card = thor_logic::loot_card(&layout, bar.pill);
+            let painted = thor_logic::page_for(&layout, 1, bar.occlude + card.inset);
+            let gear = thor_logic::gear_layout(&painted);
+            let ws = widgets(&layout, &page);
+            let status = ws.iter().find(|w| w.id == Wid::Status).expect("status").rect;
+            assert_eq!(status, gear.status, "focus matches the painted status {px:?}");
+            assert!(status[1] + status[3] <= card.card[1] + 0.6, "status stays above the card {status:?}");
+            for (slot, rect) in gear.visible(0.0) {
+                let got = ws.iter().find(|w| w.id == Wid::Gear(slot as u8)).expect("cell").rect;
+                assert_eq!(got, rect, "slot {slot} on {px:?}");
+                assert!(got[1] + got[3] <= card.card[1] + 0.6, "slot {slot} sits under the card");
+            }
+            let bare = thor_logic::gear_layout(&thor_logic::page_for(&layout, 1, bar.occlude));
+            let foot = status[1] + status[3];
+            let bare_foot = bare.status[1] + bare.status[3];
+            assert!(foot + 1.0 < bare_foot, "the card lifts the footer {status:?} vs {:?}", bare.status);
         }
     }
 

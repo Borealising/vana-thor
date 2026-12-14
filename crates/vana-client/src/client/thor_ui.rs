@@ -512,8 +512,17 @@ pub struct Model {
     loot_bubbles: bool,
     /// The floating card is drawn. [`Self::loot_bits`] is what the frame hash reads.
     loot_show: bool,
-    /// Whether the card shows, and which item. Mixed into [`Self::stamp`].
+    /// Whether the card shows, which item, and how many are waiting. Mixed into [`Self::stamp`].
     loot_bits: u64,
+    /// The item the card last drew. A bubble press acts on this, not on whatever is oldest now.
+    loot_painted: Option<PoolPick>,
+    /// A bubble press already happened. Further presses wait until the card is drawn again.
+    loot_held: bool,
+    /// Oldest item still waiting, and how many. One read, then the hash, the gate and the paint share it.
+    card_pick: Option<PoolPick>,
+    loot_waiting: u16,
+    /// The snap above still matches the pool. A new frame, or a bubble press, clears it.
+    loot_snap_ok: bool,
     /// Which tab to restore when the pool empties, and which drops have already opened it.
     loot_watch: super::thor_logic::LootWatch,
     /// The Loot Rules sheet is open. The pool page itself is only the rows and the Lot line.
@@ -898,7 +907,7 @@ fn beast_cache_key(generation: u64, mark: u64, all: bool, nm: bool, family: usiz
         .wrapping_add(zone as u64)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PoolPick {
     slot: u8,
     item: u16,
@@ -1006,6 +1015,11 @@ impl Model {
             loot_bubbles: true,
             loot_show: false,
             loot_bits: 0,
+            loot_painted: None,
+            loot_held: false,
+            card_pick: None,
+            loot_waiting: 0,
+            loot_snap_ok: false,
             loot_watch: super::thor_logic::LootWatch::new(),
             rules_open: false,
             pool_at: None,
@@ -4864,12 +4878,7 @@ impl Model {
         let ids: Vec<u8> = match which {
             0 | 1 => {
                 let Some(pick) = self.pool_at else { return };
-                let still = rows.iter().any(|s| {
-                    s.index == pick.slot
-                        && s.item == pick.item
-                        && s.start == pick.start
-                        && super::thor_loot::eligible(s)
-                });
+                let still = super::thor_loot::same_waiting(&rows, pick.slot, pick.item, pick.start);
                 if !still {
                     self.pool_at = None;
                     return;
@@ -4896,44 +4905,60 @@ impl Model {
         }
     }
 
-    /// Lot or Pass on the floating card. The same packets as the Treasure tab's buttons, for the
-    /// oldest item this character has not answered yet.
+    /// Lot or Pass on the floating card, for the item that card drew. A second press does nothing
+    /// until the card is drawn again. The Treasure tab's selection is put back afterwards, including
+    /// when the lot is refused.
     fn bubble_press(&mut self, w: Option<&mut super::World>, pass: bool) {
-        let Some(world) = w else { return };
-        let rows = pool_slots(world);
-        let Some(slot) = super::thor_loot::oldest_waiting(&rows) else { return };
-        self.pool_at = Some(PoolPick { slot: slot.index, item: slot.item, start: slot.start });
-        self.lot_press(Some(world), if pass { 1 } else { 0 });
-    }
-
-    /// The card's hash bits, from the pool and whatever is covering the page.
-    pub(super) fn loot_card_bits(&self, w: Option<&super::World>) -> u64 {
-        let pick = self.bubble_pick(w);
-        let show = self.loot_gate(w).shows();
-        if !show {
-            return 0;
+        let Some(pick) = self.loot_painted else { return };
+        let owned = w.as_deref().map(pool_slots);
+        let hit = super::thor_loot::press_painted(
+            &mut self.loot_held,
+            pick.slot,
+            pick.item,
+            pick.start,
+            owned.as_deref().unwrap_or(&[]),
+        );
+        let kept = self.pool_at;
+        self.pool_at = Some(pick);
+        if hit.is_some() {
+            // lot_press checks the slot again, then sends the treasure window's packet.
+            self.lot_press(w, if pass { 1 } else { 0 });
         }
-        let Some(p) = pick else { return 1 };
-        1 | (p.slot as u64) << 8 | (p.item as u64) << 16 | (p.start as u64) << 32
+        self.pool_at = kept;
+        // The pool's acted flags may have changed. The paint reads them again.
+        self.loot_snap_ok = false;
     }
 
-    fn note_loot_card(&mut self, enabled: bool, w: Option<&super::World>) {
+    /// The card's hash bits from the last [`Self::note_loot_card`]. The frame syncs that before the hash.
+    pub(super) fn loot_card_bits(&self) -> u64 {
+        self.loot_bits
+    }
+
+    /// A new companion frame. The pool is read once here; later notes in the frame reuse it
+    /// until a bubble press changes which item is waiting.
+    pub(super) fn begin_loot_frame(&mut self, w: Option<&super::World>) {
+        self.loot_snap_ok = false;
+        let enabled = self.loot_bubbles;
+        self.note_loot_card(enabled, w);
+    }
+
+    pub(super) fn note_loot_card(&mut self, enabled: bool, w: Option<&super::World>) {
         self.loot_bubbles = enabled;
-        self.loot_bits = self.loot_card_bits(w);
-        self.loot_show = self.loot_bits & 1 == 1;
-    }
-
-    fn bubble_pick(&self, w: Option<&super::World>) -> Option<PoolPick> {
-        let world = w?;
-        let rows = pool_slots(world);
-        let slot = super::thor_loot::oldest_waiting(&rows)?;
-        Some(PoolPick { slot: slot.index, item: slot.item, start: slot.start })
+        if !self.loot_snap_ok {
+            let (pick, waiting) = w.map(card_snap).unwrap_or((None, 0));
+            self.card_pick = pick;
+            self.loot_waiting = waiting;
+            self.loot_snap_ok = true;
+        }
+        let show = self.loot_gate(w).shows();
+        self.loot_bits = card_bits(show, self.card_pick, self.loot_waiting);
+        self.loot_show = show;
     }
 
     fn loot_gate(&self, w: Option<&super::World>) -> super::thor_logic::LootGate {
         super::thor_logic::LootGate {
             enabled: self.loot_bubbles,
-            waiting: self.bubble_pick(w).is_some(),
+            waiting: self.card_pick.is_some(),
             treasure: self.tab == super::thor_logic::TREASURE_TAB,
             map_tools: self.map_tools,
             sheet: self.nav_sheet || self.pins_open,
@@ -4951,17 +4976,21 @@ impl Model {
                 || self.finding()
                 || self.ask.is_some()
                 || self.pin_edit.is_some(),
+            finger: self.finger_down(),
+            press: self.press.is_some(),
         }
     }
 
     /// A bubble or the card body, before the page under it. The bar is tested first by the caller.
-    fn loot_at(
-        &self,
-        p: [f32; 2],
-        layout: &thor_logic::ScreenLayout,
-        w: Option<&super::World>,
-    ) -> Option<Kind> {
-        if !self.loot_gate(w).shows() {
+    fn loot_at(&self, p: [f32; 2], layout: &thor_logic::ScreenLayout, w: Option<&super::World>) -> Option<Kind> {
+        // The finger went down for this hit. The card decided at the start of the batch is still the target.
+        if !self.loot_show {
+            return None;
+        }
+        let mut gate = self.loot_gate(w);
+        gate.finger = false;
+        gate.press = false;
+        if !gate.shows() {
             return None;
         }
         let bar = self.current_nav(layout);
@@ -6220,13 +6249,26 @@ impl Model {
     /// Lot and Pass above the bar. The body hit is pushed first, so the bubbles win a shared point.
     fn paint_loot_card(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         if !self.loot_show {
+            // A finger or a held button hides the card for that hold. The lift still lots the item
+            // this card drew, so the pick stays until the card is hidden for another reason.
+            if !self.finger_down() && self.press.is_none() {
+                self.loot_painted = None;
+                self.loot_held = false;
+            }
             return;
         }
-        let Some(world) = w else { return };
-        let rows = pool_slots(world);
-        let Some(slot) = super::thor_loot::oldest_waiting(&rows) else { return };
-        let n = super::thor_loot::waiting_count(&rows);
-        let item = slot.item;
+        let Some(world) = w else {
+            self.loot_painted = None;
+            self.loot_held = false;
+            return;
+        };
+        let Some(pick) = self.card_pick else {
+            self.loot_painted = None;
+            self.loot_held = false;
+            return;
+        };
+        let n = self.loot_waiting as usize;
+        let item = pick.item;
         let name = item_name(world, item);
         let cache = world.item_info.as_deref().map(|c| c as &dyn ItemInfo);
         let bar = self.current_nav(layout);
@@ -6246,6 +6288,8 @@ impl Model {
         }
         self.paint_loot_bubble(gu, geom.lot, "Lot", Kind::Bubble(0));
         self.paint_loot_bubble(gu, geom.pass, "Pass", Kind::Bubble(1));
+        self.loot_painted = Some(pick);
+        self.loot_held = false;
     }
 
     fn paint_loot_bubble(&mut self, gu: &mut GameUi, r: [f32; 4], label: &str, kind: Kind) {
@@ -7502,7 +7546,7 @@ impl Model {
             self.map_note.clear();
             return;
         }
-        if self.map_note.is_empty() || self.map_tools {
+        if self.map_note.is_empty() || self.map_tools || !super::thor_logic::map_foot_shown(self.loot_show) {
             return;
         }
         let y = y.max(area[1] + 2.0);
@@ -8249,11 +8293,14 @@ impl Model {
             self.key_face(gu, placed.tools, "", Kind::MapTools, WHITE);
             paint_gear(gu, placed.tools);
         }
-        if let Some(label) = thor_logic::zoom_caption(span) {
+        if super::thor_logic::map_foot_shown(self.loot_show)
+            && let Some(label) = thor_logic::zoom_caption(span)
+        {
             light_chip(gu, placed.level, &label);
         }
-        // On a short panel this strip sits on the sheet's last row. Leave it off while the sheet is open.
-        if self.scan_note.is_some() && !self.map_tools {
+        // On a short panel this strip sits on the sheet's last row. Leave it off while the sheet is open,
+        // and while the loot card is using the same strip.
+        if self.scan_note.is_some() && !self.map_tools && super::thor_logic::map_foot_shown(self.loot_show) {
             let map = placed.map;
             let text = fit_label(gu, thor_logic::AUTO_SCAN_WARNING, map[2] - 8.0);
             let y = note_y.max(map[1] + 2.0);
@@ -11153,6 +11200,35 @@ fn fill_macros(out: &mut Vec<CrossPick>, w: &super::World) {
     }
 }
 
+/// Oldest waiting item, and how many, without copying each slot's lotter name.
+fn card_snap(world: &super::World) -> (Option<PoolPick>, u16) {
+    let mut best: Option<PoolPick> = None;
+    let mut best_key: Option<(u32, u8)> = None;
+    let mut n = 0u16;
+    for (i, s) in world.treasure.iter().enumerate() {
+        if !super::thor_loot::slot_waiting(s.state, s.item, s.acted, s.own_lot) {
+            continue;
+        }
+        n = n.saturating_add(1);
+        let index = i as u8;
+        let key = (s.start, index);
+        if best_key.is_none_or(|k| key < k) {
+            best_key = Some(key);
+            best = Some(PoolPick { slot: index, item: s.item, start: s.start });
+        }
+    }
+    (best, n)
+}
+
+/// Show bit, then the waiting count in the free bits under the slot, then the painted item.
+fn card_bits(show: bool, pick: Option<PoolPick>, waiting: u16) -> u64 {
+    if !show {
+        return 0;
+    }
+    let Some(p) = pick else { return 1 };
+    1 | (u64::from(waiting) & 0x7f) << 1 | u64::from(p.slot) << 8 | u64::from(p.item) << 16 | u64::from(p.start) << 32
+}
+
 fn pool_slots(world: &super::World) -> Vec<super::thor_loot::PoolSlot> {
     world.treasure.iter().enumerate().map(|(i, s)| super::thor_loot::PoolSlot::from_slot(i as u8, s)).collect()
 }
@@ -11770,7 +11846,9 @@ mod tests {
     use super::super::thor_cross;
     use super::super::thor_page;
     use super::thor_logic;
-    use super::{ImeLine, Kind, Mark, Model, PickAct, PickChoice, Touch, dot_shown, menu_hit, nm_ink};
+    use super::{
+        ImeLine, Kind, Mark, Model, PickAct, PickChoice, PoolPick, Touch, card_bits, dot_shown, menu_hit, nm_ink,
+    };
     use crate::client::swipe;
     use crate::client::thor_focus::{self, Wid};
 
@@ -12530,6 +12608,30 @@ mod tests {
         let shown = m.stamp();
         m.loot_bits = 1 | (4u64 << 16) | (9u64 << 32);
         assert_ne!(m.stamp(), shown, "the next item redraws");
+        let pick = PoolPick { slot: 1, item: 4, start: 9 };
+        let two = card_bits(true, Some(pick), 2);
+        let three = card_bits(true, Some(pick), 3);
+        assert_ne!(two, three, "1/N redraws when another drop is waiting");
+        assert_eq!(card_bits(false, Some(pick), 3), 0);
+        m.loot_bits = two;
+        let counted = m.stamp();
+        m.loot_bits = three;
+        assert_ne!(m.stamp(), counted);
+    }
+
+    #[test]
+    fn a_second_loot_card_press_keeps_the_treasure_selection() {
+        let mut m = Model::new();
+        let kept = PoolPick { slot: 4, item: 9, start: 3 };
+        let shown = PoolPick { slot: 1, item: 8, start: 2 };
+        m.pool_at = Some(kept);
+        m.loot_painted = Some(shown);
+        m.bubble_press(None, true);
+        assert_eq!(m.pool_at, Some(kept), "a press puts the Treasure selection back");
+        assert!(m.loot_held);
+        m.loot_painted = Some(PoolPick { slot: 2, item: 7, start: 6 });
+        m.bubble_press(None, true);
+        assert_eq!(m.pool_at, Some(kept), "the next press waits until the card is drawn again");
     }
 
     #[test]

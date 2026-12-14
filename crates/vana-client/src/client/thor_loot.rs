@@ -76,17 +76,46 @@ impl PoolSlot {
     }
 }
 
+/// Still in the pool, and this character has not lotted or passed. Matches the treasure window.
+pub fn slot_waiting(state: u8, item: u16, acted: u32, own_lot: i16) -> bool {
+    state == 2 && item != 0 && !lot_mark(own_lot, acted) && !pass_mark(own_lot, acted)
+}
+
+fn lot_mark(own_lot: i16, acted: u32) -> bool {
+    own_lot > 0 || (own_lot == 0 && acted == 2)
+}
+
+fn pass_mark(own_lot: i16, acted: u32) -> bool {
+    own_lot == -1 || (own_lot == 0 && acted == 1)
+}
+
 /// Still in the pool, and we have not lotted or passed. Matches the treasure window's own tests.
 pub fn eligible(s: &PoolSlot) -> bool {
-    s.state == 2 && s.item != 0 && !lotted(s) && !passed(s)
+    slot_waiting(s.state, s.item, s.acted, s.own_lot)
 }
 
 fn lotted(s: &PoolSlot) -> bool {
-    s.own_lot > 0 || (s.own_lot == 0 && s.acted == 2)
+    lot_mark(s.own_lot, s.acted)
 }
 
 fn passed(s: &PoolSlot) -> bool {
-    s.own_lot == -1 || (s.own_lot == 0 && s.acted == 1)
+    pass_mark(s.own_lot, s.acted)
+}
+
+/// The painted card's item is still waiting in that slot. A different item there is not a stand-in.
+pub fn same_waiting(slots: &[PoolSlot], slot: u8, item: u16, start: u32) -> bool {
+    slots.iter().any(|s| s.index == slot && s.item == item && s.start == start && eligible(s))
+}
+
+/// One Lot or Pass for the item the card drew. The first call spends the press. Another call
+/// stays empty until the caller clears `held` after drawing the card again. A pool that no
+/// longer holds that item spends the press and sends nothing.
+pub fn press_painted(held: &mut bool, slot: u8, item: u16, start: u32, slots: &[PoolSlot]) -> Option<u8> {
+    if *held {
+        return None;
+    }
+    *held = true;
+    same_waiting(slots, slot, item, start).then_some(slot)
 }
 
 /// Slots Lot all and Pass all may send for: in the pool, not yet answered, oldest StartTime first.
@@ -703,5 +732,43 @@ mod tests {
         let answered = [rows[0].clone(), rows[1].clone(), rows[6].clone(), rows[7].clone()];
         assert!(answered.iter().all(|s| !eligible(s)));
         assert!(oldest_waiting(&answered).is_none());
+    }
+
+    #[test]
+    fn two_quick_loot_card_passes_send_only_the_painted_item() {
+        let older = slot(0, 2, 100, 10, 0, 0);
+        let newer = slot(1, 2, 200, 30, 0, 0);
+        let mut rows = vec![older, newer];
+        let mut held = false;
+        assert_eq!(press_painted(&mut held, 0, 100, 10, &rows), Some(0));
+        rows[0].acted = 1;
+        assert_eq!(press_painted(&mut held, 0, 100, 10, &rows), None, "the second pass waits for a new paint");
+        assert!(eligible(&rows[1]), "the next item was not passed");
+        assert!(!eligible(&rows[0]));
+
+        // The lot was refused, so the painted item is still waiting. The press is still spent.
+        let rows = vec![slot(0, 2, 100, 10, 0, 0), slot(1, 2, 200, 30, 0, 0)];
+        let mut held = false;
+        assert_eq!(press_painted(&mut held, 0, 100, 10, &rows), Some(0));
+        assert_eq!(press_painted(&mut held, 0, 100, 10, &rows), None);
+        assert!(eligible(&rows[0]) && eligible(&rows[1]));
+        held = false;
+        assert_eq!(press_painted(&mut held, 0, 100, 10, &rows), Some(0), "a new paint arms the same item again");
+
+        // Awarded before the tap. The next item is oldest now, and the press still refuses it.
+        let mut awarded = rows.clone();
+        awarded[0].state = 0;
+        let mut held = false;
+        assert_eq!(press_painted(&mut held, 0, 100, 10, &awarded), None, "a shifted pool refuses");
+        assert_eq!(oldest_waiting(&awarded).unwrap().item, 200);
+        assert!(held);
+
+        // The same slot now holds a different item. Do not lot that one either.
+        let mut shifted = rows;
+        shifted[0].item = 999;
+        let mut held = false;
+        assert_eq!(press_painted(&mut held, 0, 100, 10, &shifted), None);
+        assert_eq!(oldest_waiting(&shifted).unwrap().item, 999);
+        assert!(held);
     }
 }
