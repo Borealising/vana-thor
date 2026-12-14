@@ -496,31 +496,9 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
         mail: None,
         gm_reply: false,
     };
-    let (mut changed, mut chat_font) = (false, opts.chat_font);
-    let mut p = Panels {
-        m,
-        ctx,
-        gu: None,
-        layout,
-        vis: Default::default(),
-        changed: &mut changed,
-        chat_font: &mut chat_font,
-        battle_in_all: &mut true,
-        condense: &mut true,
-        chat_hidden: &mut Vec::new(),
-        folded: &mut Default::default(),
-        scan_kinds: &mut 7,
-        this: Default::default(),
-        rooms: Default::default(),
-        retail: Default::default(),
-        focus: Some("target"),
-        hidden: Vec::new(),
-        placed: Default::default(),
-        opacity: Default::default(),
-        editing: false,
-        fixed: Default::default(),
-        edges: Default::default(),
-    };
+    let mut ps = super::PanelState { chat_font: opts.chat_font, ..Default::default() };
+    let mut p = Panels::new(m, ctx, None, layout, &mut ps);
+    p.focus = Some("target");
     super::topbar::draw(&mut p, &top);
     // The chat window first, as the layer draws it: the location panel sits on it.
     let wh = [0x80, 0x80, 0x80, 0x80];

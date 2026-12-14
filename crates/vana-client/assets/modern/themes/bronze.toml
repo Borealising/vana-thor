@@ -1,6 +1,5 @@
 # The modern UI's first look: the production pack's bronze frames, charcoal and gold.
 # Every other theme starts from this one; a theme names only what it changes.
-name = "Bronze"
 
 [palette]
 charcoal = "#0a1118"

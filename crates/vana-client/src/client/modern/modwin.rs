@@ -234,7 +234,7 @@ pub fn draw(p: &mut Panels, w: &mut World) {
         // One standing in for a built-in panel takes its id: its place, docking, /uimodes and hiding.
         let id = win.panel.clone().unwrap_or_else(|| format!("mod:{mod_id}:{}", win.id));
         if !win.title.is_empty() {
-            p.m.titles.borrow_mut().insert(id.clone(), win.title.clone());
+            p.m.set_title(&id, &win.title);
         }
         if id == "focus" && target_down {
             continue;

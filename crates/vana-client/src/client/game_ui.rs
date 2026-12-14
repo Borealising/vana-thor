@@ -320,8 +320,10 @@ pub struct GameUi {
     batch: UiBatch,
     /// The modern frame for the retail windows (made on first use; None inside when the pack has none).
     modern_frame: Option<Option<crate::render::ui::ModernFrame>>,
-    /// The theme the modern skin is made from (config `modern_theme`).
+    /// The theme the modern skin is made from (config `modern_theme`), and the modern layer's read of it that it was
+    /// made from (Modern::theme_read: an edit on disk reads it again).
     skin_theme: String,
+    skin_read: u64,
     /// A Retro theme's window style: the game windows wear it while Modern is on.
     retro_style: Option<usize>,
     skin_on: bool,
@@ -476,6 +478,7 @@ impl GameUi {
             batch: UiBatch::default(),
             modern_frame: None,
             skin_theme: "Neon".into(),
+            skin_read: 0,
             retro_style: None,
             skin_on: false,
             modern_scale: 1.0,
@@ -2000,6 +2003,15 @@ impl GameUi {
     pub fn skin_theme(&mut self, name: &str) {
         if self.skin_theme != name {
             self.skin_theme = name.to_string();
+            self.modern_frame = None;
+            self.modern_skin(self.skin_on);
+        }
+    }
+
+    /// The modern layer read its theme again (`read`, Modern::theme_read; a file edited on disk): the skin is made
+    /// again from it.
+    pub fn skin_reread(&mut self, read: u64) {
+        if std::mem::replace(&mut self.skin_read, read) != read && self.modern_frame.is_some() {
             self.modern_frame = None;
             self.modern_skin(self.skin_on);
         }

@@ -1,11 +1,6 @@
-//! The layout editor (ours; /uiedit, Settings' Edit Layout): every panel shows, open or not (those not open as
-//! labelled outlines), over a dimmed screen. A drag moves a panel alone, and what is held to it follows; let go with
-//! an edge by another panel's opposite edge, it is held there (an anchor); let go with the pointer on another panel's
-//! title band, it becomes a tab of that panel. Alt+drag moves the whole group, a right click parts a panel from the one
-//! it is held to (on a tab: takes it out of the tabs). Outside the editor a group only ever moves as one. An edge window
-//! slides along its edge or goes to another, as its drag does. Each element the UI modes may hide has its mode
-//! buttons by its label (modes.rs: shown per mode, pinned); a mod's HUD group is outlined, placed by its mod. The
-//! toolbar's Show list narrows it to what one mode shows; each element says what it is (inside an outline, or hovered).
+//! The layout editor (ours; /uiedit, Settings' Edit Layout): every panel shows, open or not, over a dimmed screen.
+//! A drag moves a panel; let go by another's edge it is held there (an anchor), on another's title band it becomes a
+//! tab. Alt+drag moves a group, a right click parts it. More in docs/modern-ui.md, "The rework".
 
 use super::modes::{MODES, Mode};
 use super::{Anchor, BOTTOM, Modern, Panels, Show, Title, kit};
@@ -64,6 +59,8 @@ pub struct State {
     only_open: bool,
     /// Where the editor's window was dragged to (None: under the top bar).
     pub(super) at: Option<Pos2>,
+    /// The editor was on last frame.
+    was_on: bool,
 }
 
 struct Drag {
@@ -310,7 +307,8 @@ fn place_at(p: &Panels, id: &str, min: Pos2, size: Vec2) -> super::Place {
     let s = p.ctx.content_rect();
     let (sw, sh) = (s.width().max(1.0), s.height().max(1.0));
     let mut pl = p.place(id);
-    (pl.anchor, pl.float, pl.edge) = (None, true, 0);
+    // Free of any edge: only an edge window has one to be free of.
+    (pl.anchor, pl.float, pl.edge) = (None, p.m.drawers.borrow().contains(id), 0);
     let right = pl.x < 0.0;
     pl.x = if right { ((min.x + size.x) / sw - 1.0).clamp(-1.0, -0.0001) } else { (min.x / sw).clamp(0.0, 0.99) };
     if BOTTOM.contains(&id) {
@@ -864,6 +862,12 @@ pub fn draw(
         e.ghosts.clear();
         for (id, r) in &p.this {
             e.seen.insert(id.clone(), r.size());
+        }
+        // Opened or closed mid-drag: no drag of either kind goes on across it (its release is never seen).
+        if std::mem::replace(&mut e.was_on, p.editing) != p.editing {
+            e.drag = None;
+            *p.m.edge_ghost.borrow_mut() = None;
+            *p.m.dragging.borrow_mut() = None;
         }
     }
     if !p.editing {

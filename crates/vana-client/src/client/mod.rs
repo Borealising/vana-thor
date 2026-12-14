@@ -15963,6 +15963,10 @@ impl App {
         if self.cfg.modern_ui {
             let m = self.modern.get_or_insert_with(|| modern::Modern::new(ctx));
             m.follow_config_theme(ctx, &self.cfg.modern_theme, self.game_ui.as_ref());
+            let read = m.theme_read();
+            if let Some(gu) = self.game_ui.as_mut() {
+                gu.skin_reread(read);
+            }
         }
         let screen_size = size;
         let ppp = ctx.pixels_per_point();

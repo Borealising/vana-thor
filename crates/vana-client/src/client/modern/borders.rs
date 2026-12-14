@@ -176,7 +176,8 @@ fn shapes(m: &Modern, frame: &str, body: Rect, round: CornerRadius, style: Style
 pub fn window(m: &Modern, frame: &str, r: Rect) -> Shape {
     // A frameless panel ("none": the status icons) stays bare in every style.
     let Some(f) = m.art.frame(frame) else { return Shape::Noop };
-    let style = drawn(m);
+    // A mod's frame (ui.skin.frame) is drawn as such whatever the theme's style.
+    let style = if m.art.frame_skinned(frame) { Style::Pack } else { drawn(m) };
     if style == Style::Pack {
         return paint::window(&f, r, 1.0, m.opacity.get());
     }
@@ -195,7 +196,7 @@ fn drawn(m: &Modern) -> Style {
 /// An edge window's frame in the current style: `ext` runs past the screen's edge on the anchored side, whose corners
 /// `round` leaves square. None in the pack style (the edge windows draw theirs there).
 pub fn edge(m: &Modern, ext: Rect, round: CornerRadius) -> Option<Shape> {
-    let style = drawn(m);
+    let style = if m.art.frame_skinned("window_normal") { Style::Pack } else { drawn(m) };
     let round = if style == Style::Neon {
         let r = m.theme.look.radius as u8;
         let k = |c: u8| if c > 0 { r } else { 0 };

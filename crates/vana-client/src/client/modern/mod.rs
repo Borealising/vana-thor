@@ -109,6 +109,8 @@ pub struct Modern {
     pub theme: Theme,
     /// The theme last asked for (config modern_theme), and when its files were last checked for edits.
     theme_want: String,
+    /// How many times a theme was read (GameUi::skin_reread follows it).
+    theme_read: u64,
     /// egui's time this frame (the chrome's light and pulse), and each panel's first and last frame shown (open
     /// animations).
     now: std::cell::Cell<f64>,
@@ -140,7 +142,8 @@ pub struct Modern {
     border_style: std::cell::Cell<borders::Style>,
     /// The game's window frame and hand for the Retro chrome (retail.rs), uploaded when a theme draws with them.
     retro: std::cell::RefCell<Option<retail::Art>>,
-    /// The running mods' windows this frame (None offscreen): a tab group hosted by one no longer there parts.
+    /// The running mods' windows this frame (None offscreen or with no mod window hosting a tab group): a tab group
+    /// hosted by one no longer there parts.
     mod_keys: std::cell::RefCell<Option<std::collections::HashSet<String>>>,
     /// Textures made from game files and mods (icons, maps, mod images), with when each was last drawn (egui's
     /// time): one unseen for IMAGE_KEEP seconds goes (Modern::texture).
@@ -244,6 +247,7 @@ impl Modern {
         Self {
             theme,
             theme_want: String::new(),
+            theme_read: 0,
             now: Default::default(),
             appear: Default::default(),
             edit: Default::default(),
@@ -335,7 +339,21 @@ impl Modern {
         log::info!("modern UI theme: {}", t.name);
         self.theme = t;
         self.theme_want = name.to_string();
+        self.theme_read += 1;
         self.styled = false;
+    }
+
+    /// A mod window's title for its tab (kept until it changes: no copy a frame).
+    fn set_title(&self, id: &str, title: &str) {
+        let mut t = self.titles.borrow_mut();
+        if t.get(id).is_none_or(|old| old != title) {
+            t.insert(id.to_string(), title.to_string());
+        }
+    }
+
+    /// How many times a theme was read: the game windows' skin is made again when it changes.
+    pub fn theme_read(&self) -> u64 {
+        self.theme_read
     }
 
     /// The config's theme, or the current one's files edited: switched or read again.
@@ -474,7 +492,6 @@ impl Modern {
         let focus = focus_panel(w);
         let mode = modes::current(w, &self.engaged_at, focus);
         let mod_windows = w.lua.mode_windows();
-        *self.mod_keys.borrow_mut() = Some(w.lua.window_keys());
         let vis = modes::visibility(ctx, &cfg.modern_modes, mode, &mod_windows);
         // The layout editor shows what the mode hides, or what its Show list's mode shows; each element's mode buttons
         // say where it shows.
@@ -508,6 +525,9 @@ impl Modern {
         let own = cfg.modern_places.remove(&key);
         let had_own = own.is_some();
         let mut layout = own.or_else(|| cfg.modern_places.get(&w.name).cloned()).unwrap_or_default();
+        // The running mods' windows, only while a mod window hosts a tab group.
+        let mod_tabs = layout.values().any(|p| p.tab.as_deref().is_some_and(|h| h.starts_with("mod:")));
+        *self.mod_keys.borrow_mut() = mod_tabs.then(|| w.lua.window_keys());
         let mut changed = false;
         let mut p = Panels {
             m: self,
@@ -1233,7 +1253,67 @@ fn on_screen(r: Rect, screen: Rect) -> Pos2 {
     )
 }
 
+/// The settings a frame's panels may change, owned, for the panels drawn outside the world's frame (the lobby, the
+/// offscreen shots, tests): Panels::new borrows them.
+struct PanelState {
+    changed: bool,
+    chat_font: f32,
+    battle_in_all: bool,
+    condense: bool,
+    chat_hidden: Vec<String>,
+    folded: std::collections::BTreeMap<String, bool>,
+    scan_kinds: u8,
+}
+
+impl Default for PanelState {
+    fn default() -> Self {
+        Self {
+            changed: false,
+            chat_font: 15.0,
+            battle_in_all: true,
+            condense: true,
+            chat_hidden: Vec::new(),
+            folded: Default::default(),
+            scan_kinds: 7,
+        }
+    }
+}
+
 impl<'a> Panels<'a> {
+    /// Panels over `layout` and `st`, nothing hidden, placed or faded, no focus, the editor off.
+    fn new(
+        m: &'a Modern,
+        ctx: &'a Context,
+        gu: Option<&'a GameUi>,
+        layout: &'a mut Layout,
+        st: &'a mut PanelState,
+    ) -> Self {
+        Panels {
+            m,
+            ctx,
+            gu,
+            layout,
+            vis: Default::default(),
+            changed: &mut st.changed,
+            chat_font: &mut st.chat_font,
+            battle_in_all: &mut st.battle_in_all,
+            condense: &mut st.condense,
+            chat_hidden: &mut st.chat_hidden,
+            folded: &mut st.folded,
+            scan_kinds: &mut st.scan_kinds,
+            this: Default::default(),
+            rooms: Default::default(),
+            retail: Default::default(),
+            focus: None,
+            hidden: Vec::new(),
+            placed: Default::default(),
+            opacity: Default::default(),
+            editing: false,
+            fixed: Default::default(),
+            edges: Default::default(),
+        }
+    }
+
     fn look(&self) -> Look<'a> {
         Look { m: self.m, ctx: self.ctx, gu: self.gu }
     }
@@ -1248,7 +1328,10 @@ impl<'a> Panels<'a> {
         let anim = self.m.theme.look.anim;
         let (now, pass) = (self.m.now.get(), self.ctx.cumulative_pass_nr());
         let mut a = self.m.appear.borrow_mut();
-        let e = a.entry(id.to_string()).or_insert((now, pass));
+        if !a.contains_key(id) {
+            a.insert(id.to_string(), (now, pass));
+        }
+        let Some(e) = a.get_mut(id) else { return 1.0 };
         if e.1 + 1 < pass {
             e.0 = now;
         }
@@ -1327,11 +1410,17 @@ impl<'a> Panels<'a> {
 
     /// A panel's top left for its height `h`: held to the panel it is anchored to, else from its place.
     fn resolve(&self, id: &str, place: &Place, h: f32) -> Pos2 {
+        let w = self.m.rects.borrow().get(id).map_or(0.0, |r| r.width());
+        self.resolve_sized(id, place, vec2(w, h))
+    }
+
+    /// `resolve` for a panel `size` big (its width counts when held by a point right of its left, or from the right).
+    fn resolve_sized(&self, id: &str, place: &Place, size: Vec2) -> Pos2 {
+        let (w, h) = (size.x, size.y);
         if let Some(a) = &place.anchor
             && let Some(t) = self.target(&a.to, 0)
         {
-            let w = self.m.rects.borrow().get(id).map_or(0.0, |r| r.width());
-            return anchored(a, t, vec2(w, h));
+            return anchored(a, t, size);
         }
         let s = self.ctx.content_rect();
         // A bottom-placed panel's bottom on a whole pixel (its height changing must not move it).
@@ -1341,10 +1430,9 @@ impl<'a> Panels<'a> {
         if place.x >= 0.0 {
             return pos2(s.width() * place.x, y);
         }
-        // From the right edge (its width as last drawn), and left of the command column there while it is open, as
-        // retail's minimap keeps left of the windows at the edge.
+        // From the right edge, and left of the command column there while it is open, as retail's minimap keeps left of
+        // the windows at the edge.
         let rects = self.m.rects.borrow();
-        let w = rects.get(id).map_or(0.0, |r| r.width());
         let mut right = s.width() * (1.0 + place.x);
         if !COLUMN.contains(&id) {
             for r in COLUMN.iter().filter_map(|c| self.this.get(*c).or(rects.get(*c))) {
@@ -1440,6 +1528,16 @@ impl<'a> Panels<'a> {
         self.members(host).into_iter().filter(on).collect()
     }
 
+    /// The tabs `host`'s group shows: every member in the editor, else those drawn last frame or this one.
+    fn group_tabs(&self, host: &str) -> Vec<String> {
+        if self.editing { self.members(host) } else { self.present(host) }
+    }
+
+    /// Whether `id` shows as a tab: in a group with another member shown (a lone one keeps its heading).
+    fn tabbed(&self, id: &str) -> bool {
+        self.host(id).is_some_and(|h| self.group_tabs(&h).len() > 1)
+    }
+
     /// Whether `id` (alone, or a tab group's host) may be held by a screen edge: it and every member on screen are edge
     /// windows.
     fn edge_capable(&self, id: &str) -> bool {
@@ -1511,11 +1609,7 @@ impl<'a> Panels<'a> {
         }
         let key = host.clone().unwrap_or_else(|| id.to_string());
         let key = key.as_str();
-        let tabs: Vec<String> = match &host {
-            Some(hst) if self.editing => self.members(hst),
-            Some(hst) => self.present(hst),
-            None => Vec::new(),
-        };
+        let tabs: Vec<String> = host.as_deref().map(|h| self.group_tabs(h)).unwrap_or_default();
         let opened = self.opened(id);
         let vis = vis * opened;
         let (m, ctx) = (self.m, self.ctx);
@@ -1711,30 +1805,28 @@ impl<'a> Panels<'a> {
             // Dragged past the screen's edge, it is saved where it will show.
             r = Rect::from_min_size(on_screen(Rect::from_min_size(r.min, vec2(r.width(), h)), screen), r.size());
         }
-        // A panel placed by its bottom (on another, on the screen's bottom, or risen to fit) is placed by last frame's
-        // height, so the frame its contents grow or shrink (the item info moving to a longer or shorter item) it stood
-        // that much too low or too high, then jumped. It moves now by the height it was drawn at.
+        // A panel placed by its bottom or its right (on another, on the screen's bottom or right, or risen to fit) is
+        // placed by last frame's size, so the frame it grows or shrinks (the item info moving to a longer item, a tab of
+        // another width) it stood off by that much, then jumped. It moves now by the size it was drawn at.
+        let last_w = m.rects.borrow().get(key).map_or(0.0, |r| r.width());
         if at.is_none()
             && !exact
             && held.is_none()
             && m.dragging.borrow().as_deref() != Some(id)
-            && (r.height() - h).abs() > 0.5
+            && ((r.height() - h).abs() > 0.5 || (r.width() - last_w).abs() > 0.5)
         {
-            let top = |h: f32| {
-                let y = self.resolve(key, &place, h).y;
-                if o.height.is_none() && !BOTTOM.contains(&key) && h > 0.0 {
-                    y.min(screen.max.y - h).max(screen.min.y)
+            let corner = |size: Vec2| {
+                let p = self.resolve_sized(key, &place, size);
+                if o.height.is_none() && !BOTTOM.contains(&key) && size.y > 0.0 {
+                    pos2(p.x, p.y.min(screen.max.y - size.y).max(screen.min.y))
                 } else {
-                    y
+                    p
                 }
             };
-            let dy = top(r.height()) - top(h);
-            if dy.abs() > 0.01 {
-                ctx.transform_layer_shapes(
-                    shown.response.layer_id,
-                    egui::emath::TSTransform::from_translation(vec2(0.0, dy)),
-                );
-                r = r.translate(vec2(0.0, dy));
+            let d = corner(r.size()) - corner(vec2(last_w, h));
+            if d.length() > 0.01 {
+                ctx.transform_layer_shapes(shown.response.layer_id, egui::emath::TSTransform::from_translation(d));
+                r = r.translate(d);
             }
         }
         let showing = zoom * Rect::from_min_max(pos2(r.min.x, r.max.y - r.height() * fold), r.max);
@@ -2234,6 +2326,38 @@ mod panel_tests {
     use super::*;
     use crate::client::egui_pass;
 
+    /// A panel held by its right corner stands right the frame its width changes (a tab of another width).
+    #[test]
+    fn held_by_the_right_follows_its_width_at_once() {
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        layout.insert("a".into(), Place { x: 0.5, y: 0.3, ..Default::default() });
+        let held = Anchor { to: "a".into(), from: [1.0, 0.0], at: [1.0, 1.0], off: [0.0, 4.0] };
+        layout.insert("b".into(), Place { anchor: Some(held), ..Default::default() });
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        for (k, w) in [100.0, 100.0, 100.0, 300.0, 160.0].into_iter().enumerate() {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(k as f64 * 0.5), ..Default::default() };
+            egui_pass(&ctx, raw, |ui| {
+                m.new_frame();
+                let mut ps = PanelState::default();
+                let mut p = Panels::new(&m, ui.ctx(), None, &mut layout, &mut ps);
+                let a = p.panel("a", None, 240.0, |ui| {
+                    ui.label("a");
+                });
+                let b = p.panel("b", None, w, |ui| {
+                    ui.label("b");
+                });
+                if k > 0 {
+                    let (a, b) = (a.unwrap(), b.unwrap());
+                    assert!((b.max.x - a.max.x).abs() < 1.0, "frame {k}: {b:?} under {a:?}");
+                }
+                *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+            });
+        }
+    }
+
     /// An old save's dock reads as the anchor that puts the panel in the same place.
     #[test]
     fn docks_read_as_anchors() {
@@ -2277,31 +2401,9 @@ mod panel_tests {
             let mut out = HashMap::new();
             egui_pass(&ctx, raw, |ui| {
                 m.new_frame();
-                let (mut changed, mut chat_font) = (false, 14.0);
-                let mut p = Panels {
-                    m: &m,
-                    ctx: ui.ctx(),
-                    gu: None,
-                    layout,
-                    vis: Default::default(),
-                    changed: &mut changed,
-                    chat_font: &mut chat_font,
-                    battle_in_all: &mut true,
-                    condense: &mut true,
-                    chat_hidden: &mut Vec::new(),
-                    folded: &mut Default::default(),
-                    scan_kinds: &mut 7,
-                    this: Default::default(),
-                    rooms: Default::default(),
-                    retail: Default::default(),
-                    focus: None,
-                    hidden: Vec::new(),
-                    placed: Default::default(),
-                    opacity: Default::default(),
-                    editing,
-                    fixed: Default::default(),
-                    edges: Default::default(),
-                };
+                let mut ps = PanelState { chat_font: 14.0, ..Default::default() };
+                let mut p = Panels::new(&m, ui.ctx(), None, layout, &mut ps);
+                p.editing = editing;
                 topbar::draw(&mut p, &view);
                 extras::edge_sample(&mut p, "regime", "Training", true);
                 if editing {
@@ -2380,31 +2482,9 @@ mod panel_tests {
             let raw = egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
             let mut out = HashMap::new();
             egui_pass(&ctx, raw, |ui| {
-                let (mut changed, mut chat_font) = (false, 14.0);
-                let mut p = Panels {
-                    m: &m,
-                    ctx: ui.ctx(),
-                    gu: None,
-                    layout,
-                    vis: Default::default(),
-                    changed: &mut changed,
-                    chat_font: &mut chat_font,
-                    battle_in_all: &mut true,
-                    condense: &mut true,
-                    chat_hidden: &mut Vec::new(),
-                    folded: &mut Default::default(),
-                    scan_kinds: &mut 7,
-                    this: Default::default(),
-                    rooms: Default::default(),
-                    retail: Default::default(),
-                    focus: None,
-                    hidden: Vec::new(),
-                    placed: Default::default(),
-                    opacity: Default::default(),
-                    editing,
-                    fixed: Default::default(),
-                    edges: Default::default(),
-                };
+                let mut ps = PanelState { chat_font: 14.0, ..Default::default() };
+                let mut p = Panels::new(&m, ui.ctx(), None, layout, &mut ps);
+                p.editing = editing;
                 for id in ["cast", "countdown"] {
                     p.panel(id, None, 220.0, |ui| {
                         ui.label(id);
@@ -2492,31 +2572,9 @@ mod panel_tests {
             let raw = egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
             let mut out = HashMap::new();
             egui_pass(&ctx, raw, |ui| {
-                let (mut changed, mut chat_font) = (false, 14.0);
-                let mut p = Panels {
-                    m: &m,
-                    ctx: ui.ctx(),
-                    gu: None,
-                    layout,
-                    vis: Default::default(),
-                    changed: &mut changed,
-                    chat_font: &mut chat_font,
-                    battle_in_all: &mut true,
-                    condense: &mut true,
-                    chat_hidden: &mut Vec::new(),
-                    folded: &mut Default::default(),
-                    scan_kinds: &mut 7,
-                    this: Default::default(),
-                    rooms: Default::default(),
-                    retail: Default::default(),
-                    focus: None,
-                    hidden: Vec::new(),
-                    placed: Default::default(),
-                    opacity: Default::default(),
-                    editing,
-                    fixed: Default::default(),
-                    edges: Default::default(),
-                };
+                let mut ps = PanelState { chat_font: 14.0, ..Default::default() };
+                let mut p = Panels::new(&m, ui.ctx(), None, layout, &mut ps);
+                p.editing = editing;
                 extras::edge_window(&mut p, "timers_recasts", 200.0, false, false, "Recasts", |ui, _, _, _| {
                     ui.label("Berserk");
                     false
@@ -2621,31 +2679,9 @@ mod panel_tests {
             let mut out = HashMap::new();
             egui_pass(&ctx, raw, |ui| {
                 m.new_frame();
-                let (mut changed, mut chat_font) = (false, 14.0);
-                let mut p = Panels {
-                    m: &m,
-                    ctx: ui.ctx(),
-                    gu: None,
-                    layout,
-                    vis: Default::default(),
-                    changed: &mut changed,
-                    chat_font: &mut chat_font,
-                    battle_in_all: &mut true,
-                    condense: &mut true,
-                    chat_hidden: &mut Vec::new(),
-                    folded: &mut Default::default(),
-                    scan_kinds: &mut 7,
-                    this: Default::default(),
-                    rooms: Default::default(),
-                    retail: Default::default(),
-                    focus: None,
-                    hidden: Vec::new(),
-                    placed: Default::default(),
-                    opacity: Default::default(),
-                    editing,
-                    fixed: Default::default(),
-                    edges: Default::default(),
-                };
+                let mut ps = PanelState { chat_font: 14.0, ..Default::default() };
+                let mut p = Panels::new(&m, ui.ctx(), None, layout, &mut ps);
+                p.editing = editing;
                 for id in ["cast", "countdown"] {
                     p.panel(id, None, 220.0, |ui| {
                         ui.label(id);
@@ -2741,31 +2777,9 @@ mod panel_tests {
             let mut out = HashMap::new();
             egui_pass(&ctx, raw, |ui| {
                 m.new_frame();
-                let (mut changed, mut chat_font) = (false, 14.0);
-                let mut p = Panels {
-                    m: &m,
-                    ctx: ui.ctx(),
-                    gu: None,
-                    layout,
-                    vis: Default::default(),
-                    changed: &mut changed,
-                    chat_font: &mut chat_font,
-                    battle_in_all: &mut true,
-                    condense: &mut true,
-                    chat_hidden: &mut Vec::new(),
-                    folded: &mut Default::default(),
-                    scan_kinds: &mut 7,
-                    this: Default::default(),
-                    rooms: Default::default(),
-                    retail: Default::default(),
-                    focus: None,
-                    hidden: Vec::new(),
-                    placed: Default::default(),
-                    opacity: Default::default(),
-                    editing,
-                    fixed: Default::default(),
-                    edges: Default::default(),
-                };
+                let mut ps = PanelState { chat_font: 14.0, ..Default::default() };
+                let mut p = Panels::new(&m, ui.ctx(), None, layout, &mut ps);
+                p.editing = editing;
                 for (key, row) in [("timers_recasts", "Berserk"), ("timers_buffs", "Protect")] {
                     extras::edge_window(&mut p, key, 200.0, false, false, key, |ui, _, _, _| {
                         ui.label(row);
@@ -2896,31 +2910,9 @@ mod panel_tests {
                 m.follow_config_theme(ui.ctx(), "Neon", None);
                 assert!(m.theme.look.anim > 0.0);
                 let mut layout = Layout::new();
-                let (mut changed, mut chat_font) = (false, 14.0);
-                let p = Panels {
-                    m: &m,
-                    ctx: ui.ctx(),
-                    gu: None,
-                    layout: &mut layout,
-                    vis: Default::default(),
-                    changed: &mut changed,
-                    chat_font: &mut chat_font,
-                    battle_in_all: &mut true,
-                    condense: &mut true,
-                    chat_hidden: &mut Vec::new(),
-                    folded: &mut Default::default(),
-                    scan_kinds: &mut 7,
-                    this: Default::default(),
-                    rooms: Default::default(),
-                    retail: Default::default(),
-                    focus: Some("select"),
-                    hidden: Vec::new(),
-                    placed: Default::default(),
-                    opacity: Default::default(),
-                    editing: false,
-                    fixed: Default::default(),
-                    edges: Default::default(),
-                };
+                let mut ps = PanelState { chat_font: 14.0, ..Default::default() };
+                let mut p = Panels::new(&m, ui.ctx(), None, &mut layout, &mut ps);
+                p.focus = Some("select");
                 opened = p.opened("select");
             });
         }
@@ -2974,31 +2966,8 @@ mod panel_tests {
             ..Default::default()
         };
         egui_pass(&ctx, raw, |ui| {
-            let (mut changed, mut chat_font) = (false, 14.0);
-            let mut p = Panels {
-                m: &m,
-                ctx: ui.ctx(),
-                gu: None,
-                layout: &mut layout,
-                vis: Default::default(),
-                changed: &mut changed,
-                chat_font: &mut chat_font,
-                battle_in_all: &mut true,
-                condense: &mut true,
-                chat_hidden: &mut Vec::new(),
-                folded: &mut Default::default(),
-                scan_kinds: &mut 7,
-                this: Default::default(),
-                rooms: Default::default(),
-                retail: Default::default(),
-                focus: None,
-                hidden: Vec::new(),
-                placed: Default::default(),
-                opacity: Default::default(),
-                editing: false,
-                fixed: Default::default(),
-                edges: Default::default(),
-            };
+            let mut ps = PanelState { chat_font: 14.0, ..Default::default() };
+            let mut p = Panels::new(&m, ui.ctx(), None, &mut layout, &mut ps);
             assert_eq!(p.root("combat"), "chat");
             assert_eq!(p.root("chat"), "chat");
             assert!(p.rests_on("combat", "chat"));
@@ -3033,31 +3002,8 @@ mod panel_tests {
             let mut info = None;
             egui_pass(&ctx, raw, |ui| {
                 let ctx = ui.ctx();
-                let (mut changed, mut chat_font) = (false, 14.0);
-                let mut p = Panels {
-                    m: &m,
-                    ctx,
-                    gu: None,
-                    layout: &mut layout,
-                    vis: Default::default(),
-                    changed: &mut changed,
-                    chat_font: &mut chat_font,
-                    battle_in_all: &mut true,
-                    condense: &mut true,
-                    chat_hidden: &mut Vec::new(),
-                    folded: &mut Default::default(),
-                    scan_kinds: &mut 7,
-                    this: Default::default(),
-                    rooms: Default::default(),
-                    retail: Default::default(),
-                    focus: None,
-                    hidden: Vec::new(),
-                    placed: Default::default(),
-                    opacity: Default::default(),
-                    editing: false,
-                    fixed: Default::default(),
-                    edges: Default::default(),
-                };
+                let mut ps = PanelState { chat_font: 14.0, ..Default::default() };
+                let mut p = Panels::new(&m, ctx, None, &mut layout, &mut ps);
                 let combat = p.panel("combat", None, 200.0, |ui| {
                     ui.label("Attack");
                 });
@@ -3117,32 +3063,10 @@ mod panel_tests {
             };
             egui_pass(&ctx, raw, |ui| {
                 let ctx = ui.ctx();
-                let (mut changed, mut chat_font) = (false, 14.0);
                 let placed = placed.map(|p| HashMap::from([("focus".to_string(), p)])).unwrap_or_default();
-                let mut p = Panels {
-                    m: &m,
-                    ctx,
-                    gu: None,
-                    layout: &mut layout,
-                    vis: Default::default(),
-                    changed: &mut changed,
-                    chat_font: &mut chat_font,
-                    battle_in_all: &mut true,
-                    condense: &mut true,
-                    chat_hidden: &mut Vec::new(),
-                    folded: &mut Default::default(),
-                    scan_kinds: &mut 7,
-                    this: Default::default(),
-                    rooms: Default::default(),
-                    retail: Default::default(),
-                    focus: None,
-                    hidden: Vec::new(),
-                    placed,
-                    opacity: Default::default(),
-                    editing: false,
-                    fixed: Default::default(),
-                    edges: Default::default(),
-                };
+                let mut ps = PanelState { chat_font: 14.0, ..Default::default() };
+                let mut p = Panels::new(&m, ctx, None, &mut layout, &mut ps);
+                p.placed = placed;
                 seen.push(p.panel("focus", None, 200.0, |ui| {
                     ui.label("Focus");
                 }));

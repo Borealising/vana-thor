@@ -35,6 +35,8 @@ pub(super) fn draw(
     let host = &w.lua;
     let ppp = ctx.pixels_per_point();
     host.set_modern_scale(Some(ppp));
+    // The groups the editor outlines: none while the HUD is hidden.
+    m.hud_groups.borrow_mut().clear();
     if !host.hud_shown() {
         return;
     }
@@ -44,7 +46,6 @@ pub(super) fn draw(
     let pt = |v: f32| v / ppp;
     let mut rects = Vec::new();
     let mut groups = m.hud_groups.borrow_mut();
-    groups.clear();
     for (mod_id, e) in host.hud_elements() {
         if !e.top && matches!(e.kind, Kind::Text { font: Some(HudFace::Game), .. }) {
             continue;

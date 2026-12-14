@@ -93,7 +93,7 @@ fn timers_panel(p: &mut Panels, w: &mut World) {
         let folded = !w.timers.out || w.timers.folded & (1 << k) != 0;
         let title = if win.title.is_empty() { SECTIONS[k].to_string() } else { win.title.clone() };
         let heading = format!("{} ({n})", if win.heading.is_empty() { &title } else { &win.heading });
-        m.titles.borrow_mut().insert(key.to_string(), title.clone());
+        m.set_title(key, &title);
         let toggle = edge_window(p, key, WIDTH, true, folded, &title, |ui, side, fixed, body| {
             let toggle = flyout_header(ui, m, &heading, side).clicked();
             if !body {
@@ -228,7 +228,7 @@ fn mod_edges(p: &mut Panels, w: &mut World) {
         if win.dock != Some(dock) {
             clicks.push(super::modwin::Click::Docked(dock));
         }
-        m.titles.borrow_mut().insert(key.clone(), label.clone());
+        m.set_title(&key, &label);
         let toggle = edge_window_up(p, &key, width, win.resize, folded, &label, grow, |ui, side, fixed, body| {
             let heading = if win.heading.is_empty() { &label } else { &win.heading };
             let toggle = flyout_header(ui, m, heading, side).clicked();
@@ -758,15 +758,16 @@ fn as_panel(
         *p.changed = true;
     }
     let side = side_of(&super::Place { float: true, ..place.clone() }, screen, width);
-    // A tab of a group: its tab names it, so no heading, and it never folds. The group's size is its host's.
-    let host = p.host(key);
-    let folded = folded && host.is_none();
+    // A tab of a group: its tab names it, so no heading, and it never folds (alone on screen it keeps both). The
+    // group's size is its host's.
+    let (host, tabbed) = (p.host(key), p.tabbed(key));
+    let folded = folded && !tabbed;
     let sized = host.map_or(place.clone(), |h| p.place(&h));
     let width = if resize && sized.w > 0.0 { sized.w } else { width };
     let (resize, fixed) = (resize && !folded, resize && !folded && sized.h > 0.0);
     let mut toggle = false;
     m.as_panel.set(true);
-    m.as_tab.set(p.host(key).is_some());
+    m.as_tab.set(tabbed);
     let show = super::Show { size: vec2(width, 0.0), resizable: resize, ..Default::default() };
     p.show(key, show, |ui, room| {
         if !fixed {
@@ -1937,41 +1938,20 @@ mod tests {
             Place { x: 0.0, y: 0.24, w: 298.0, h: 195.0, tab: Some("timers_buffs".into()), ..Default::default() };
         layout.insert("timers_recasts".into(), recasts);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
-        let mut texts = Vec::new();
-        for k in 1..=6 {
+        let (mut texts, mut both) = (Vec::new(), Vec::new());
+        // Six frames with both drawn, then six with the buffs alone (no recasts running).
+        for k in 1..=12 {
             let raw = egui::RawInput { screen_rect: Some(screen), time: Some(k as f64 * 0.3), ..Default::default() };
             let mut out = ctx.run_ui(raw, |ui| {
                 m.follow_config_theme(ui.ctx(), "Neon", None);
                 m.new_frame();
-                let (mut changed, mut chat_font) = (false, 14.0);
-                let mut p = Panels {
-                    m: &m,
-                    ctx: ui.ctx(),
-                    gu: None,
-                    layout: &mut layout,
-                    vis: Default::default(),
-                    changed: &mut changed,
-                    chat_font: &mut chat_font,
-                    battle_in_all: &mut true,
-                    condense: &mut true,
-                    chat_hidden: &mut Vec::new(),
-                    folded: &mut Default::default(),
-                    scan_kinds: &mut 7,
-                    this: Default::default(),
-                    rooms: Default::default(),
-                    retail: Default::default(),
-                    focus: None,
-                    hidden: Vec::new(),
-                    placed: Default::default(),
-                    opacity: Default::default(),
-                    editing: false,
-                    fixed: Default::default(),
-                    edges: Default::default(),
-                };
+                let mut ps = PanelState { chat_font: 14.0, ..Default::default() };
+                let mut p = Panels::new(&m, ui.ctx(), None, &mut layout, &mut ps);
                 let mm: &Modern = p.m;
-                for key in ["timers_recasts", "timers_buffs"] {
+                let keys: &[&str] = if k <= 6 { &["timers_recasts", "timers_buffs"] } else { &["timers_buffs"] };
+                for key in keys {
                     // Folded: as a tab it shows all the same.
-                    edge_window(&mut p, key, 250.0, true, true, key, |ui, side, _, body| {
+                    edge_window(&mut p, key, 250.0, true, k <= 6, key, |ui, side, _, body| {
                         let t = flyout_header(ui, mm, "Buffs (14)", side).clicked();
                         if body {
                             ui.label("Nine");
@@ -1990,9 +1970,14 @@ mod tests {
                     _ => None,
                 })
                 .collect();
+            if k == 6 {
+                both = std::mem::take(&mut texts);
+            }
         }
-        let y = |s: &str| texts.iter().find(|t| t.0 == s).map(|t| t.1);
-        assert_eq!(y("Buffs (14)"), None, "{texts:?}");
-        assert!(y("Nine").unwrap() > y("Buffs").unwrap() + 20.0, "{texts:?}");
+        let y = |v: &Vec<(String, f32)>, s: &str| v.iter().find(|t| t.0 == s).map(|t| t.1);
+        assert_eq!(y(&both, "Buffs (14)"), None, "{both:?}");
+        assert!(y(&both, "Nine").unwrap() > y(&both, "Buffs").unwrap() + 20.0, "{both:?}");
+        // Alone it is no tab: its heading is back.
+        assert!(y(&texts, "Buffs (14)").is_some(), "{texts:?}");
     }
 }

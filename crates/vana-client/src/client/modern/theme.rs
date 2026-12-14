@@ -84,10 +84,46 @@ struct StyleFile {
     glow: Option<f32>,
     border: Option<f32>,
     anim: Option<f32>,
-    window: Option<u8>,
+    window: Option<i64>,
 }
 
 impl ThemeFile {
+    /// The file `name` with what it gets wrong left out, each with a warning: its base's value stands instead.
+    fn checked(mut self, name: &str) -> ThemeFile {
+        let warn = |what: &str, v: &dyn std::fmt::Debug, want: &str| log::warn!("theme {name}: {what} = {v:?}: {want}");
+        self.palette.retain(|k, v| {
+            let ok = hex(v).is_some();
+            if !ok {
+                warn(k, v, "not #rrggbb or #rrggbbaa");
+            }
+            ok
+        });
+        self.sizes.retain(|k, v| {
+            let ok = (6.0..=64.0).contains(v);
+            if !ok {
+                warn(k, v, "not 6 .. 64");
+            }
+            ok
+        });
+        let st = &mut self.style;
+        let keep = |key: &str, v: &mut Option<String>, ok: &dyn Fn(&str) -> bool, want: &str| {
+            if v.as_deref().is_some_and(|x| !ok(x)) {
+                warn(key, v, want);
+                *v = None;
+            }
+        };
+        keep("style.frame", &mut st.frame, &|x| super::borders::Style::from_name(x).is_some(), "not a frame style");
+        keep("style.rows", &mut st.rows, &|x| super::rows::Style::from_name(x).is_some(), "not a row style");
+        let chrome = |x: &str| matches!(x, "pack" | "neon" | "retail");
+        keep("style.controls", &mut st.controls, &chrome, "not pack, neon or retail");
+        keep("style.gauges", &mut st.gauges, &chrome, "not pack, neon or retail");
+        if st.window.is_some_and(|w| !(1..=8).contains(&w)) {
+            warn("style.window", &st.window, "not 1 .. 8");
+            st.window = None;
+        }
+        self
+    }
+
     /// `self` over `base`. Paths (fonts, sprites) are already resolved against the folder of the theme that named them.
     fn over(self, base: ThemeFile) -> ThemeFile {
         let mut out = base;
@@ -228,14 +264,22 @@ fn resolve(d: &Path, name: &str, depth: u8, files: &mut Vec<(PathBuf, Option<Sys
             }
         },
     };
-    let mut f: ThemeFile = toml::from_str(&text).unwrap_or_else(|e| {
-        log::error!("theme {name}: {e}");
-        ThemeFile::default()
-    });
+    let mut f: ThemeFile = toml::from_str(&text)
+        .unwrap_or_else(|e| {
+            log::error!("theme {name}: {e}");
+            ThemeFile::default()
+        })
+        .checked(name);
     if let Some(d) = &dir {
         let file = |v: &mut String| *v = d.join(&*v).to_string_lossy().into_owned();
         f.sprites.values_mut().for_each(file);
         f.fonts.values_mut().filter(|v| v.ends_with(".ttf") || v.ends_with(".otf")).for_each(file);
+        // Its PNGs and fonts are read with it: an edit to one reads the theme again too.
+        let fonts = f.fonts.values().filter(|v| v.ends_with(".ttf") || v.ends_with(".otf"));
+        for p in f.sprites.values().chain(fonts).map(PathBuf::from) {
+            let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+            files.push((p, t));
+        }
     }
     let is_root = builtin.is_some_and(|(n, _)| *n == ROOT);
     if is_root || depth > 8 {
@@ -599,6 +643,11 @@ impl Art {
         *self.themed.borrow_mut() = out;
     }
 
+    /// Whether a mod gave frame `name` (ui.skin.frame): it is drawn as that frame in every style.
+    pub fn frame_skinned(&self, name: &str) -> bool {
+        self.skin.borrow().1.contains_key(name)
+    }
+
     pub fn frame(&self, name: &str) -> Option<std::rc::Rc<Frame>> {
         if let Some(f) = self.skin.borrow().1.get(name) {
             return Some(f.clone());
@@ -832,8 +881,15 @@ mod tests {
             "base = \"Neon\"\n[palette]\ntext = \"#ff0000\"\n[sizes]\nui = 20\n[fonts]\ntitle = \"x.ttf\"\n",
         )
         .unwrap();
+        // What a file gets wrong is left out: the base's value stands.
+        std::fs::write(
+            dir.join("Bad.toml"),
+            "base = \"Neon\"\n[palette]\naccent = \"#zz\"\n[style]\nframe = \"wobbly\"\nwindow = -1\n",
+        )
+        .unwrap();
         assert!(names_in(&dir).contains(&"Mine".to_string()));
         let t = Theme::named_in(&dir, "mine");
+        let bad = Theme::named_in(&dir, "Bad");
         std::fs::remove_dir_all(&dir).ok();
         let neon = Theme::named("Neon");
         assert_eq!(t.name, "Mine");
@@ -843,6 +899,8 @@ mod tests {
         assert_eq!((t.ui, t.small), (20.0, 14.5));
         assert_eq!(t.fonts.get("title").map(String::as_str), Some(dir.join("Mine/x.ttf").to_str().unwrap()));
         assert!(t.stale());
+        assert_eq!(bad.name, "Bad");
+        assert_eq!((bad.color("accent"), bad.look), (neon.color("accent"), neon.look));
     }
 
     /// The game UI's copy of a sprite is its 2x atlas cell.
