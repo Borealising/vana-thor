@@ -1032,10 +1032,10 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
     if page.help {
         let help_layout = thor_logic::help_page(layout, bar.occlude);
         let card = thor_logic::help_frame(help_layout.body, help_layout.target, page.help_rows.max(1));
+        let close = thor_logic::help_close(card, layout.target);
+        let (bw, close_h) = (close[2], close[3]);
         let bh = layout.target.min(card[3]).max(1.0);
-        let bw = bh.min(card[2]);
-        let close_h = (bh * 0.85).min((card[3] - 4.0).max(1.0));
-        push(&mut out, Wid::Close, [(card[0] + card[2] - bw - 2.0).max(card[0]), card[1] + 2.0, bw, close_h]);
+        push(&mut out, Wid::Close, close);
         if page.help_pages > 1 {
             let by = (card[1] + card[3] - bh).max(card[1]);
             push(&mut out, Wid::Page(0), [card[0] + 4.0, by, bw, close_h]);

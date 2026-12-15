@@ -106,6 +106,9 @@ pub struct UiBatch {
     pub hands: Vec<(String, u16, [f32; 4])>,
     /// Quads pushed while set sample with the nearest filter (the companion map).
     sharp: bool,
+    /// `GameUi::plain_frame` rects this frame, so a test can see a companion sheet used the menu frame.
+    #[cfg(test)]
+    pub plain_frames: Vec<[f32; 4]>,
 }
 
 impl UiBatch {
@@ -135,6 +138,26 @@ impl UiBatch {
     /// The game font's text is drawn in the TrueType face (the modern skin, or a mod's switch).
     pub fn ttf_text(&self) -> bool {
         self.modern.is_some() || self.ttf
+    }
+
+    /// Untextured quads in draw order: the rect and the first vertex's colour. Tests read a popup fill.
+    #[cfg(test)]
+    pub fn solid_quads(&self) -> Vec<([f32; 4], [f32; 4])> {
+        let mut out = Vec::new();
+        for r in &self.runs {
+            if r.texture.is_some() {
+                continue;
+            }
+            let n = r.count as usize / 6;
+            let base = r.first as usize;
+            for i in 0..n {
+                let v = &self.vertices[base + i * 6];
+                let right = &self.vertices[base + i * 6 + 1];
+                let below = &self.vertices[base + i * 6 + 2];
+                out.push(([v.pos[0], v.pos[1], right.pos[0] - v.pos[0], below.pos[1] - v.pos[1]], v.color));
+            }
+        }
+        out
     }
 }
 

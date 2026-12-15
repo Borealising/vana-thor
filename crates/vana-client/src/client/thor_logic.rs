@@ -568,7 +568,7 @@ pub fn loot_card(layout: &ScreenLayout, pill: [f32; 4]) -> LootCard {
     let lw = layout.size[0] as f32;
     let margin = (14.0 * nav_factor(layout)).max(4.0);
     let gap = layout.gap.max(4.0);
-    // `paint_nav_shell` draws the shadow 3 units below the rect.
+    // A band under the card, so the window does not sit on the pill.
     let shadow = 4.0;
     let avail_w = (lw - margin * 2.0).max(16.0);
     let room_h = (pill[1] - shadow - gap).max(4.0);
@@ -825,6 +825,19 @@ pub fn nav_sheet(layout: &ScreenLayout, ids: &[u8], n: u8) -> SheetGeom {
         cells[i] = (ids[i], [cx, cy, cell_w, cell_h]);
     }
     SheetGeom { panel, close, cells, n: n as u8 }
+}
+
+/// The square X drawn in a sheet's close plate. Right-aligned in the plate and kept inside the card,
+/// so the mark is not clipped and a title on the left stays clear of it.
+pub fn sheet_x(card: [f32; 4], plate: [f32; 4]) -> [f32; 4] {
+    let side = plate[2].min(plate[3]).min(card[2]).min(card[3]).max(1.0);
+    let x = plate[0] + (plate[2] - side).max(0.0);
+    let y = plate[1] + ((plate[3] - side) * 0.5).max(0.0);
+    let x = x.clamp(card[0], (card[0] + card[2] - side).max(card[0]));
+    let y = y.clamp(card[1], (card[1] + card[3] - side).max(card[1]));
+    let x = x.clamp(plate[0], (plate[0] + plate[2] - side).max(plate[0]));
+    let y = y.clamp(plate[1], (plate[1] + plate[3] - side).max(plate[1]));
+    [x, y, side, side]
 }
 
 /// What a point on the bar or the sheet is. `None` is the page underneath.
@@ -2030,6 +2043,14 @@ pub fn help_frame(body: [f32; 4], target: f32, rows: usize) -> [f32; 4] {
     [x, y, fw, fh]
 }
 
+/// The item card's close plate. The pad focuses this rectangle, and a tap on it closes the card.
+pub fn help_close(card: [f32; 4], target: f32) -> [f32; 4] {
+    let bh = target.min(card[3]).max(1.0);
+    let bw = bh.min(card[2]);
+    let close_h = (bh * 0.85).min((card[3] - 4.0).max(1.0));
+    [(card[0] + card[2] - bw - 2.0).max(card[0]), card[1] + 2.0, bw, close_h]
+}
+
 pub fn to_layout(px: [f32; 2], screen: [u32; 2], layout: [u32; 2]) -> [f32; 2] {
     [px[0] * layout[0] as f32 / screen[0].max(1) as f32, px[1] * layout[1] as f32 / screen[1].max(1) as f32]
 }
@@ -2957,6 +2978,64 @@ mod tests {
         assert_eq!(route_back(clear, None), BackRoute::Game);
     }
 
+    /// Thor landscape, a tall panel, and a short wide panel.
+    fn screen_shapes() -> [([u32; 2], f32); 3] {
+        [([1240, 1080], 2.0), ([1080, 1920], 2.0), ([800, 480], 2.0)]
+    }
+
+    fn holds(outer: [f32; 4], inner: [f32; 4]) -> bool {
+        inner[0] >= outer[0] - 0.4
+            && inner[1] >= outer[1] - 0.4
+            && inner[0] + inner[2] <= outer[0] + outer[2] + 0.4
+            && inner[1] + inner[3] <= outer[1] + outer[3] + 0.4
+    }
+
+    fn title_box(card: [f32; 4], plate: [f32; 4], label: &str, drop: f32) -> [f32; 4] {
+        let x = card[0] + SHEET_RADIUS + 4.0;
+        let y = plate[1] + (plate[3] - 16.0).max(0.0) * 0.5 + drop;
+        [x, y, label_width(label), 16.0]
+    }
+
+    #[test]
+    fn the_x_sits_inside_the_card_and_clear_of_the_title() {
+        for (px, density) in screen_shapes() {
+            let l = screen_layout(px, density);
+            let tools = map_tools(&l);
+            let x = sheet_x(tools.card, tools.close);
+            assert!((x[2] - x[3]).abs() < 0.01, "square {x:?} {px:?}");
+            assert!(holds(tools.card, x), "X inside the tools card {x:?} {px:?}");
+            assert!(holds(tools.close, x), "X inside the close plate {x:?} {px:?}");
+            assert!(x[2] + 0.4 >= tools.close[2].min(tools.close[3]), "X fills the plate {x:?}");
+            assert!(!overlaps(x, title_box(tools.card, tools.close, "Map", 0.0)), "X covers Map {px:?}");
+
+            let shown = Shown { gm: true, time: true, progress: true, treasure: true, bestiary: true };
+            let (ids, n) = sheet_ids(shown, &[], 0);
+            let sheet = nav_sheet(&l, &ids, n);
+            let sx = sheet_x(sheet.panel, sheet.close);
+            assert!((sx[2] - sx[3]).abs() < 0.01, "square {sx:?}");
+            assert!(holds(sheet.panel, sx) && holds(sheet.close, sx), "More X {sx:?} {px:?}");
+            assert!(!overlaps(sx, title_box(sheet.panel, sheet.close, "All tabs", 4.0)), "X covers All tabs {px:?}");
+
+            let card = help_frame(l.body, l.target, 8);
+            let plate = help_close(card, l.target);
+            let bh = l.target.min(card[3]).max(1.0);
+            let bw = bh.min(card[2]);
+            let old = [
+                (card[0] + card[2] - bw - 2.0).max(card[0]),
+                card[1] + 2.0,
+                bw,
+                (bh * 0.85).min((card[3] - 4.0).max(1.0)),
+            ];
+            for i in 0..4 {
+                assert!((plate[i] - old[i]).abs() < 0.01, "close plate moved {plate:?} {old:?}");
+            }
+            let hx = sheet_x(card, plate);
+            assert!(holds(card, hx) && holds(plate, hx), "item X {hx:?} {px:?}");
+            let name = [card[0] + 51.0, card[1] + 4.0, label_width("Bronze Sword"), 16.0];
+            assert!(!overlaps(hx, name), "X covers the item name {hx:?} {name:?} {px:?}");
+        }
+    }
+
     fn inside_panel(r: [f32; 4], l: &ScreenLayout) -> bool {
         let (w, h) = (l.size[0] as f32, l.size[1] as f32);
         r[2] > 0.0 && r[3] > 0.0 && r[0] >= -0.6 && r[1] >= -0.6 && r[0] + r[2] <= w + 0.6 && r[1] + r[3] <= h + 0.6
@@ -3312,15 +3391,10 @@ mod tests {
                 if l.bottom[3] > 1.0 {
                     assert!(!overlaps(card, l.bottom), "item card covers the bottom bar");
                 }
+                let close = help_close(card, t);
+                assert!(inside_panel(close, &l), "close {close:?}");
                 let bh = t.min(card[3]).max(1.0);
                 let bw = bh.min(card[2]);
-                let close = [
-                    (card[0] + card[2] - bw - 2.0).max(card[0]),
-                    card[1] + 2.0,
-                    bw,
-                    (bh * 0.85).min((card[3] - 4.0).max(1.0)),
-                ];
-                assert!(inside_panel(close, &l), "close {close:?}");
                 let page = [card[0] + 4.0, (card[1] + card[3] - bh).max(card[1]), bw, close[3]];
                 assert!(inside_panel(page, &l), "page button {page:?}");
             }
