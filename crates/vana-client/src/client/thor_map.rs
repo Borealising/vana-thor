@@ -334,6 +334,10 @@ pub struct DotSeen {
     pub monster: bool,
     pub nm: bool,
     pub live: bool,
+    /// Claimed by us, our party, or someone else. Named ahead of an unclaimed kind.
+    pub claimed: bool,
+    /// Call for help. Named ahead of a claim.
+    pub aggro: bool,
 }
 
 /// One kind's label, on the nearest dot of that name.
@@ -344,8 +348,63 @@ pub struct KindSlot {
     pub at: [f32; 2],
 }
 
-/// The indices in `dots` to label: one per monster name, nearest dot of that name, at most `cap`, closest kinds first.
-/// `order` is scratch. NMs and empty names are skipped (`monster` is false for those).
+/// Whether this entity is one the minimap would put on the zone map.
+///
+/// `radar` is `radar::shown` (hidden, untargetable, invisible, radar-off, object, door, unlisted).
+/// The compass disk's range, height cutoff and job gate are not applied: the minimap includes every
+/// monster. A despawn, a hide the model test misses, another zone's NPC id, or a slot still waiting
+/// on a full update (`stale`) is not drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MobFacts {
+    pub radar: bool,
+    pub despawned: bool,
+    pub hidden: bool,
+    pub untargetable: bool,
+    pub stale: bool,
+    pub in_zone: bool,
+}
+
+/// True when the minimap would draw it: the compass's `shown` rules, still in this zone, and not a
+/// despawn, a hide, an untargetable, or a slot waiting on a full update.
+pub fn kept_on_map(f: MobFacts) -> bool {
+    f.radar && f.in_zone && !f.despawned && !f.hidden && !f.untargetable && !f.stale
+}
+
+/// An NPC id carries its zone in bits 12..23 (`thor_logic::npc_id`). Players do not. Any other
+/// top byte stays: we only drop an id we can read as another zone.
+pub fn id_in_zone(zone: u16, id: u32) -> bool {
+    if id >> 24 != 1 {
+        return true;
+    }
+    ((id >> 12) & 0xfff) as u16 == zone & 0xfff
+}
+
+/// Nameplate claim: us or our party, or someone else. `same_party` is the member check `mark_of` already makes
+/// (same party flags, not merely on the alliance list).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimTint {
+    None,
+    Party,
+    Other,
+}
+
+pub fn claim_tint(claim: u32, mine: u32, same_party: bool) -> ClaimTint {
+    if claim == 0 {
+        ClaimTint::None
+    } else if claim == mine || same_party {
+        ClaimTint::Party
+    } else {
+        ClaimTint::Other
+    }
+}
+
+/// Label rank: a call for help, then a claim, then everyone else. Distance breaks the tie.
+fn label_rank(d: &DotSeen) -> u8 {
+    if d.aggro { 0 } else if d.claimed { 1 } else { 2 }
+}
+
+/// The indices in `dots` to label: one per monster name, at most `cap`. A call for help is named first, then a
+/// claim, then the nearest kinds. `order` is scratch. NMs and empty names are skipped (`monster` is false for those).
 pub fn nearest_monsters(dots: &[DotSeen], cap: usize, order: &mut Vec<usize>, out: &mut Vec<usize>) {
     order.clear();
     for (i, d) in dots.iter().enumerate() {
@@ -353,7 +412,9 @@ pub fn nearest_monsters(dots: &[DotSeen], cap: usize, order: &mut Vec<usize>, ou
             order.push(i);
         }
     }
-    order.sort_by(|&a, &b| dots[a].dist.total_cmp(&dots[b].dist).then(a.cmp(&b)));
+    order.sort_by(|&a, &b| {
+        label_rank(&dots[a]).cmp(&label_rank(&dots[b])).then(dots[a].dist.total_cmp(&dots[b].dist)).then(a.cmp(&b))
+    });
     out.clear();
     for i in order.iter().copied() {
         let name = dots[i].name.as_str();
@@ -1345,6 +1406,8 @@ mod tests {
             monster: true,
             nm: false,
             live: true,
+            claimed: false,
+            aggro: false,
         }
     }
 
@@ -1666,5 +1729,131 @@ mod tests {
         assert!(!dir.join("z0104-habitat.txt.tmp").exists(), "the temp file is renamed away");
         assert_eq!(load_habitat(&dir, 104)[0].name, "Goblin");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn live_mob() -> MobFacts {
+        MobFacts { radar: true, despawned: false, hidden: false, untargetable: false, stale: false, in_zone: true }
+    }
+
+    /// 60 live monsters, then one despawned, one event-hidden, one other zone, one stale, one untargetable.
+    fn crowd() -> Vec<MobFacts> {
+        let mut v = vec![live_mob(); 60];
+        v.push(MobFacts { despawned: true, ..live_mob() });
+        v.push(MobFacts { hidden: true, ..live_mob() });
+        v.push(MobFacts { in_zone: false, ..live_mob() });
+        v.push(MobFacts { stale: true, ..live_mob() });
+        v.push(MobFacts { untargetable: true, radar: false, ..live_mob() });
+        v
+    }
+
+    #[test]
+    fn a_dense_crowd_keeps_every_live_dot_and_caps_labels() {
+        let facts = crowd();
+        let drawn: Vec<usize> = facts.iter().enumerate().filter(|(_, f)| kept_on_map(**f)).map(|(i, _)| i).collect();
+        assert_eq!(drawn.len(), 60, "every live monster is a dot, and the five that the game hides are not");
+        assert!(drawn.iter().all(|&i| i < 60), "despawned, hidden, other-zone, stale and untargetable stay off");
+
+        let mut dots = Vec::new();
+        for i in 0..60 {
+            let mut d = seen(&format!("Kind{i}"), i as f32);
+            d.id = i as u32;
+            dots.push(d);
+        }
+        dots[58].claimed = true;
+        dots[58].dist = 90.0;
+        dots[59].aggro = true;
+        dots[59].dist = 100.0;
+        let mut order = Vec::new();
+        let mut out = Vec::new();
+        nearest_monsters(&dots, KIND_CAP, &mut order, &mut out);
+        assert_eq!(out.len(), KIND_CAP, "names stay capped");
+        assert_eq!(dots[out[0]].name, "Kind59", "a call for help is named first");
+        assert_eq!(dots[out[1]].name, "Kind58", "a claim is named next");
+        assert!(!out.iter().any(|&i| dots[i].name == "Kind57"), "the farthest plain kind loses its slot");
+    }
+
+    #[test]
+    fn an_npc_id_from_another_zone_is_not_here() {
+        let here = super::super::thor_logic::npc_id(107, 0x17C);
+        let elsewhere = super::super::thor_logic::npc_id(100, 0x17C);
+        assert!(id_in_zone(107, here));
+        assert!(!id_in_zone(107, elsewhere));
+        assert!(id_in_zone(107, 0x0001_2345), "a player id has no zone nibble");
+    }
+
+    #[test]
+    fn claim_colours_follow_the_nameplate() {
+        assert_eq!(claim_tint(0, 5, false), ClaimTint::None);
+        assert_eq!(claim_tint(5, 5, false), ClaimTint::Party);
+        assert_eq!(claim_tint(9, 5, true), ClaimTint::Party);
+        assert_eq!(claim_tint(9, 5, false), ClaimTint::Other);
+    }
+
+    /// 60 dots in the picture, eight names inside it and off the tools button, on the three companion panels.
+    #[test]
+    fn a_crowd_stays_readable_on_companion_screens() {
+        let screens = [([1240u32, 1080], 2.5f32), ([1080, 1920], 3.0), ([800, 480], 2.0)];
+        for &(px, density) in &screens {
+            let layout = super::super::thor_logic::screen_layout(px, density);
+            let placed = super::super::thor_logic::map_layout(&layout);
+            let area = placed.map;
+            let touch = layout.scale * placed.tools[2].min(placed.tools[3]);
+            let need = super::super::thor_logic::mm_to_px(7.0, density);
+            assert!(touch + 0.6 >= need, "{px:?} tools {touch} need {need}");
+            let bar = super::super::thor_logic::nav_geom(&layout, &[0, 1, 2, 3, 4], 5, false, 0).pill;
+            let (top, left) = super::super::thor_logic::legend_gutters(area);
+            // Room for a name to the right of the last labelled dot, and clear of the tools corner.
+            let inner = [
+                area[0] + left[2] + 12.0,
+                area[1] + top[3] + 20.0,
+                (area[2] - left[2] - placed.tools[2] - 70.0).max(40.0),
+                (area[3] - top[3] - (bar[1] - area[1]).max(0.0).min(area[3] * 0.4) - 24.0).max(40.0),
+            ];
+            let mut centres = Vec::new();
+            for i in 0..60 {
+                let c = (i % 10) as f32;
+                let r = (i / 10) as f32;
+                let x = inner[0] + c * (inner[2] / 9.0);
+                let y = inner[1] + r * (inner[3] / 5.0);
+                assert!(
+                    x >= area[0] && x <= area[0] + area[2] && y >= area[1] && y <= area[1] + area[3],
+                    "{px:?} dot {x},{y} outside {area:?}"
+                );
+                centres.push((x, y));
+            }
+            let step = centres[1].0 - centres[0].0;
+            assert!(step > 4.0, "{px:?} dots sit on top of each other ({step})");
+            // Names down the left, a row apart, so eight of them can sit when the picture is tall enough.
+            let gap = (inner[3] / KIND_CAP as f32).max(NM_ROW);
+            let labels: Vec<(f32, f32, f32, f32)> =
+                (0..KIND_CAP).map(|i| (inner[0] + 8.0, inner[1] + i as f32 * gap, i as f32, 48.0)).collect();
+            let mut occupied = super::super::thor_logic::map_label_blocks(&placed, bar);
+            let at = super::super::thor_logic::place_labels_into(
+                &labels,
+                NM_ROW,
+                &mut occupied,
+                area,
+                Some(super::super::thor_logic::KIND_LABEL_HOME),
+            );
+            let named = at.iter().filter(|p| p.is_some()).count();
+            let want = if area[3] >= 280.0 { KIND_CAP } else { 1 };
+            assert!(named >= want && named <= KIND_CAP, "{px:?} names {named}, area {area:?}");
+            let tools = placed.tools;
+            for spot in at.into_iter().flatten() {
+                let r = [spot.0, spot.1, 48.0, NM_ROW];
+                assert!(
+                    r[0] >= area[0] - 0.5
+                        && r[1] >= area[1] - 0.5
+                        && r[0] + r[2] <= area[0] + area[2] + 0.5
+                        && r[1] + r[3] <= area[1] + area[3] + 0.5,
+                    "{px:?} label {r:?} outside {area:?}"
+                );
+                let overlap = r[0] < tools[0] + tools[2]
+                    && tools[0] < r[0] + r[2]
+                    && r[1] < tools[1] + tools[3]
+                    && tools[1] < r[1] + r[3];
+                assert!(!overlap, "{px:?} a name covers the tools button");
+            }
+        }
     }
 }

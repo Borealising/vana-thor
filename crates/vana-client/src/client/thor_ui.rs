@@ -8341,13 +8341,15 @@ impl Model {
             let dist = (d.x - map.pos.0).hypot(d.z - map.pos.1);
             let monster = matches!(d.kind, Mark::Mob | Mark::Ours | Mark::Other | Mark::Aggro);
             let nm = d.nm.is_some();
+            let claimed = matches!(d.kind, Mark::Ours | Mark::Other);
+            let aggro = d.kind == Mark::Aggro;
             let tint = (monster && !nm && !name.is_empty()).then(|| super::thor_map::dot_rgba(name));
             if d.scan {
                 draw_scan_mark(gu, at);
             } else {
                 draw_mark(gu, at, d.kind, d.target, nm, tint);
             }
-            self.note_seen(d.id, name, dist, at, d.x, d.z, monster, nm);
+            self.note_seen(d.id, name, dist, at, d.x, d.z, monster, nm, claimed, aggro);
             if self.show_names
                 && let Some(nm_name) = d.nm
             {
@@ -8426,7 +8428,19 @@ impl Model {
     }
 
     /// Keeps the name string for a dot that is still on screen. A new id allocates once.
-    fn note_seen(&mut self, id: u32, name: &str, dist: f32, at: [f32; 2], x: f32, z: f32, monster: bool, nm: bool) {
+    fn note_seen(
+        &mut self,
+        id: u32,
+        name: &str,
+        dist: f32,
+        at: [f32; 2],
+        x: f32,
+        z: f32,
+        monster: bool,
+        nm: bool,
+        claimed: bool,
+        aggro: bool,
+    ) {
         if name.is_empty() {
             return;
         }
@@ -8439,6 +8453,8 @@ impl Model {
             s.x = x;
             s.z = z;
             s.monster = monster;
+            s.claimed = claimed;
+            s.aggro = aggro;
             if s.name != name {
                 s.name = name.to_string();
             }
@@ -8457,6 +8473,8 @@ impl Model {
             monster,
             nm,
             live: true,
+            claimed,
+            aggro,
         });
     }
 
@@ -13071,6 +13089,8 @@ mod tests {
             monster: true,
             nm: false,
             live: true,
+            claimed: false,
+            aggro: false,
         });
         m.zone_kinds.push(super::ZoneKind { name: "Goblin".into(), nm: false, x: 1.0, z: 2.0 });
         m.map_note = "Goblin is on Wide Scan.".into();
@@ -13114,6 +13134,8 @@ mod tests {
             monster: true,
             nm: false,
             live: true,
+            claimed: false,
+            aggro: false,
         });
         m.popup = Some(super::MapPopup {
             name: "Bee".into(),
@@ -13163,6 +13185,8 @@ mod tests {
             monster: true,
             nm: false,
             live: true,
+            claimed: false,
+            aggro: false,
         });
         m.record_habitats();
         assert!(m.habitats.iter().any(|k| k.name == "Goblin"), "the shade toggle does not stop recording");
@@ -15855,6 +15879,8 @@ mod tests {
             monster: true,
             nm: false,
             live: true,
+            claimed: false,
+            aggro: false,
         });
         m.guide = Some((9.0, 8.0));
         m.map_area = [0.0, 0.0, sl.size[0] as f32, sl.size[1] as f32];

@@ -864,11 +864,14 @@ fn hash_map(
         h = mix(h, m.id as u64 ^ (m.flags as u64) << 32 ^ (m.zone as u64) << 48 ^ (m.away as u64) << 40);
     }
     let Some(region) = region else { return h };
-    let Some(half) = map_halves(span, region, screen, density) else { return h };
-    // XOR so a spawn outside the window cannot reshuffle the hash.
+    // No picture, no dots. The window no longer decides which entities count: a pan has to see one
+    // that was outside the zoom.
+    if map_halves(span, region, screen, density).is_none() {
+        return h;
+    }
     let mut acc = 0u64;
     for (id, e) in &w.entities {
-        if *id == w.my_id || !super::radar::shown(e) || !in_view(w, e, half) {
+        if *id == w.my_id || !map_keeps(w, id, e) {
             continue;
         }
         let mut eh = mix(0, *id as u64);
@@ -1267,9 +1270,18 @@ fn map_halves(span: f32, region: super::map::Region, screen: [u32; 2], density: 
     Some((half_w, half_h))
 }
 
+/// The minimap's rules for one entity (`thor_map::kept_on_map`): shown, this zone, not despawned, hidden,
+/// untargetable or waiting on a full update. The zoom window is not part of it.
 #[cfg(target_os = "android")]
-fn in_view(w: &super::World, e: &super::Entity, half: (f32, f32)) -> bool {
-    (e.pos.x - w.pos.x).abs() <= half.0 && (e.pos.z - w.pos.z).abs() <= half.1
+fn map_keeps(w: &super::World, id: u32, e: &super::Entity) -> bool {
+    super::thor_map::kept_on_map(super::thor_map::MobFacts {
+        radar: super::radar::shown(e),
+        despawned: e.despawned,
+        hidden: super::event::hides(w, id),
+        untargetable: e.untargetable || e.radar_off,
+        stale: e.awaiting_full,
+        in_zone: super::thor_map::id_in_zone(w.pos_zone, id),
+    })
 }
 
 /// Retail name colours, as distinct shapes: party cyan, alliance blue, other players white, NPCs green,
@@ -1284,12 +1296,10 @@ fn mark_of(w: &super::World, id: u32, e: &super::Entity) -> super::thor_ui::Mark
     let monster = e.flags & 1 != 0 || e.mob;
     if monster && e.claim != 0 {
         let own = w.party.own_flags & 3;
-        if e.claim == w.my_id {
-            return Mark::Ours;
-        }
-        return match w.party.members().find(|m| m.id == e.claim) {
-            Some(m) if m.flags & 3 == own => Mark::Ours,
-            _ => Mark::Other,
+        let same = w.party.members().any(|m| m.id == e.claim && m.flags & 3 == own);
+        return match super::thor_map::claim_tint(e.claim, w.my_id, same) {
+            super::thor_map::ClaimTint::Other => Mark::Other,
+            _ => Mark::Ours,
         };
     }
     if id >> 24 == 0 {
@@ -1314,10 +1324,11 @@ fn dots_for(phase: &Phase, view: &View, span: f32, screen: [u32; 2], density: f3
     let Some(half) = map_halves(span, region, screen, density) else { return Vec::new() };
     let mut dots = Vec::new();
     // The live entity wins over its scan spot, wherever it is now and whether or not it is drawn; one seen since the
-    // scan (a despawned corpse) keeps it off too.
+    // scan (a despawned corpse) keeps it off too. Live dots are every entity the minimap would show in this zone,
+    // not only those inside the zoom window: the picture clips them, and a pan can bring one on.
     let live = scan_hidden(w.entities.keys(), &w.scan.seen);
     for (id, e) in &w.entities {
-        if *id == w.my_id || !super::radar::shown(e) || !in_view(w, e, half) {
+        if *id == w.my_id || !map_keeps(w, id, e) {
             continue;
         }
         let dot = dot_of(*id, e.pos.x, e.pos.z, mark_of(w, *id, e), w.target == Some(*id));
