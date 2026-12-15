@@ -73,7 +73,9 @@ pub struct Settings {
     pub companion_window: bool,
     /// The row was changed this visit. A store writes the switch only then, so closing the window (off for this
     /// run) is not saved by leaving Settings untouched. Once set, every later change in the visit is written,
-    /// including turning the saved option off while the window is already closed for this run.
+    /// including turning the saved option off while the window is already closed for this run. Closing the
+    /// window with its X clears this ([`Self::note_companion_closed`]), so a later change of another row does
+    /// not open the window again.
     pub companion_touched: bool,
     /// The companion's GM tab (config `thor_gm_tab`). Off by default.
     pub thor_gm_tab: bool,
@@ -233,6 +235,11 @@ impl Settings {
             ambient_volume: c.ambient_volume.min(100),
             interface_volume: c.interface_volume.min(100),
         }
+    }
+
+    /// The companion window was closed with its X. This visit must not open it again until the row changes.
+    pub fn note_companion_closed(&mut self) {
+        self.companion_touched = false;
     }
 
     pub fn store(&self, c: &mut Config) {
@@ -4748,6 +4755,25 @@ mod tests {
         ui.item_set("Companion window", 1, true);
         ui.s.store(&mut c);
         assert!(!c.companion_window && !c.companion_suppressed);
+    }
+
+    /// The window's X while Settings stays open must stick. Changing another row afterwards does not clear the close.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn closing_the_companion_with_its_x_does_not_reopen_on_another_change() {
+        let mut c = Config::default();
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        ui.item_set("Companion window", 0, true);
+        ui.s.store(&mut c);
+        assert!(c.companion_window && !c.companion_suppressed);
+        // The X: off for this run, and this visit no longer rewrites that.
+        c.companion_suppressed = true;
+        ui.s.note_companion_closed();
+        ui.s.second_screen = !ui.s.second_screen;
+        ui.s.store(&mut c);
+        assert!(c.companion_suppressed, "another row must not open the window again");
+        assert!(c.companion_window, "the saved switch stays on");
+        assert_eq!(c.second_screen, ui.s.second_screen);
     }
 
     /// DAT Packs: ON / OFF mark a pack; Move carries it with Up / Down, Enter places it, Escape puts the order back.

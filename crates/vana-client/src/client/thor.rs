@@ -1610,7 +1610,10 @@ fn on_resized(width: i32, height: i32, density: f32) {
     }
     if width > 0 && height > 0 {
         let (next_w, next_h) = (width as u32, height as u32);
-        if g.width != next_w || g.height != next_h {
+        // A DPI change can keep the same physical size. The idle gap would otherwise hold the old density
+        // for up to 200 ms, so a new density wakes and repaints at once, the same as a new size.
+        let density_changed = density > 0.0 && g.density != density;
+        if g.width != next_w || g.height != next_h || density_changed {
             g.hot_until = Some(Instant::now() + Duration::from_millis(400));
             g.retry_at = None;
             if let Some(view) = g.view.as_mut() {
@@ -2200,6 +2203,8 @@ fn push_ime(_: super::thor_ui::ImeCmd) {}
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     #[test]
@@ -2240,6 +2245,39 @@ mod tests {
         assert_eq!(zoom_span(48.0, 1.0), 48.0);
         assert_eq!(zoom_span(512.0, -1.0), 512.0);
         assert!((zoom_span(192.0, 0.0) - 192.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_dpi_change_at_the_same_size_wakes_the_companion() {
+        let saved = {
+            let g = shared();
+            (g.width, g.height, g.density, g.hot_until)
+        };
+        on_resized(900, 500, 1.0);
+        {
+            let mut g = shared();
+            g.hot_until = None;
+            g.retry_at = Some(Instant::now() + Duration::from_secs(10));
+        }
+        on_resized(900, 500, 1.0);
+        {
+            let g = shared();
+            assert!(g.hot_until.is_none(), "the same size and density stays idle");
+            assert!(g.retry_at.is_some());
+            assert!(g.view.as_ref().is_none_or(|v| v.presented.is_none()));
+        }
+        on_resized(900, 500, 2.0);
+        {
+            let g = shared();
+            assert!(g.hot_until.is_some(), "a dpi change wakes at once");
+            assert!(g.retry_at.is_none());
+            assert_eq!((g.width, g.height), (900, 500));
+            assert_eq!(g.density, 2.0);
+            // No surface in this test, so presented is already absent. The wake branch clears it when a view exists.
+            assert!(g.view.as_ref().is_none_or(|v| v.presented.is_none()));
+        }
+        on_resized(saved.0 as i32, saved.1 as i32, saved.2);
+        shared().hot_until = saved.3;
     }
 
     #[test]

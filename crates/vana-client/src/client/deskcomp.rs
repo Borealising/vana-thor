@@ -73,7 +73,10 @@ fn fit(want_w: u32, want_h: u32, mon: PxBox) -> (u32, u32) {
 fn clamp_inside(r: PxBox, mon: PxBox) -> PxBox {
     let (w, h) = fit(r.w, r.h, mon);
     let max_x = right(mon).saturating_sub(w as i32);
-    let max_y = bottom(mon).saturating_sub(h as i32);
+    // The origin is the outer top and `h` is the inner height. Leave CHROME_H under the inner area for the
+    // title bar, frame and taskbar. A window already as tall as the monitor minus that chrome has to sit at
+    // the top; otherwise a game that is not at y = 0 pushes the bottom off a 1080p screen.
+    let max_y = bottom(mon).saturating_sub(h as i32).saturating_sub(CHROME_H as i32);
     PxBox { x: r.x.clamp(mon.x, max_x.max(mon.x)), y: r.y.clamp(mon.y, max_y.max(mon.y)), w, h }
 }
 
@@ -217,8 +220,9 @@ mod tests {
         // 540 px to the right and 100 to the left: 1240 fits in neither, so it opens over the game.
         assert!(r.x < game.x + game.w as i32 && right(game) > r.x);
         // The width fits. The height leaves the title bar and the taskbar on the screen.
+        // game.y is 100: the chrome is reserved under the inner area, so the outer top is pulled up.
         assert_eq!((r.w, r.h), (DEFAULT_W, m.h - CHROME_H));
-        assert!(r.h + CHROME_H <= m.h);
+        assert!(i64::from(r.y) + i64::from(r.h) + i64::from(CHROME_H) <= i64::from(bottom(m)));
         assert!(fully_inside(r, m));
         // A short monitor shrinks the window, and a game that fills the screen still stays on it.
         let small = mon(0, 0, 1024, 768);

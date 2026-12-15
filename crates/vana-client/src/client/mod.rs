@@ -24081,6 +24081,24 @@ impl App {
         self.companion = None;
         // Off for this run. The saved switch is left as it is, so the next launch opens the window again.
         self.cfg.companion_suppressed = true;
+        // Settings may still be open with the companion row touched. A later change of another row would
+        // otherwise clear this close and open the window again.
+        self.note_open_companion_closed();
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn note_open_companion_closed(&mut self) {
+        if let Some(s) = self.lobby_settings.as_mut() {
+            s.s.note_companion_closed();
+        }
+        if let Phase::World(w) = &mut self.phase {
+            if let Some(s) = w.settings.as_mut() {
+                s.s.note_companion_closed();
+            }
+            if let Some(m) = w.modmgr.as_mut() {
+                m.s.s.note_companion_closed();
+            }
+        }
     }
 
     #[cfg(not(target_os = "android"))]
