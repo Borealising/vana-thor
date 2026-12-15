@@ -218,7 +218,7 @@ pub struct PoolRowGeom {
 }
 
 /// `row` is the full row. `lead` is the icon and the gap before the name.
-/// Waiting rows keep two round bubbles at thumb size (`target`) on the right. The name uses what
+/// Waiting rows keep Lot and Pass at thumb size (`target`) on the right. The name uses what
 /// is left, and the caller runs `fit_label` on that width. Bubbles shrink only when a one-glyph
 /// name still will not fit beside them.
 pub fn pool_row(row: [f32; 4], target: f32, gap: f32, lead: f32, waiting: bool) -> PoolRowGeom {
@@ -921,6 +921,51 @@ mod tests {
                 assert!(!row_overlaps(geom.lot, *button), "Lot meets the bar on {px:?}");
                 assert!(!row_overlaps(geom.pass, *button), "Pass meets the bar on {px:?}");
             }
+        }
+    }
+
+    /// Lot and Pass stay a 7 mm target on the card and on a treasure row, clear of the icon and the name.
+    #[test]
+    fn menu_buttons_fit_three_screens() {
+        let screens = [([1240u32, 1080], 2.5), ([1080u32, 1920], 3.0), ([800u32, 480], 2.0)];
+        for (px, density) in screens {
+            let layout = thor_logic::screen_layout(px, density);
+            let need = thor_logic::mm_to_px(7.0, density);
+            let bar = thor_logic::nav_geom(&layout, &thor_logic::DEFAULT_NAV_PINS, 5, false, 0);
+            let card = thor_logic::loot_card(&layout, bar.pill);
+            let page = thor_logic::page_for(&layout, thor_logic::TREASURE_TAB, bar.occlude);
+            let chrome = pool_chrome(page.body, page.target, page.gap);
+            let list = chrome.list;
+            let row_h = (layout.target * 1.15).max(28.0).min(list[3].max(1.0));
+            let icon = (row_h * 0.72).min(layout.target);
+            let row = [list[0] + 2.0, list[1] + 4.0, (list[2] - 4.0).max(1.0), row_h];
+            let geom = pool_row(row, layout.target, layout.gap, icon + 8.0, true);
+            for (what, r) in
+                [("card Lot", card.lot), ("card Pass", card.pass), ("row Lot", geom.lot), ("row Pass", geom.pass)]
+            {
+                let (dw, dh) = (r[2] * layout.scale, r[3] * layout.scale);
+                assert!(dw + 0.6 >= need && dh + 0.6 >= need, "{what} under 7 mm on {px:?} @{density} {r:?}");
+                let stamp = super::super::game_ui::menu_button_stamp(r, false);
+                let down = super::super::game_ui::menu_button_stamp(r, true);
+                assert_ne!(stamp.tint, down.tint, "pressed tint");
+                assert!(stamp.arrow.is_none() && down.arrow.is_some(), "pressed arrow");
+                assert_eq!(stamp.slices, down.slices, "pressed does not move the bar");
+                let mut covered = 0.0;
+                for slice in stamp.slices {
+                    assert!(inside_row(slice, r), "{what} slice leaves the button {slice:?} {r:?}");
+                    covered += slice[2];
+                }
+                assert!((covered - r[2]).abs() < 0.6, "{what} slices do not fill the button");
+                assert!((stamp.slices[0][2] - stamp.slices[2][2]).abs() < 0.6, "{what} caps differ");
+                if r[2] > r[3] * 16.0 / 15.0 {
+                    assert!(stamp.slices[1][2] > stamp.slices[0][2], "{what} middle is not the stretched piece");
+                }
+            }
+            assert!(!overlaps(card.lot, card.name) && !overlaps(card.pass, card.name), "card name {px:?}");
+            assert!(!overlaps(card.lot, card.icon) && !overlaps(card.pass, card.icon), "card icon {px:?}");
+            assert!(!overlaps(card.lot, card.pass), "card buttons {px:?}");
+            assert!(!row_overlaps(geom.name, geom.lot) && !row_overlaps(geom.lot, geom.pass), "row {px:?}");
+            assert!(geom.name[2] + 0.6 >= thor_logic::GLYPH, "row name {px:?}");
         }
     }
 }

@@ -25,6 +25,42 @@ pub const WHITE: [u8; 4] = [0x80; 4];
 pub const YELLOW: [u8; 4] = [0x30, 0x78, 0x80, 0x80];
 pub const GREY: [u8; 4] = [0x58, 0x58, 0x58, 0x80];
 
+/// The action menu's command bar (`menu    keytops3` sprite 1, the Chat row). Cells 0 and 1 are the
+/// buttonto pieces, 48 and 40 texels by 15. FUN_101276a0 tints the highlighted row 0x80805020.
+const MENU_BAR_LIB: &str = "menu    keytops3";
+const MENU_BAR_SPRITE: usize = 1;
+const MENU_BAR_H: f32 = 15.0;
+/// Rounded end of that bar, in texels. The gradient between the ends is what stretches.
+const MENU_CAP: f32 = 8.0;
+/// (cell, texel x) for the left cap, the middle, and the right cap. The right cap is the last 8 of the 40-wide cell.
+const MENU_BAR_SRC: [(usize, f32); 3] = [(0, 0.0), (0, MENU_CAP), (1, 32.0)];
+/// Unselected label tint, and the highlighted one (FUN_101276a0).
+const MENU_IDLE: u32 = 0x8080_8080;
+const MENU_LIT: u32 = 0x8080_5020;
+
+/// What [`GameUi::draw_menu_button`] stamps for one rect. Pressed changes the tint and adds the cursor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MenuButtonStamp {
+    /// Colour of the additive bar.
+    pub tint: u32,
+    /// Selection cursor anchor while pressed. The pad's hand is drawn separately.
+    pub arrow: Option<[f32; 2]>,
+    /// Left cap, middle, right cap.
+    pub slices: [[f32; 4]; 3],
+}
+
+/// The command bar laid into `r`. The caps keep their shape; the middle takes the remaining width.
+pub fn menu_button_stamp(r: [f32; 4], pressed: bool) -> MenuButtonStamp {
+    let h = r[3].max(1.0);
+    let w = r[2].max(1.0);
+    let cap = (MENU_CAP * h / MENU_BAR_H).min(w * 0.5);
+    let mid = (w - cap * 2.0).max(0.0);
+    let slices = [[r[0], r[1], cap, h], [r[0] + cap, r[1], mid, h], [r[0] + w - cap, r[1], cap, h]];
+    // Same anchor as the pad hand: two pixels in, on the vertical middle.
+    let arrow = pressed.then_some([r[0] + 2.0, r[1] + h * 0.5]);
+    MenuButtonStamp { tint: if pressed { MENU_LIT } else { MENU_IDLE }, arrow, slices }
+}
+
 /// The modern window frame's corner in egui points (the pack's nine-slice, as the panels draw it).
 const MODERN_CORNER: f32 = 24.0;
 
@@ -2662,6 +2698,63 @@ impl GameUi {
             return mtext::width(s, Face::Bold, 13.0);
         }
         screens::label_width(s)
+    }
+
+    /// A command-menu button: the action menu's bar (`menu    keytops3` sprite 1, Chat), white text, and
+    /// the selection cursor while `pressed`. The bar is two buttonto cells, 48 and 40 wide by 15 tall.
+    /// Each end is an 8-pixel cap; only the gradient between them stretches.
+    pub fn draw_menu_button(&mut self, r: [f32; 4], label: &str, pressed: bool) {
+        if r[2] < 1.0 || r[3] < 1.0 {
+            return;
+        }
+        let stamp = menu_button_stamp(r, pressed);
+        // The windows bake a dark copy of the bar at (+2, +2). Kept to one layout unit so it stays
+        // in the gap between two buttons.
+        let shift = (2.0 * r[3] / MENU_BAR_H).min(1.0);
+        for (i, dest) in stamp.slices.iter().enumerate() {
+            if dest[2] < 0.5 {
+                continue;
+            }
+            let (cell, src_x) = MENU_BAR_SRC[i];
+            self.bar_slice(cell, src_x, dest[0] + shift, dest[1] + shift, dest[2], dest[3], 0x8001_0101, 0x44);
+            self.bar_slice(cell, src_x, dest[0], dest[1], dest[2], dest[3], stamp.tint, 0);
+        }
+        let room = (r[2] - 6.0).max(1.0);
+        let tw = self.text_width(label);
+        let scale = if tw > room && tw > 1.0 { (room / tw).clamp(0.45, 1.0) } else { 1.0 };
+        let y = r[1] + (r[3] - 16.0 * scale) * 0.5;
+        self.companion_text_scaled(label, r[0] + r[2] * 0.5, y, 1, WHITE, scale);
+        if let Some([x, y]) = stamp.arrow {
+            self.cursor(x, y);
+        }
+    }
+
+    /// One slice of the command bar. `src_x` is inside the cell; the sample is [`MENU_CAP`] texels wide.
+    fn bar_slice(&mut self, cell_i: usize, src_x: f32, x: f32, y: f32, dw: f32, dh: f32, tint: u32, blend: u32) {
+        let Some(mut cell) = self
+            .data
+            .lobby
+            .lib(MENU_BAR_LIB)
+            .and_then(|l| l.sprites.get(MENU_BAR_SPRITE))
+            .and_then(|s| s.cells.get(cell_i))
+            .cloned()
+        else {
+            return;
+        };
+        cell.uv[0] = cell.uv[0].saturating_add(src_x.round() as u16);
+        let src_w = MENU_CAP.max(1.0);
+        self.batch.push_cell_rect(
+            &self.data.lobby,
+            &cell,
+            x,
+            y,
+            src_w,
+            MENU_BAR_H,
+            dw / src_w,
+            dh.max(1.0) / MENU_BAR_H,
+            tint,
+            blend,
+        );
     }
 
     /// A sprite without its caption: the cells not taken from the font texture (a button's blank body).

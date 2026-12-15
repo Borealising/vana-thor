@@ -6805,16 +6805,7 @@ impl Model {
         if r[2] < 1.0 || r[3] < 1.0 {
             return;
         }
-        paint_pill(gu, r, NAVY);
-        paint_pill_rim(gu, r, GOLD, 1.5);
-        if self.press == Some(kind) {
-            paint_pill(gu, inset_rect(r, 3.0), [1.0, 0.92, 0.55, 0.28]);
-        }
-        let room = (r[2] - 6.0).max(1.0);
-        let tw = gu.text_width(label);
-        let scale = if tw > room && tw > 1.0 { (room / tw).clamp(0.45, 1.0) } else { 1.0 };
-        let y = r[1] + (r[3] - 16.0 * scale) * 0.5;
-        gu.companion_text_scaled(label, r[0] + r[2] * 0.5, y, 1, YELLOW, scale);
+        gu.draw_menu_button(r, label, self.press == Some(kind));
         self.hits.push((r, kind));
     }
 
@@ -15960,18 +15951,45 @@ mod tests {
     }
 
     #[test]
+    fn menu_buttons_on_lot_and_pass() {
+        let src = include_str!("thor_ui.rs");
+        let bubble = method_body(src, "fn paint_loot_bubble");
+        assert!(bubble.contains("draw_menu_button"), "the bubble does not use the command bar");
+        assert!(!bubble.contains("paint_pill"), "the bubble still paints a flat pill");
+        for name in ["fn paint_loot_card", "fn treasure_page"] {
+            assert!(
+                method_body(src, name).contains("paint_loot_bubble"),
+                "{name} does not draw Lot and Pass through the bubble"
+            );
+        }
+        let draw = include_str!("game_ui.rs");
+        let at = draw.find("fn draw_menu_button").expect("draw_menu_button");
+        let body = draw[at..].split("\n    fn ").next().unwrap();
+        assert!(body.contains("menu_button_stamp") && body.contains("bar_slice"), "the button does not use the stamp");
+        let slice = draw[draw.find("fn bar_slice").expect("bar_slice")..].split("\n    fn ").next().unwrap();
+        assert!(slice.contains("MENU_BAR_LIB"), "the slice is not the command-bar library");
+        let idle = super::super::game_ui::menu_button_stamp([10.0, 20.0, 48.0, 36.0], false);
+        let down = super::super::game_ui::menu_button_stamp([10.0, 20.0, 48.0, 36.0], true);
+        assert_eq!(idle.tint, 0x8080_8080, "idle tint");
+        assert_eq!(down.tint, 0x8080_5020, "pressed highlight");
+        assert_ne!(idle, down, "pressed state changes the stamp");
+        assert_eq!(down.arrow, Some([12.0, 38.0]));
+        // Wider than the native 88: the caps stay 8 texels tall-scaled, and the middle grows.
+        let wide = super::super::game_ui::menu_button_stamp([0.0, 0.0, 160.0, 30.0], false);
+        let cap = 8.0 * 30.0 / 15.0;
+        assert!((wide.slices[0][2] - cap).abs() < 0.05 && (wide.slices[2][2] - cap).abs() < 0.05);
+        assert!((wide.slices[1][2] - (160.0 - cap * 2.0)).abs() < 0.05, "the middle is the stretched piece");
+    }
+
+    #[test]
     fn popup_sheets_draw_the_ffxi_window() {
         assert!((0.90..=0.95).contains(&super::WINDOW_TOP[3]), "fill opacity");
         assert!((super::WINDOW_BOTTOM[3] - super::WINDOW_TOP[3]).abs() < 0.001);
         assert!((super::POPUP_SCRIM[3] - 0.40).abs() < 0.001, "scrim");
         let src = include_str!("thor_ui.rs");
-        for name in [
-            "fn draw_map_tools",
-            "fn draw_sheet",
-            "fn paint_rules_sheet",
-            "fn help_window",
-            "fn paint_beast_card",
-        ] {
+        for name in
+            ["fn draw_map_tools", "fn draw_sheet", "fn paint_rules_sheet", "fn help_window", "fn paint_beast_card"]
+        {
             let body = method_body(src, name);
             assert!(body.contains("draw_ffxi_window"), "{name} does not use the window");
             assert!(body.contains("draw_popup_scrim"), "{name} does not dim the page");
