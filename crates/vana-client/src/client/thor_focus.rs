@@ -106,11 +106,13 @@ pub enum Wid {
     Prompt(u8),
     /// That menu's Back, which cancels.
     PromptBack,
-    /// A survival-guide row. `sub` is 0 for the star and 1 for travel.
+    /// A Home Point or survival-guide row. `sub` is 0 for the star and 1 for travel.
     Guide(u16, u8),
+    /// A Warps group chip. 0 home points, 1 survival guides, 2 outpost warps, 3 telepoints, 4 waypoints.
+    Warp(u8),
     /// A Progress section, its filter, or a quest-bar button.
-    /// Sections are 0..4 and 6..7 (5 was Maps and opens Guides). 8 all, 9 missing,
-    /// 10 current, 11 missions, 12 completed, 13 back, 14 pin, 15 fold.
+    /// Sections are 1..4 and 6..7. 0 was Guides and 5 was Maps; both open Warps.
+    /// 8 all, 9 missing, 10 current, 11 missions, 12 completed, 13 back, 14 pin, 15 fold.
     Prog(u8),
     /// A Time tab departure filter. 0 all, 1 ferries, 2 airships, 3 manaclipper.
     Time(u8),
@@ -1001,6 +1003,32 @@ pub fn push_pool_row(out: &mut Vec<Widget>, slot: u8, body: [f32; 4], lot: [f32;
     push(out, Wid::RowBubble(slot, 1), pass);
 }
 
+/// Where the page stops for the pad: the loot card's top while that card is up, otherwise the nav pill.
+/// A button drawn under this line is clipped so it cannot sit inside the bar.
+pub(super) fn page_stop(layout: &ScreenLayout, page: &FocusIn) -> f32 {
+    let shown = thor_logic::Shown {
+        gm: page.gm_tab,
+        time: page.time_tab,
+        progress: page.progress_tab,
+        treasure: page.treasure_tab,
+        bestiary: page.bestiary_tab,
+    };
+    let (pins, pin_n) = thor_logic::visible_pins(&page.nav_pins, page.nav_n, shown);
+    let bar = thor_logic::nav_geom(layout, &pins, pin_n, page.nav_shrunk, page.tab);
+    let loot =
+        (page.loot_card && page.tab != thor_logic::TREASURE_TAB).then(|| thor_logic::loot_card(layout, bar.pill));
+    loot.map(|c| c.card[1]).unwrap_or(bar.pill[1])
+}
+
+/// Shorten `rect` so its bottom stays on or above `stop`. A rect that starts at the stop loses its height.
+pub(super) fn clip_above(rect: [f32; 4], stop: f32) -> [f32; 4] {
+    if rect[1] >= stop {
+        return [rect[0], rect[1], rect[2], 0.0];
+    }
+    let bottom = rect[1] + rect[3];
+    if bottom > stop { [rect[0], rect[1], rect[2], stop - rect[1]] } else { rect }
+}
+
 /// Focusable widgets for one page. Only what is on screen: a scrolled-away key is reached by the stick.
 #[cfg(test)]
 pub fn widgets(layout: &ScreenLayout, page: &FocusIn) -> Vec<Widget> {
@@ -1109,7 +1137,7 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         thor_logic::CROSSBAR_TAB => push(&mut out, Wid::List, page_layout.body),
         _ => {}
     }
-    let stop = loot.map(|c| c.card[1]).unwrap_or(bar.pill[1]);
+    let stop = page_stop(layout, page);
     for w in &mut out {
         let bottom = w.rect[1] + w.rect[3];
         if w.rect[1] >= stop {

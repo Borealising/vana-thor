@@ -4804,15 +4804,25 @@ fn key_live(w: &mut World, l: &mut Live, key: egui::Key) {
 /// Pick the survival-guide option the open menu already named. This is the Enter path for that
 /// row: the option's message index, then the choice closes. A guide the menu did not list is not sent.
 pub fn choose_guide(w: &mut World, id: u16) -> bool {
+    choose_point(w, super::thor_guides::KIND, id)
+}
+
+/// Pick the Home Point option the open menu already named. A point of another kind is not sent.
+pub fn choose_home(w: &mut World, id: u16) -> bool {
+    choose_point(w, super::thor_guides::KIND_HOME, id)
+}
+
+/// Send one option of the open menu, and only when that option is a teleport point of `kind`.
+fn choose_point(w: &mut World, kind: u16, id: u16) -> bool {
     let Some(mut l) = w.event.take() else { return false };
-    let ok = choose_guide_live(w, &mut l, id);
+    let ok = choose_point_live(w, &mut l, kind, id);
     w.event = Some(l);
     ok
 }
 
-fn choose_guide_live(w: &mut World, l: &mut Live, id: u16) -> bool {
+fn choose_point_live(w: &mut World, l: &mut Live, kind: u16, id: u16) -> bool {
     let mut found = None;
-    let open = each_open_guide(l, |pos, pid| {
+    let open = each_open_point(l, kind, |pos, pid| {
         if pid == id && found.is_none() {
             found = Some(pos);
         }
@@ -4825,9 +4835,9 @@ fn choose_guide_live(w: &mut World, l: &mut Live, id: u16) -> bool {
     true
 }
 
-/// Guides the open menu can send. The same checks as [`choose_guide`]: the choice is open, cinema
-/// mode is off, and the option is one of that menu's own points under 0x20.
-fn each_open_guide(l: &Live, mut f: impl FnMut(u32, u16)) -> bool {
+/// Points of `kind` the open menu can send. The choice is open, cinema mode is off, and the option
+/// is one of that menu's own points under 0x20. A home point menu does not offer a guide.
+fn each_open_point(l: &Live, kind: u16, mut f: impl FnMut(u32, u16)) -> bool {
     if l.st.place_on {
         return false;
     }
@@ -4839,8 +4849,8 @@ fn each_open_guide(l: &Live, mut f: impl FnMut(u32, u16)) -> bool {
         if pos >= 0x20 {
             continue;
         }
-        if let Some(&(kind, id)) = l.st.option_points.get(&pos) {
-            if kind == super::thor_guides::KIND {
+        if let Some(&(k, id)) = l.st.option_points.get(&pos) {
+            if k == kind {
                 f(pos, id);
             }
         }
@@ -4850,9 +4860,14 @@ fn each_open_guide(l: &Live, mut f: impl FnMut(u32, u16)) -> bool {
 
 /// `(option position, guide id)` for the menu [`choose_guide`] would accept. Empty when it would refuse.
 pub fn open_guides(w: &World) -> Vec<(u32, u16)> {
+    open_points(w, super::thor_guides::KIND)
+}
+
+/// `(option position, point id)` for the menu [`choose_point`] would accept for `kind`.
+pub fn open_points(w: &World, kind: u16) -> Vec<(u32, u16)> {
     let mut out = Vec::new();
     if let Some(l) = w.event.as_ref() {
-        let _ = each_open_guide(l, |pos, id| out.push((pos, id)));
+        let _ = each_open_point(l, kind, |pos, id| out.push((pos, id)));
     }
     out
 }
@@ -4860,13 +4875,18 @@ pub fn open_guides(w: &World) -> Vec<(u32, u16)> {
 /// The open-menu state, for the Progress dirty hash. No allocation. A closed choice, cinema mode,
 /// and an open menu hash apart, so the Go row leaves when the menu does.
 pub fn open_guides_key(w: &World) -> u64 {
+    open_points_key(w, super::thor_guides::KIND)
+}
+
+/// [`open_guides_key`] for one teleport kind. Home points and guides hash apart.
+pub fn open_points_key(w: &World, kind: u16) -> u64 {
     let Some(l) = w.event.as_ref() else { return 0 };
-    let mut h = 0u64;
-    let open = each_open_guide(l, |pos, id| {
+    let mut h = (kind as u64) << 48;
+    let open = each_open_point(l, kind, |pos, id| {
         h ^= (pos as u64).wrapping_mul(0x9E37) ^ (id as u64) << 8;
     });
     if !open {
-        return 1 ^ (l.st.place_on as u64) << 1 ^ (l.st.choice.is_some() as u64) << 2;
+        return 1 ^ (l.st.place_on as u64) << 1 ^ (l.st.choice.is_some() as u64) << 2 ^ (kind as u64) << 48;
     }
     8 ^ h
 }
