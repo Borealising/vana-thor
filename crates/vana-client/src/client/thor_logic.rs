@@ -599,8 +599,8 @@ pub fn loot_card(layout: &ScreenLayout, pill: [f32; 4]) -> LootCard {
     LootCard { card: [card_x, card_y, card_w, card_h], icon, name, lot, pass, inset }
 }
 
-/// Map, Chat, Party, Progress, Crossbar.
-pub const DEFAULT_NAV_PINS: [u8; 5] = [0, CHAT_TAB, 2, PROGRESS_TAB, CROSSBAR_TAB];
+/// Map, Chat, Party, Gear, Items. Progress and Crossbar stay in the More sheet.
+pub const DEFAULT_NAV_PINS: [u8; 5] = [0, CHAT_TAB, 2, 1, 3];
 
 /// Shown when a sixth pin is refused.
 pub const NAV_PIN_FULL: &str = "Five tabs are pinned";
@@ -4351,15 +4351,15 @@ mod tests {
         let on = Shown::with_gm(true);
         let mut pins = DEFAULT_NAV_PINS;
         let mut n = 5u8;
-        assert!(toggle_pin(&pins, n, 1, on).is_err(), "five pins, Gear is a sixth");
-        assert_eq!(sanitize_pins(&[0, 7, 2, 10, 13, 1]).1, 5, "a saved sixth is dropped");
+        assert!(toggle_pin(&pins, n, PROGRESS_TAB, on).is_err(), "five pins, Progress is a sixth");
+        assert_eq!(sanitize_pins(&[0, 7, 2, 1, 3, PROGRESS_TAB]).1, 5, "a saved sixth is dropped");
         (pins, n) = toggle_pin(&pins, n, CHAT_TAB, on).unwrap();
         assert_eq!(n, 4);
         assert!(!pins[..n as usize].contains(&CHAT_TAB));
-        (pins, n) = toggle_pin(&pins, n, 1, on).unwrap();
+        (pins, n) = toggle_pin(&pins, n, PROGRESS_TAB, on).unwrap();
         assert_eq!(n, 5);
-        assert_eq!(pins[4], 1);
-        assert!(toggle_pin(&pins, n, 3, on).is_err());
+        assert_eq!(pins[4], PROGRESS_TAB);
+        assert!(toggle_pin(&pins, n, CROSSBAR_TAB, on).is_err());
         let off = Shown::with_gm(false);
         let saved = [0u8, GM_TAB, CHAT_TAB, 2, PROGRESS_TAB];
         let (next, nn) = toggle_pin(&saved, 5, CROSSBAR_TAB, off).unwrap();
@@ -4374,6 +4374,33 @@ mod tests {
         }
         let (clean, cn) = sanitize_pins(&[0, 99, 0, 7, 2]);
         assert_eq!(&clean[..cn as usize], &[0, 7, 2]);
+    }
+
+    #[test]
+    fn default_bar_is_map_chat_party_gear_items() {
+        assert_eq!(DEFAULT_NAV_PINS, [0, CHAT_TAB, 2, 1, 3]);
+        assert_eq!(DEFAULT_NAV_PINS.map(tab_name), ["Map", "Chat", "Party", "Gear", "Items"]);
+        assert!(!DEFAULT_NAV_PINS.contains(&PROGRESS_TAB));
+        assert!(!DEFAULT_NAV_PINS.contains(&CROSSBAR_TAB));
+        let shown = Shown::with_gm(false);
+        let (ids, n) = sheet_ids(shown, &DEFAULT_NAV_PINS, 5);
+        assert!(ids[..n as usize].contains(&PROGRESS_TAB), "Progress stays in the More sheet");
+        assert!(ids[..n as usize].contains(&CROSSBAR_TAB), "Crossbar stays in the More sheet");
+        // Gear and Items have no hide setting. A bar of the default still draws all five.
+        let hidden = Shown { gm: false, time: false, progress: false, treasure: false, bestiary: false };
+        let (vis, vn) = visible_pins(&DEFAULT_NAV_PINS, 5, hidden);
+        assert_eq!(vn, 5);
+        assert_eq!(vis, DEFAULT_NAV_PINS);
+        // The short panel. Glyphs stay inside the slot, including when the scale drops toward the floor.
+        for density in [2.0_f32, 3.0] {
+            let layout = screen_layout([800, 480], density);
+            let bar = nav_geom(&layout, &DEFAULT_NAV_PINS, 5, false, 0);
+            assert_eq!(bar.pin_n, 5);
+            for (id, r) in bar.pins.iter().take(bar.pin_n as usize) {
+                let need = label_width(tab_name(*id)) * bar.label_scale;
+                assert!(need <= r[2] + 0.6, "{} is {need} wide in a {} slot at density {density}", tab_name(*id), r[2]);
+            }
+        }
     }
 
     #[test]

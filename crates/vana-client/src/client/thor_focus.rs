@@ -1648,15 +1648,12 @@ mod tests {
         assert!(!layout.menu);
         let ws = widgets(&layout, &FocusIn::default());
         let at = |id: Wid| ws.iter().position(|w| w.id == id).unwrap();
-        // Default pins: Map, Chat, Party, Progress, Crossbar, then More and shrink.
+        // Default pins: Map, Chat, Party, Gear, Items, then More and shrink.
         assert_eq!(ws[step(&ws, at(Wid::Tab(0)), Dir::Right).unwrap()].id, Wid::Tab(thor_logic::CHAT_TAB));
         assert_eq!(ws[step(&ws, at(Wid::Tab(thor_logic::CHAT_TAB)), Dir::Right).unwrap()].id, Wid::Tab(2));
-        assert_eq!(ws[step(&ws, at(Wid::Tab(2)), Dir::Right).unwrap()].id, Wid::Tab(thor_logic::PROGRESS_TAB));
-        assert_eq!(
-            ws[step(&ws, at(Wid::Tab(thor_logic::PROGRESS_TAB)), Dir::Right).unwrap()].id,
-            Wid::Tab(thor_logic::CROSSBAR_TAB)
-        );
-        assert_eq!(ws[step(&ws, at(Wid::Tab(thor_logic::CROSSBAR_TAB)), Dir::Right).unwrap()].id, Wid::NavMore);
+        assert_eq!(ws[step(&ws, at(Wid::Tab(2)), Dir::Right).unwrap()].id, Wid::Tab(1));
+        assert_eq!(ws[step(&ws, at(Wid::Tab(1)), Dir::Right).unwrap()].id, Wid::Tab(3));
+        assert_eq!(ws[step(&ws, at(Wid::Tab(3)), Dir::Right).unwrap()].id, Wid::NavMore);
         assert_eq!(ws[step(&ws, at(Wid::NavMore), Dir::Right).unwrap()].id, Wid::NavShrink);
         assert_eq!(ws[step(&ws, at(Wid::NavShrink), Dir::Left).unwrap()].id, Wid::NavMore);
         let l1 = commands(&[8], &[], [0.0; 6], &mut Hold::fresh(), 0, 0, false, 16);
