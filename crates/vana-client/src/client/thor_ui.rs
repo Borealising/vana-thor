@@ -121,6 +121,14 @@ struct Contact {
     dragged_at_pair: bool,
 }
 
+/// The held control, mixed into the frame hash so a press repaints. None is its own value.
+fn press_bits(press: Option<Kind>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    press.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Stylus or the eraser end. A finger beside either one is a palm.
 fn is_stylus(tool: u8) -> bool {
     matches!(tool, 2 | 4)
@@ -130,7 +138,7 @@ fn dist2(a: [f32; 2], b: [f32; 2]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Hash)]
 enum Kind {
     Tab(u8),
     Menu,
@@ -1522,6 +1530,8 @@ impl Model {
         if let Some(id) = self.focus {
             h ^= wid_bits(id);
         }
+        // A Lot or Pass hold has to repaint: the pressed bar is the only thing that changed.
+        h = fold(h, press_bits(self.press));
         // The caret blinks on the keyboard, and on Find. The map tab stays idle while nothing else changes.
         if self.tab == 4 || self.search_on || self.finding() {
             let phase = std::time::SystemTime::now()
@@ -5333,6 +5343,9 @@ impl Model {
     }
 
     fn loot_gate(&self, w: Option<&super::World>) -> super::thor_logic::LootGate {
+        // Holding the card's own Lot or Pass is that card's press. Leave it out of the gate so the
+        // card stays up and the pressed bar can draw. Any other finger or button still hides it.
+        let own = self.loot_painted.is_some() && matches!(self.press, Some(Kind::Bubble(_)));
         super::thor_logic::LootGate {
             enabled: self.loot_bubbles,
             waiting: self.card_pick.is_some(),
@@ -5353,8 +5366,8 @@ impl Model {
                 || self.finding()
                 || self.ask.is_some()
                 || self.pin_edit.is_some(),
-            finger: self.finger_down(),
-            press: self.press.is_some(),
+            finger: self.finger_down() && !own,
+            press: self.press.is_some() && !own,
         }
     }
 
@@ -6758,8 +6771,9 @@ impl Model {
     /// Lot and Pass above the bar. The body hit is pushed first, so the bubbles win a shared point.
     fn paint_loot_card(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         if !self.loot_show {
-            // A finger or a held button hides the card for that hold. The lift still lots the item
-            // this card drew, so the pick stays until the card is hidden for another reason.
+            // A finger or a held button hides the card for that hold. The card's own Lot or Pass is
+            // not one of those. The lift still lots the item this card drew, so the pick stays until
+            // the card is hidden for another reason.
             if !self.finger_down() && self.press.is_none() {
                 self.loot_painted = None;
                 self.loot_held = false;
@@ -13720,6 +13734,44 @@ mod tests {
     }
 
     #[test]
+    fn a_lot_or_pass_press_changes_the_frame_hash() {
+        let mut m = Model::new();
+        let idle = m.stamp();
+        m.press = Some(Kind::RowBubble(2, 0));
+        let row = m.stamp();
+        assert_ne!(row, idle, "a treasure-row press repaints");
+        m.press = Some(Kind::RowBubble(2, 1));
+        assert_ne!(m.stamp(), row, "Pass is not Lot");
+        m.press = Some(Kind::Bubble(0));
+        let card = m.stamp();
+        assert_ne!(card, idle, "the card's Lot repaints");
+        assert_ne!(card, row, "the card's Lot is not a row button");
+        m.press = None;
+        assert_eq!(m.stamp(), idle, "lifting the finger repaints");
+    }
+
+    #[test]
+    fn holding_the_cards_lot_or_pass_keeps_it_shown() {
+        let mut m = Model::new();
+        let pick = PoolPick { slot: 1, item: 8, start: 2 };
+        m.card_pick = Some(pick);
+        m.loot_painted = Some(pick);
+        m.down_at = Some(std::time::Instant::now());
+        m.press = Some(Kind::Bubble(0));
+        assert!(m.loot_gate(None).shows(), "Lot held");
+        m.press = Some(Kind::Bubble(1));
+        assert!(m.loot_gate(None).shows(), "Pass held");
+        m.press = Some(Kind::RowBubble(0, 0));
+        assert!(!m.loot_gate(None).shows(), "a row button still hides the card");
+        m.press = Some(Kind::Bubble(0));
+        m.loot_painted = None;
+        assert!(!m.loot_gate(None).shows(), "Lot does not keep a card that is not already up");
+        m.loot_painted = Some(pick);
+        m.press = None;
+        assert!(!m.loot_gate(None).shows(), "a finger that is not on Lot or Pass hides the card");
+    }
+
+    #[test]
     fn the_loot_card_changes_the_frame_hash() {
         let mut m = Model::new();
         let h0 = m.stamp();
@@ -15968,12 +16020,16 @@ mod tests {
         assert!(body.contains("menu_button_stamp") && body.contains("bar_slice"), "the button does not use the stamp");
         let slice = draw[draw.find("fn bar_slice").expect("bar_slice")..].split("\n    fn ").next().unwrap();
         assert!(slice.contains("MENU_BAR_LIB"), "the slice is not the command-bar library");
+        assert!(!body.contains("self.cursor("), "pressed does not draw the pointing hand");
         let idle = super::super::game_ui::menu_button_stamp([10.0, 20.0, 48.0, 36.0], false);
         let down = super::super::game_ui::menu_button_stamp([10.0, 20.0, 48.0, 36.0], true);
         assert_eq!(idle.tint, 0x8080_8080, "idle tint");
         assert_eq!(down.tint, 0x8080_5020, "pressed highlight");
         assert_ne!(idle, down, "pressed state changes the stamp");
-        assert_eq!(down.arrow, Some([12.0, 38.0]));
+        assert!(idle.highlight.is_none(), "idle has no highlight");
+        let lit = down.highlight.expect("pressed highlight");
+        assert!(lit[0] + 0.05 >= 10.0 && lit[1] + 0.05 >= 20.0, "highlight stays in the button {lit:?}");
+        assert!(lit[0] + lit[2] <= 58.05 && lit[1] + lit[3] <= 56.05, "highlight stays in the button {lit:?}");
         // Wider than the native 88: the caps stay 8 texels tall-scaled, and the middle grows.
         let wide = super::super::game_ui::menu_button_stamp([0.0, 0.0, 160.0, 30.0], false);
         let cap = 8.0 * 30.0 / 15.0;

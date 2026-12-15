@@ -520,7 +520,7 @@ pub fn map_foot_shown(card_up: bool) -> bool {
     !card_up
 }
 
-/// The floating card: icon, name, and two round buttons, sitting above `pill`.
+/// The floating card: icon, name, and two wide Lot and Pass bars, sitting above `pill`.
 #[derive(Clone, Copy, Debug)]
 pub struct LootCard {
     pub card: [f32; 4],
@@ -566,10 +566,30 @@ const FRAME_EDGE: f32 = 5.0;
 /// Two 24-unit frame corners. A card this tall does not stack them.
 const FRAME_SPAN: f32 = 48.0;
 
+/// Width over height for a Lot or Pass bar. Wide enough that the two command-bar caps leave a middle.
+const MENU_BAR_ASPECT: f32 = 2.2;
+
+/// A command-menu bar of about `height`, no wider than `max_w`. The width stays above the height so
+/// the stretched middle draws. A tight `max_w` shortens the bar instead of making it square.
+pub fn menu_bar_size(height: f32, max_w: f32) -> (f32, f32) {
+    let height = if height.is_finite() { height.max(1.0) } else { 1.0 };
+    let max_w = if max_w.is_finite() { max_w.max(1.0) } else { 1.0 };
+    // Two caps are 16/15 of the height. One extra texel keeps the middle above zero.
+    let min_w = height * 16.0 / 15.0 + 1.0;
+    if max_w >= min_w {
+        let bw = (height * MENU_BAR_ASPECT).clamp(min_w, max_w);
+        return (bw, height);
+    }
+    let bw = max_w;
+    let bh = ((bw - 1.0) * 15.0 / 16.0).clamp(1.0, height).min((bw - 0.5).max(1.0));
+    (bw, bh)
+}
+
 /// A compact card centred above the nav pill. The pill rect is only read: the bar stays where it is.
-/// The drop shadow under the shell is kept off the pill. Bubbles stay thumb-sized until the panel
-/// cannot hold them, then they shrink together so nothing is clipped. The card is at least the frame's
-/// two corners when the room allows, and the icon, name and bubbles sit inside the bevel.
+/// The drop shadow under the shell is kept off the pill. Lot and Pass are wide bars of the touch
+/// height until the panel cannot hold them, then they shrink together so nothing is clipped. The card
+/// is at least the frame's two corners when the room allows, and the icon, name and bars sit inside
+/// the bevel.
 pub fn loot_card(layout: &ScreenLayout, pill: [f32; 4]) -> LootCard {
     let lw = layout.size[0] as f32;
     let margin = (14.0 * nav_factor(layout)).max(4.0);
@@ -583,31 +603,30 @@ pub fn loot_card(layout: &ScreenLayout, pill: [f32; 4]) -> LootCard {
     let outer = FRAME_EDGE.max(gap);
     let gaps = outer * 2.0 + gap * 3.0;
     let inner_h = (room_h - FRAME_EDGE * 2.0).max(4.0);
-    let mut side = layout.target.max(8.0).min(inner_h);
-    let overhead = gaps + min_name;
-    if side * 3.0 + overhead > avail_w {
-        side = ((avail_w - overhead) / 3.0).max(4.0).min(inner_h);
-    }
-    if side * 3.0 + gaps + 4.0 > avail_w {
-        side = ((avail_w - gaps - 4.0) / 3.0).max(4.0).min(inner_h);
-    }
-    side = side.min(inner_h).max(4.0);
-    let name_w = (avail_w - side * 3.0 - gaps).clamp(4.0, GLYPH * 18.0);
-    let card_w = side * 3.0 + name_w + gaps;
-    let card_h =
-        (side + FRAME_EDGE * 2.0).max(if room_h >= FRAME_SPAN { FRAME_SPAN } else { 0.0 }).min(room_h).max(4.0);
-    let content = side.min((card_h - FRAME_EDGE * 2.0).max(1.0));
+    let budget = (avail_w - gaps - min_name).max(12.0);
+    // The icon is square. Each button is a wide bar of that same height.
+    let fit = budget / (1.0 + MENU_BAR_ASPECT * 2.0);
+    let side = layout.target.max(8.0).min(inner_h).min(fit.max(4.0));
+    let (bar_w, bar_h) = menu_bar_size(side, ((budget - side) / 2.0).max(1.0));
+    let name_w = (avail_w - side - bar_w * 2.0 - gaps).clamp(4.0, GLYPH * 18.0);
+    let card_w = (side + name_w + bar_w * 2.0 + gaps).min(avail_w);
+    let card_h = (side.max(bar_h) + FRAME_EDGE * 2.0)
+        .max(if room_h >= FRAME_SPAN { FRAME_SPAN } else { 0.0 })
+        .min(room_h)
+        .max(4.0);
+    let piece = side.min(bar_h).min((card_h - FRAME_EDGE * 2.0).max(1.0));
+    let (bar_w, bar_h) = menu_bar_size(piece, bar_w.max(piece + 1.0));
     let card_x = (margin + (avail_w - card_w) * 0.5).max(0.0);
     let card_y = (pill[1] - shadow - gap - card_h).max(0.0);
     let mut x = card_x + outer;
-    let y = card_y + (card_h - content) * 0.5;
-    let icon = [x, y, content, content];
-    x += content + gap;
-    let name = [x, y, name_w, content];
+    let y = card_y + (card_h - piece) * 0.5;
+    let icon = [x, y, piece, piece];
+    x += piece + gap;
+    let name = [x, y, name_w, piece];
     x += name_w + gap;
-    let lot = [x, y, content, content];
-    x += content + gap;
-    let pass = [x, y, content, content];
+    let lot = [x, y, bar_w, bar_h];
+    x += bar_w + gap;
+    let pass = [x, y, bar_w, bar_h];
     let inset = (pill[1] - card_y).max(card_h);
     LootCard { card: [card_x, card_y, card_w, card_h], icon, name, lot, pass, inset }
 }
@@ -5079,10 +5098,11 @@ mod tests {
                     assert!(r[2] > 4.0 && r[3] > 4.0, "clipped {r:?}");
                 }
                 assert!(c.card[1] + c.card[3] + 3.0 <= pill[1] + 0.6, "shadow meets the pill {c:?} {pill:?}");
-                assert!(!strict_overlap(c.lot, c.pass), "bubbles overlap on {px:?}");
+                assert!(!strict_overlap(c.lot, c.pass), "bars overlap on {px:?}");
                 assert!(!strict_overlap(c.name, c.lot), "the name covers Lot on {px:?}");
-                assert!((c.lot[2] - c.lot[3]).abs() < 0.6, "Lot is round");
-                assert!(c.lot[2] + 0.6 >= l.target * 0.75, "Lot is thumb-sized {} vs {}", c.lot[2], l.target);
+                assert!(c.lot[2] > c.lot[3] + 0.5, "Lot is a wide bar {:?}", c.lot);
+                assert!(c.pass[2] > c.pass[3] + 0.5, "Pass is a wide bar {:?}", c.pass);
+                assert!(c.lot[3] + 0.6 >= l.target * 0.75, "Lot is tall enough {} vs {}", c.lot[3], l.target);
                 assert!(c.inset + 0.6 >= c.card[3], "the list inset covers the card");
                 assert!(c.card[3] + 0.6 >= FRAME_SPAN, "the frame corners have room {c:?}");
                 let inner = [
