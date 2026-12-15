@@ -287,6 +287,8 @@ pub struct FocusIn {
     pub draw_on: bool,
     /// The floating Lot / Pass card is drawn above the bar.
     pub loot_card: bool,
+    /// Extra bottom inset while the target strip is drawn, on top of the bar and the loot card.
+    pub target_pad: f32,
 }
 
 impl Default for FocusIn {
@@ -346,6 +348,7 @@ impl Default for FocusIn {
             map_tools: false,
             draw_on: false,
             loot_card: false,
+            target_pad: 0.0,
         }
     }
 }
@@ -1124,7 +1127,11 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
     // not at the pill, so a fixed footer is not a focus stop under the card.
     let loot =
         (page.loot_card && page.tab != thor_logic::TREASURE_TAB).then(|| thor_logic::loot_card(layout, bar.pill));
-    let page_layout = thor_logic::page_for(layout, page.tab, bar.occlude + loot.map(|c| c.inset).unwrap_or(0.0));
+    let page_layout = thor_logic::page_for(
+        layout,
+        page.tab,
+        bar.occlude + loot.map(|c| c.inset).unwrap_or(0.0) + page.target_pad,
+    );
     if page.tab == 0 && page.map_tools {
         map_tool_widgets(&mut out, layout);
         return out;
@@ -2266,7 +2273,7 @@ mod tests {
             let (pins, pin_n) = thor_logic::visible_pins(&page.nav_pins, page.nav_n, shown);
             let bar = thor_logic::nav_geom(&layout, &pins, pin_n, false, 0);
             let loot = thor_logic::loot_card(&layout, bar.pill);
-            let card = thor_logic::target_card(&layout, bar.pill, Some(loot.card), None, None);
+            let card = thor_logic::target_card(&layout, bar.pill, Some(loot.card), None, None, false);
             let ws = widgets(&layout, &page);
             assert!(ws.iter().all(|w| w.rect != card.card), "pad focus does not land on the card {px:?}");
             assert!(ws.iter().any(|w| w.id == Wid::MapTools), "the tools button is still a stop {px:?}");

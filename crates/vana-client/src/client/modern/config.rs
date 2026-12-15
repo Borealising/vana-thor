@@ -118,22 +118,6 @@ const PAGES: [(&str, &str, &[Item]); 17] = [
             // The Thor's bottom panel. The Screen page's row; it applies on the next frame.
             #[cfg(target_os = "android")]
             Ours("Second screen"),
-            #[cfg(target_os = "android")]
-            Ours("GM tab"),
-            #[cfg(target_os = "android")]
-            Ours("Map names"),
-            #[cfg(target_os = "android")]
-            Ours("Map habitats"),
-            #[cfg(target_os = "android")]
-            Ours("Reset habitats"),
-            #[cfg(target_os = "android")]
-            Ours("Guide line"),
-            #[cfg(target_os = "android")]
-            Ours("Update check"),
-            #[cfg(target_os = "android")]
-            Ours("Test builds"),
-            #[cfg(target_os = "android")]
-            Ours("Export diagnostics"),
             #[cfg(not(target_os = "android"))]
             Ours("Window Mode"),
             #[cfg(not(target_os = "android"))]
@@ -142,6 +126,28 @@ const PAGES: [(&str, &str, &[Item]); 17] = [
             Ours("Resolution"),
             #[cfg(not(target_os = "android"))]
             Ours("Monitor"),
+            Ours("GM tab"),
+            Ours("Time tab"),
+            Ours("Progress tab"),
+            Ours("Treasure tab"),
+            Ours("Open Treasure on new loot"),
+            Ours("Open Treasure at N drops"),
+            Ours("Loot buttons on every tab"),
+            Ours("Show battle and loot in All"),
+            Ours("Bestiary tab"),
+            Ours("Target card"),
+            Ours("Crossbar on the game screen"),
+            Ours("Quest pin"),
+            Ours("Map names"),
+            Ours("Map habitats"),
+            Ours("Reset habitats"),
+            Ours("Guide line"),
+            Ours("Pad focus"),
+            Ours("Swipe typing"),
+            Ours("Keyboard"),
+            Ours("Update check"),
+            Ours("Test builds"),
+            Ours("Export diagnostics"),
             Ours("GPU"),
             Ours("Frame Limit"),
             #[cfg(not(target_os = "android"))]

@@ -512,6 +512,12 @@ impl LootGate {
             && !self.finger
             && !self.press
     }
+
+    /// The place the card holds. A finger or a press hides the drawing and keeps this, so the
+    /// target strip does not drop into the gap for that touch.
+    pub fn reserves(self) -> bool {
+        Self { finger: false, press: false, ..self }.shows()
+    }
 }
 
 /// The zoom readout and the note above the pill. Off while the loot card is up: both use that
@@ -3357,7 +3363,8 @@ pub const TARGET_ROW: f32 = 14.0;
 
 /// The compact card. A strip across the body, just above the nav pill and above the loot card
 /// when that is showing. On Chat it sits above Find and Reply, and drops to one line when the
-/// full strip would cover that footer.
+/// full strip would cover that footer. On the map it also sits above the note band and clear of
+/// the zoom readout.
 #[derive(Clone, Copy, Debug)]
 pub struct TargetGeom {
     pub card: [f32; 4],
@@ -3378,6 +3385,7 @@ pub fn target_card(
     loot: Option<[f32; 4]>,
     footer: Option<[f32; 4]>,
     head: Option<[f32; 4]>,
+    map_page: bool,
 ) -> TargetGeom {
     let margin = (10.0 * nav_factor(layout)).max(4.0);
     let gap = layout.gap.max(4.0);
@@ -3397,6 +3405,11 @@ pub fn target_card(
     let foot = footer.filter(|r| r[3] > 1.0 && r[2] > 1.0);
     if let Some(f) = foot {
         floor = floor.min(f[1] - gap);
+    }
+    // The note is a full-width band just above the pill. The strip sits on top of it.
+    if map_page {
+        let note_top = pill[1] - 2.0 - MAP_NOTE_H;
+        floor = floor.min(note_top - gap);
     }
     let mut ceiling = (letters[1] + letters[3] + gap).max(body[1] + margin);
     if let Some(h) = head.filter(|r| r[3] > 1.0) {
@@ -3421,7 +3434,7 @@ pub fn target_card(
         top = ceiling;
     }
     let height = (floor - top).max(2.0).min(height.max(2.0));
-    let left = (body[0] + margin).max(numbers[0] + numbers[2]);
+    let mut left = (body[0] + margin).max(numbers[0] + numbers[2]);
     let mut right = body[0] + body[2] - margin;
     let meets = |y: f32, h: f32, r: [f32; 4]| {
         h > 0.0 && r[3] > 1.0 && r[2] > 1.0 && y < r[1] + r[3] && y + h > r[1]
@@ -3430,6 +3443,10 @@ pub fn target_card(
         if meets(top, height, obstacle) {
             right = right.min(obstacle[0] - gap);
         }
+    }
+    // The zoom readout is the bottom-left plate. Tools already take the right.
+    if map_page && meets(top, height, map.level) {
+        left = left.max(map.level[0] + map.level[2] + gap);
     }
     if right - left < GLYPH * 8.0 {
         right = (left + GLYPH * 8.0).min(body[0] + body[2] - margin);
@@ -5300,6 +5317,9 @@ mod tests {
         for gate in covered {
             assert!(!gate.shows(), "{gate:?}");
         }
+        assert!(LootGate { finger: true, ..open }.reserves(), "a finger hides the drawing and keeps the slot");
+        assert!(LootGate { press: true, ..open }.reserves(), "a press hides the drawing and keeps the slot");
+        assert!(!LootGate { treasure: true, ..open }.reserves(), "Treasure does not keep the slot");
     }
 
     #[test]
@@ -5632,7 +5652,7 @@ mod tests {
             for shrunk in [false, true] {
                 let bar = nav_geom(&l, &DEFAULT_NAV_PINS, 5, shrunk, 0);
                 let loot = loot_card(&l, bar.pill);
-                let g = target_card(&l, bar.pill, Some(loot.card), None, None);
+                let g = target_card(&l, bar.pill, Some(loot.card), None, None, false);
                 assert!(fully_inside(g.card, panel), "card {:?} on {px:?} shrunk={shrunk}", g.card);
                 assert!(!g.one_line, "the map keeps the lines {px:?}");
                 assert!(g.drop_n >= 1, "at least one drop line on {px:?} {g:?}");
@@ -5680,7 +5700,7 @@ mod tests {
             }
             [chrome.find[0], y0, chrome.find[2], (y1 - y0).max(1.0)]
         };
-        let g = target_card(&l, bar.pill, None, Some(footer), Some(chrome.pill));
+        let g = target_card(&l, bar.pill, None, Some(footer), Some(chrome.pill), false);
         assert!(!g.one_line, "a tall chat page keeps the drop line");
         assert!(g.drop_n >= 1);
         assert!(!overlaps(g.card, footer), "Find and Reply {g:?} {footer:?}");
@@ -5689,7 +5709,7 @@ mod tests {
         let short = screen_layout([800, 480], 2.0);
         let short_bar = nav_geom(&short, &DEFAULT_NAV_PINS, 5, false, 0);
         let tight = [0.0, 48.0, short.size[0] as f32, (short_bar.pill[1] - 48.0).max(20.0)];
-        let line = target_card(&short, short_bar.pill, None, Some(tight), None);
+        let line = target_card(&short, short_bar.pill, None, Some(tight), None, false);
         assert!(line.one_line, "a footer that leaves no room shrinks to one line {line:?}");
         assert_eq!(line.drop_n, 0);
         assert!(!overlaps(line.card, tight), "the one line stays off the footer");
@@ -5708,5 +5728,20 @@ mod tests {
         assert_ne!(idle, target_bits(true, 1, 11, 80, 4), "the same name in another slot");
         assert_ne!(idle, target_bits(true, 1, 10, 80, 5), "a new drop");
         assert_eq!(target_bits(false, 1, 10, 80, 4), 0);
+    }
+
+    #[test]
+    fn the_target_strip_clears_the_map_readout_and_the_note() {
+        for (px, density) in [([1240u32, 1080], 2.5), ([1080u32, 1920], 3.0), ([800u32, 480], 2.0)] {
+            let l = screen_layout(px, density);
+            let map = map_layout(&l);
+            let bar = nav_geom(&l, &DEFAULT_NAV_PINS, 5, false, 0);
+            let g = target_card(&l, bar.pill, None, None, None, true);
+            let note = [map.map[0], bar.pill[1] - 2.0 - MAP_NOTE_H, map.map[2], MAP_NOTE_H];
+            assert!(!overlaps(g.card, note), "the note band {px:?} {:?}", g.card);
+            assert!(!overlaps(g.card, map.level), "the zoom readout {px:?} {:?}", g.card);
+            assert!(!overlaps(g.card, map.tools), "tools stay clear {px:?}");
+            assert!(!overlaps(g.card, bar.pill), "the pill {px:?}");
+        }
     }
 }

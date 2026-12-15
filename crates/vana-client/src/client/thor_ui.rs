@@ -554,6 +554,8 @@ pub struct Model {
     loot_bubbles: bool,
     /// The floating card is drawn. [`Self::loot_bits`] is what the frame hash reads.
     loot_show: bool,
+    /// The card's place stays while a finger or a press hides the drawing, so the target strip does not jump.
+    loot_reserve: bool,
     /// Whether the card shows, which item, and how many are waiting. Mixed into [`Self::stamp`].
     loot_bits: u64,
     /// The item the card last drew. A bubble press acts on this, not on whatever is oldest now.
@@ -637,8 +639,9 @@ pub struct Model {
     beast_rows: Vec<super::thor_bestiary::Row>,
     /// The open detail card. The name is the kind, not a row index, so a filter change cannot swap it.
     beast_card: Option<BeastPick>,
-    /// The list row that opened the card. Closing the card puts the pad back there.
-    beast_from: Option<u16>,
+    /// The list row that opened the card. A name, not an index: a filter can reorder the list
+    /// before Back. Closing the card looks the row up again.
+    beast_from: Option<BeastPick>,
     beast_scroll: f32,
     beast_max: f32,
     /// Wrapped lines from the last paint. The pad's Close button uses the same plate.
@@ -1112,6 +1115,7 @@ impl Model {
             treasure_tab: true,
             loot_bubbles: true,
             loot_show: false,
+            loot_reserve: false,
             loot_bits: 0,
             loot_painted: None,
             loot_held: false,
@@ -1467,6 +1471,8 @@ impl Model {
         h = fold(h, self.server_menu as u64);
         h = fold(h, self.gm_tab as u64);
         h = fold(h, self.ime_tell_to.as_ref().map_or(0, |n| n.len() + 1) as u64);
+        // Covered is its own bit. `target_bits` stays on the mob, so opening the chat line still repaints.
+        h = fold(h, u64::from(self.target_show && !self.target_hide));
         h = fold(h, self.target_bits);
         let pick = self.pool_at.map(|p| p.slot as u64 ^ (p.item as u64) << 8 ^ p.start as u64).unwrap_or(0);
         h = fold(h, pick);
@@ -1949,8 +1955,12 @@ impl Model {
         }
         let p = thor_logic::to_layout([x, y], screen, layout);
         let Some(kind) = self.hit(p) else { return };
+        // The strip is not a list. The wheel scrolls the page under it. The map has no list.
+        if kind == Kind::TargetCard && self.tab == 0 {
+            return;
+        }
         let saved = self.press;
-        self.press = Some(kind);
+        self.press = if kind == Kind::TargetCard { self.page_wheel() } else { Some(kind) };
         self.scroll_by([0.0, notches * 48.0], layout, screen);
         self.press = saved;
     }
@@ -2725,13 +2735,27 @@ impl Model {
         self.act(Kind::Tab(n), w, span);
     }
 
-    /// Drop the detail card. The pad goes back to the row that opened it.
+    /// What a wheel notch scrolls when it lands on the target strip. Chat, Party and Items scroll
+    /// on a list hit. The long pages scroll with no press.
+    #[cfg(not(target_os = "android"))]
+    fn page_wheel(&self) -> Option<Kind> {
+        match self.tab {
+            t if t == super::thor_logic::CHAT_TAB || t == 2 || t == 3 => Some(Kind::List),
+            _ => None,
+        }
+    }
+
+    /// Drop the detail card. The pad goes back to the row that opened it, looked up by name.
     fn close_beast_card(&mut self) {
         let opened = self.beast_from.take();
         let was_open = self.beast_card.take().is_some();
         self.beast_scroll = 0.0;
-        if was_open && let Some(row) = opened {
-            self.focus = Some(super::thor_focus::Wid::BeastRow(row));
+        if was_open
+            && let Some(pick) = opened
+            && let Some(i) = self.beast_rows.iter().position(|r| r.zone == pick.zone && r.name == pick.name)
+            && let Ok(i) = u16::try_from(i)
+        {
+            self.focus = Some(super::thor_focus::Wid::BeastRow(i));
         }
     }
 
@@ -3561,12 +3585,44 @@ impl Model {
     /// The page rectangle `draw` uses, so a stale hit lands on the same row.
     fn view_for(&self, layout: &thor_logic::ScreenLayout) -> thor_logic::ScreenLayout {
         let bar = self.current_nav(layout);
+        thor_logic::page_for(
+            layout,
+            self.tab,
+            bar.occlude + self.loot_extra(layout) + self.target_extra(layout),
+        )
+    }
+
+    /// The page above the bar and the loot slot, before the target strip's own inset.
+    fn page_under(&self, layout: &thor_logic::ScreenLayout) -> thor_logic::ScreenLayout {
+        let bar = self.current_nav(layout);
         thor_logic::page_for(layout, self.tab, bar.occlude + self.loot_extra(layout))
     }
 
-    /// Extra bottom inset while the floating card is up. Zero when it is hidden.
+    /// Where the page already stops for the bar and the loot slot. The strip's inset is measured from here.
+    fn content_floor(&self, layout: &thor_logic::ScreenLayout) -> f32 {
+        if self.tab != 0 && thor_logic::reserves_bar(self.tab) {
+            let page = self.page_under(layout);
+            page.body[1] + page.body[3]
+        } else {
+            let body = layout.body;
+            let bar = self.current_nav(layout);
+            let pad = bar.occlude + self.loot_extra(layout);
+            body[1] + (body[3] - pad.max(0.0)).max(0.0)
+        }
+    }
+
+    /// How far the strip reaches above [`Self::content_floor`]. Zero when it is not drawn.
+    fn target_extra(&self, layout: &thor_logic::ScreenLayout) -> f32 {
+        if !self.target_show || self.target_hide {
+            return 0.0;
+        }
+        let top = self.target_geom(layout).card[1];
+        (self.content_floor(layout) - top).max(0.0)
+    }
+
+    /// Extra bottom inset while the loot slot is held. A finger hides the drawing and keeps this.
     fn loot_extra(&self, layout: &thor_logic::ScreenLayout) -> f32 {
-        if !self.loot_show {
+        if !self.loot_reserve {
             return 0.0;
         }
         let bar = self.current_nav(layout);
@@ -4292,7 +4348,7 @@ impl Model {
                     && !row.unseen
                 {
                     self.beast_card = Some(BeastPick { zone: row.zone, name: row.name.clone() });
-                    self.beast_from = Some(i);
+                    self.beast_from = Some(BeastPick { zone: row.zone, name: row.name.clone() });
                     self.beast_scroll = 0.0;
                     self.beast_lines = 8;
                     // The card is not in this frame's hits. The next tap reads the layout, including a tap outside it.
@@ -5116,7 +5172,8 @@ impl Model {
         // control lays that control out above the bar, and grows when the bar is shrunk.
         let bar = self.current_nav(layout);
         let page = self.view_for(layout);
-        self.nav_clear = thor_logic::scroll_pad(self.tab, bar.occlude + self.loot_extra(layout));
+        self.nav_clear =
+            thor_logic::scroll_pad(self.tab, bar.occlude + self.loot_extra(layout) + self.target_extra(layout));
         let page = &page;
         match self.tab {
             0 => self.map_page(gu, w, layout, span, map),
@@ -5238,7 +5295,8 @@ impl Model {
             progress_tab: self.progress_tab,
             treasure_tab: self.treasure_tab,
             rules_open: self.rules_open,
-            loot_card: self.loot_show,
+            loot_card: self.loot_reserve,
+            target_pad: 0.0,
             bestiary_tab: self.bestiary_tab,
             beast_card: self.beast_card.is_some(),
             beast_lines: self.beast_lines.max(1),
@@ -5640,6 +5698,13 @@ impl Model {
         if !self.target_show || self.target_covered(w) {
             return None;
         }
+        // The same gate as `paint_target_card`. A missing entity, or one that took this id's slot,
+        // is not drawn, so it must not take the tap.
+        let world = w?;
+        let snap = super::thor_bestiary::entity_snap(world, self.target_id)?;
+        if snap.index != self.target_index {
+            return None;
+        }
         let geom = self.target_geom(layout);
         match super::thor_logic::target_hit(p, geom.card, layout.body) {
             Some(super::thor_logic::TargetHit::Open) => Some(Kind::TargetCard),
@@ -5649,9 +5714,32 @@ impl Model {
 
     fn target_geom(&self, layout: &thor_logic::ScreenLayout) -> super::thor_logic::TargetGeom {
         let bar = self.current_nav(layout);
-        let loot = self.loot_show.then(|| super::thor_logic::loot_card(layout, bar.pill).card);
-        let (footer, head) = self.chat_clearance(layout);
-        super::thor_logic::target_card(layout, bar.pill, loot, footer, head)
+        let loot = self.loot_reserve.then(|| super::thor_logic::loot_card(layout, bar.pill).card);
+        let (footer, head) = self.page_clearance(layout);
+        let map_page = self.tab == 0 && super::thor_logic::map_foot_shown(self.loot_reserve) && !self.map_tools;
+        super::thor_logic::target_card(layout, bar.pill, loot, footer, head, map_page)
+    }
+
+    /// Fixed controls the strip must sit above: Chat's Find and Reply, Treasure's lot row, the
+    /// Crossbar picker's Back. Measured on the page before the strip's own inset.
+    fn page_clearance(&self, layout: &thor_logic::ScreenLayout) -> (Option<[f32; 4]>, Option<[f32; 4]>) {
+        if self.tab == super::thor_logic::CHAT_TAB {
+            return self.chat_clearance(layout);
+        }
+        if self.tab == super::thor_logic::TREASURE_TAB && !self.rules_open {
+            let page = self.page_under(layout);
+            let chrome = super::thor_loot::pool_chrome(page.body, page.target, page.gap);
+            return (Some(chrome.band()), None);
+        }
+        if self.tab == super::thor_logic::CROSSBAR_TAB && self.cross_edit == 2 {
+            let page = self.page_under(layout);
+            let bar = self.current_nav(layout);
+            let pad = bar.occlude + self.loot_extra(layout);
+            let body = thor_logic::above_bar(page.body, pad);
+            let (_, back) = super::thor_cross::split_list(body, layout.target, layout.gap);
+            return (Some(back), None);
+        }
+        (None, None)
     }
 
     /// Find, Reply, and the channel pill on Chat. Other tabs have neither.
@@ -5659,7 +5747,7 @@ impl Model {
         if self.tab != super::thor_logic::CHAT_TAB {
             return (None, None);
         }
-        let page = self.view_for(layout);
+        let page = self.page_under(layout);
         let chrome = self.chat_chrome(&page, self.chat_body(&page));
         let footer = band_of(&[chrome.find, chrome.reply, chrome.jump]);
         let head = (chrome.pill[3] > 1.0).then_some(chrome.pill);
@@ -5674,9 +5762,11 @@ impl Model {
             self.loot_waiting = waiting;
             self.loot_snap_ok = true;
         }
-        let show = self.loot_gate(w).shows();
+        let gate = self.loot_gate(w);
+        let show = gate.shows();
         self.loot_bits = card_bits(show, self.card_pick, self.loot_waiting);
         self.loot_show = show;
+        self.loot_reserve = gate.reserves();
     }
 
     fn loot_gate(&self, w: Option<&super::World>) -> super::thor_logic::LootGate {
@@ -7398,7 +7488,9 @@ impl Model {
         page: &super::thor_focus::FocusIn,
         spots: &[super::thor_page::SpotHit],
     ) -> Vec<super::thor_focus::Widget> {
-        let mut ws = super::thor_focus::widgets_at(layout, page, spots);
+        let mut page = *page;
+        page.target_pad = self.target_extra(layout);
+        let mut ws = super::thor_focus::widgets_at(layout, &page, spots);
         // A server prompt, the help card, or the collapsed Menu returns before the page's list.
         // Buttons from the page underneath would take the tap and the pad.
         let page_open = ws.iter().any(|w| w.id == super::thor_focus::Wid::List);
@@ -7411,7 +7503,7 @@ impl Model {
         }
         if page.tab == super::thor_logic::PROGRESS_TAB && page_open {
             let sec = self.open_section();
-            let stop = super::thor_focus::page_stop(layout, page);
+            let stop = super::thor_focus::page_stop(layout, &page);
             // The list rect is the whole page, so a pad step from it can never enter a button inside it.
             // Real buttons replace it. A tap that misses them still scrolls, in fresh_hit.
             let added = {
@@ -8680,7 +8772,7 @@ impl Model {
             self.map_note.clear();
             return;
         }
-        if self.map_note.is_empty() || self.map_tools || !super::thor_logic::map_foot_shown(self.loot_show) {
+        if self.map_note.is_empty() || self.map_tools || !super::thor_logic::map_foot_shown(self.loot_reserve) {
             return;
         }
         let y = y.max(area[1] + 2.0);
@@ -9465,14 +9557,14 @@ impl Model {
             self.key_face(gu, placed.tools, "", Kind::MapTools, WHITE);
             paint_gear(gu, placed.tools);
         }
-        if super::thor_logic::map_foot_shown(self.loot_show)
+        if super::thor_logic::map_foot_shown(self.loot_reserve)
             && let Some(label) = thor_logic::zoom_caption(span)
         {
             light_chip(gu, placed.level, &label);
         }
         // On a short panel this strip sits on the sheet's last row. Leave it off while the sheet is open,
         // and while the loot card is using the same strip.
-        if self.scan_note.is_some() && !self.map_tools && super::thor_logic::map_foot_shown(self.loot_show) {
+        if self.scan_note.is_some() && !self.map_tools && super::thor_logic::map_foot_shown(self.loot_reserve) {
             let map = placed.map;
             let text = fit_label(gu, thor_logic::AUTO_SCAN_WARNING, map[2] - 8.0);
             let y = note_y.max(map[1] + 2.0);
@@ -13330,6 +13422,145 @@ mod tests {
         assert_eq!(m.stamp(), shown, "an idle card does not move the stamp");
         m.target_bits = thor_logic::target_bits(true, 7, 3, 40, 1);
         assert_ne!(m.stamp(), shown, "health");
+    }
+
+    fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+        a[2] > 1.0
+            && a[3] > 1.0
+            && b[2] > 1.0
+            && b[3] > 1.0
+            && a[0] < b[0] + b[2] - 0.4
+            && b[0] < a[0] + a[2] - 0.4
+            && a[1] < b[1] + b[3] - 0.4
+            && b[1] < a[1] + a[3] - 0.4
+    }
+
+    /// Opening a chat line on the map covers the card. The stamp moves, so the panel repaints without it.
+    #[test]
+    fn opening_the_chat_line_on_the_map_hides_the_card() {
+        let mut m = Model::new();
+        m.tab = 0;
+        m.target_show = true;
+        m.target_hide = false;
+        m.target_bits = thor_logic::target_bits(true, 7, 3, 80, 1);
+        let shown = m.stamp();
+        m.tell = Some(String::new());
+        m.note_cover(None);
+        assert!(m.target_hide, "the chat line covers the card");
+        assert!(m.target_show, "the mob is kept");
+        assert_ne!(m.stamp(), shown, "the cover changes the stamp");
+    }
+
+    /// Treasure's lot row stays tappable, and the list ends above the strip.
+    #[test]
+    fn treasure_pass_all_and_the_last_row_clear_the_strip() {
+        let mut m = Model::new();
+        m.note_density(2.5);
+        m.tab = thor_logic::TREASURE_TAB;
+        m.target_show = true;
+        m.target_hide = false;
+        let screen = [1240u32, 1080];
+        let sl = thor_logic::screen_for(screen, m.density, m.shown());
+        let page = m.view_for(&sl);
+        let chrome = super::super::thor_loot::pool_chrome(page.body, page.target, page.gap);
+        let g = m.target_geom(&sl);
+        assert!(m.target_extra(&sl) > 8.0, "the strip reserves room");
+        assert!(!rects_overlap(chrome.lots[3], g.card), "Pass all {:?} strip {:?}", chrome.lots[3], g.card);
+        assert!(!rects_overlap(chrome.band(), g.card), "the lot row");
+        let list_bottom = chrome.list[1] + chrome.list[3];
+        assert!(list_bottom <= g.card[1] + 0.6, "the list ends above the strip {list_bottom} vs {}", g.card[1]);
+        let pass = chrome.lots[3];
+        let p = [pass[0] + pass[2] * 0.5, pass[1] + pass[3] * 0.5];
+        assert!(matches!(m.fresh_hit(p, screen, None), Some(Kind::Lot(3))), "Pass all gets the tap");
+    }
+
+    /// The crossbar picker's Back stays above the strip, and the scroll pad reaches it.
+    #[test]
+    fn the_crossbar_footer_clears_the_strip() {
+        let mut m = Model::new();
+        m.note_density(2.5);
+        m.tab = thor_logic::CROSSBAR_TAB;
+        m.cross_edit = 2;
+        m.target_show = true;
+        m.target_hide = false;
+        let sl = thor_logic::screen_for([1240, 1080], m.density, m.shown());
+        let bar = m.current_nav(&sl);
+        let pad = thor_logic::scroll_pad(m.tab, bar.occlude + m.loot_extra(&sl) + m.target_extra(&sl));
+        let body = thor_logic::above_bar(sl.body, pad);
+        let (_, back) = thor_cross::split_list(body, sl.target, sl.gap);
+        let g = m.target_geom(&sl);
+        assert!(!rects_overlap(back, g.card), "Back {:?} strip {:?}", back, g.card);
+        let floor = sl.body[1] + sl.body[3] - pad;
+        assert!(floor <= g.card[1] + 0.6, "the scroll pad reaches the strip {floor} vs {}", g.card[1]);
+    }
+
+    /// A press hides the loot card and keeps its slot, so the strip stays put.
+    #[test]
+    fn a_press_does_not_jump_the_strip() {
+        let mut m = Model::new();
+        m.note_density(2.5);
+        m.tab = 0;
+        m.loot_snap_ok = true;
+        m.card_pick = Some(PoolPick { slot: 0, item: 1, start: 1 });
+        m.note_loot_card(true, None);
+        assert!(m.loot_show && m.loot_reserve);
+        m.target_show = true;
+        m.target_hide = false;
+        let sl = thor_logic::screen_for([1240, 1080], m.density, m.shown());
+        let y0 = m.target_geom(&sl).card[1];
+        m.press = Some(Kind::List);
+        m.note_loot_card(true, None);
+        assert!(!m.loot_show, "a press hides the card");
+        assert!(m.loot_reserve, "the slot stays");
+        let y1 = m.target_geom(&sl).card[1];
+        assert!((y0 - y1).abs() < 0.5, "the strip stays {y0} vs {y1}");
+    }
+
+    /// The wheel on the strip scrolls the list under it. The map has no list, so this stays off the device.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn the_wheel_on_the_strip_scrolls_the_page() {
+        let mut m = Model::new();
+        m.note_density(2.0);
+        m.tab = thor_logic::TREASURE_TAB;
+        m.target_show = true;
+        m.target_hide = false;
+        m.scroll = 80.0;
+        m.page_max = 400.0;
+        let sl = thor_logic::screen_layout([1240, 1080], 2.0);
+        let g = m.target_geom(&sl);
+        m.hits.push((g.card, Kind::TargetCard));
+        let x = g.card[0] + 8.0;
+        let y = g.card[1] + 8.0;
+        m.wheel_scroll(x, y, 1.0, sl.size, sl.size);
+        assert!(m.scroll < 80.0, "the page scrolled {}", m.scroll);
+        assert!(m.press.is_none(), "the wheel does not leave a press");
+    }
+
+    /// Back returns to the monster that opened the card, after the list has been reordered.
+    #[test]
+    fn closing_the_bestiary_card_finds_the_row_by_name() {
+        let mut m = Model::new();
+        m.tab = thor_logic::BESTIARY_TAB;
+        let hare = super::super::thor_bestiary::Row {
+            unseen: false,
+            name: "Hare".into(),
+            status: "seen".into(),
+            zone: 100,
+        };
+        let bee = super::super::thor_bestiary::Row {
+            unseen: false,
+            name: "Bee".into(),
+            status: "seen".into(),
+            zone: 100,
+        };
+        m.beast_rows = vec![hare, bee];
+        m.beast_card = Some(super::BeastPick { zone: 100, name: "Bee".into() });
+        m.beast_from = Some(super::BeastPick { zone: 100, name: "Bee".into() });
+        m.beast_rows.swap(0, 1);
+        assert!(m.system_back(None));
+        assert!(m.beast_card.is_none());
+        assert_eq!(m.focus, Some(Wid::BeastRow(0)), "Bee is the first row now");
     }
 
     fn hare(id: u32, index: u16, hpp: u8) -> super::super::thor_bestiary::MobSnap {

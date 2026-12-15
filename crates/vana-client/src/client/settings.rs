@@ -668,7 +668,6 @@ pub enum Edit {
 const OFF_ON: &[(u32, &str)] = &[(1, "ON"), (0, "OFF")];
 
 /// Open Treasure at N drops. Ten choices, so the row is a slider.
-#[cfg(target_os = "android")]
 const TREASURE_AT: &[(u32, &str)] =
     &[(1, "1"), (2, "2"), (3, "3"), (4, "4"), (5, "5"), (6, "6"), (7, "7"), (8, "8"), (9, "9"), (10, "10")];
 /// Our mixer's sliders: 0..100% in 5% steps.
@@ -991,6 +990,165 @@ const BACKGROUND_HELP: &str = "How sharp the 3D world is drawn. Above the window
 /// lines, in the same shape.
 #[cfg(target_os = "android")]
 const BACKGROUND_HELP: &str = "How sharp the 3D world is drawn. 100% is this screen. Each other step is that share of its lines, in the same shape: 50% draws half as many, 200% draws twice as many. Lower is faster, higher is sharper. Menus and text stay sharp.";
+
+/// Companion rows. Android's classic Screen page holds these too. Desktop's classic pages hold
+/// seven rows, so the modern window is where they show there.
+const COMPANION_ROWS: &[SRow] = &[
+        row(
+            "GM tab",
+            "Shows the GM tab on the companion. Off, that tab is not in the row. The commands only work for a character with GM rights on the server.",
+            Val::GmTab,
+            OFF_ON,
+            When::Now,
+        ),
+        row(
+            "Time tab",
+            "Shows the Time tab on the companion: Vana'diel time, the moon, this zone's weather, and the fixed boat, airship (each way) and guild hours. Off, that tab is not in the row.",
+            Val::TimeTab,
+            OFF_ON,
+            When::Now,
+        ),
+        row(
+            "Progress tab",
+            "Shows the Progress tab on the companion: quests and missions, survival guides, and checklists of warps, spells, trusts, key items and skills. Off, that tab is not in the row.",
+            Val::ProgressTab,
+            OFF_ON,
+            When::Now,
+        ),
+        row(
+            "Treasure tab",
+            "Shows the Treasure tab on the companion: the pool, and Lot and Pass. Loot Rules opens from a button on that tab. Off, that tab is not in the row.",
+            Val::TreasureTab,
+            OFF_ON,
+            When::Now,
+        ),
+        row(
+            "Open Treasure on new loot",
+            "Switches to the Treasure tab when enough items are still waiting for you, and goes back to the tab you were on when the pool is empty, unless you picked another tab. How many is Open Treasure at N drops. It waits while you are typing or a list is open. Off, the tab stays where you left it. The Treasure tab has to be on.",
+            Val::OpenTreasure,
+            OFF_ON,
+            When::Now,
+        ),
+        row(
+            "Open Treasure at N drops",
+            "How many items still waiting for you open the Treasure tab. Fewer leave you on the tab you are on, and Lot and Pass stay on the card above the bar. From 1 to 10. Open Treasure on new loot turns the switch off entirely. The Treasure tab has to be on.",
+            Val::TreasureAt,
+            TREASURE_AT,
+            When::Now,
+        ),
+        row(
+            "Loot buttons on every tab",
+            "Shows Lot and Pass on a card above the tab bar while an item in the treasure pool is still waiting, on every tab except Treasure. The buttons act on the oldest item still waiting. Off, those buttons stay on the Treasure tab. Separate from Open Treasure on new loot.",
+            Val::LootBubbles,
+            OFF_ON,
+            When::Now,
+        ),
+        row(
+            "Show battle and loot in All",
+            "Battle lines and item drops (finds, lots, obtains, gil found, and items lost) also show on All. Off, they stay on Battle & Loot.",
+            Val::BattleInAll,
+            OFF_ON,
+            When::Now,
+        ),
+        row(
+            "Bestiary tab",
+            "Shows the Bestiary tab on the companion: monsters you have seen and defeated. Off, that tab is not in the row.",
+            Val::BestiaryTab,
+            OFF_ON,
+            When::Now,
+        ),
+        row(
+            "Target card",
+            target_card_help(true),
+            Val::TargetCard,
+            OFF_ON,
+            When::Now,
+        ),
+        row(
+            "Crossbar on the game screen",
+            "In gamepad mode, Hotbars also draws its crossbar on the game screen. Off by default: that window stays hidden, and the companion draws the layer you are holding. LT and RT still run the slots.",
+            Val::CrossbarTop,
+            OFF_ON,
+            When::Now,
+        ),
+        row(
+            "Quest pin",
+            "Shows the pinned quest or mission's next step under the help line on the top screen. Off hides that line. The pin is kept.",
+            Val::QuestPin,
+            OFF_ON,
+            When::Now,
+        ),
+        row(
+            "Map names",
+            "Names on the companion's map. On shows one name for each kind of monster, on the nearest of its dots, and keeps notable-monster names. Off leaves the dots. A tap on a dot still shows its name.",
+            Val::MapNames,
+            OFF_ON,
+            When::Now,
+        ),
+        row(
+            "Map habitats",
+            "Shades the area where each monster kind has been seen on the companion's map. Off hides the shade. The marks are still kept, per zone, either way. A dot's Habitat button shows one kind.",
+            Val::MapHabitats,
+            OFF_ON,
+            When::Now,
+        ),
+        row(
+            "Reset habitats",
+            "Forgets where monsters have been seen. This zone clears the zone you are standing in. All zones clears every saved map.",
+            Val::HabitatReset,
+            &[(1, "This zone"), (2, "All zones")],
+            When::Now,
+        ),
+        row(
+            "Guide line",
+            "Draws a line on the companion's map from you to a pin or a tracked target, along walkable ground when a path is found. Otherwise a straight line, and the map says so, with the distance and the compass point. It clears when you arrive, or when you tap empty map. Off draws no line.",
+            Val::MapGuide,
+            OFF_ON,
+            When::Now,
+        ),
+        row(
+            "Pad focus",
+            "Select+R3 moves the controller between the game and the companion. Select is held back for a moment so that chord can form; releasing it sooner still hides windows. Select held does the same after a longer moment. R3 is first person on its own. B on the companion's top level comes back.",
+            Val::FocusCombo,
+            &[(0, "Select+R3"), (1, "Select held")],
+            When::Now,
+        ),
+        row(
+            "Swipe typing",
+            "Drag across letters to enter a word. The next suggestions sit on the preview line. A short tap still types one letter. Off leaves tap typing as it is.",
+            Val::Swipe,
+            OFF_ON,
+            When::Now,
+        ),
+        row(
+            "Keyboard",
+            "The companion's Keyboard tab. Companion draws its own keys. Android shows a text box for the phone's keyboard (Gboard or another); Enter on that keyboard sends the line. Android's keyboard opens on the bottom screen only after a one-time setup on the device; otherwise it opens on the top screen.",
+            Val::AndroidKeyboard,
+            &[(0, "Companion"), (1, "Android")],
+            When::Now,
+        ),
+        row(
+            "Update check",
+            "On asks GitHub once a day whether a newer vana-thor release is out (github.com/Cocien/vana-thor) and shows it under Update on the title screen. Update there opens the release page in the browser; nothing is downloaded or installed by the app. No account or device detail is sent. Off asks nothing.",
+            Val::UpdateCheck,
+            OFF_ON,
+            When::Now,
+        ),
+        row(
+            "Test builds",
+            "On also offers pre-releases (test builds) in the update check. A build that is itself a test build is offered them either way. Used when Update check is on.",
+            Val::UpdatePre,
+            OFF_ON,
+            When::Now,
+        ),
+        row(
+            "Export diagnostics",
+            "Writes a file in Download. Diagnostics is displays, inputs and recent logs (vana-thor-diagnostics.txt). Config is the settings without passwords, tokens, logins or server addresses (vana-thor-config.json).",
+            Val::Export,
+            &[(1, "Diagnostics"), (2, "Config")],
+            When::Now,
+        ),
+];
 
 /// `in_game`: the volumes are the Gameplay page's there, so the Sound page leaves them out. `modern`: the minimap's and
 /// the Timers' place and size are set by dragging them there, so those rows are left out.
@@ -2180,6 +2338,16 @@ impl SettingsUi {
         }
         let mut out: Vec<Row> =
             rows(self.kind, self.page(), self.in_game, self.s.modern_ui).iter().map(Row::from).collect();
+        // Desktop's Screen slice stays inside the seven-row frame. The menu scrolls, so the companion
+        // rows follow it here. Android's slice already holds them.
+        if self.kind == Kind::Settings && self.page() == 1 {
+            for r in COMPANION_ROWS {
+                if out.iter().any(|e| e.label == r.label) {
+                    continue;
+                }
+                out.push(Row::from(r));
+            }
+        }
         // Mods' settings on this Extras tab, at their places.
         if self.kind == Kind::Extras
             && let Some(tab) = EXTRA_TABS.get(self.tab)
@@ -3329,7 +3497,7 @@ impl SettingsUi {
             .chain((0..EXTRA_TABS.len()).map(|t| (Kind::Extras, t)));
         let ours = pages
             .flat_map(|(k, t)| rows(k, t, self.in_game, self.s.modern_ui).iter())
-            .chain(MODERN_ONLY.iter().filter(|_| self.s.modern_ui))
+            .chain(MODERN_ONLY.iter().filter(|_| self.s.modern_ui)).chain(COMPANION_ROWS)
             .find(|r| r.label == label && (self.enhanced || !enhanced_row(&r.val)))
             // Exposure and White Point only while Tone Mapping is on (as on the Upscaling page).
             .filter(|r| !matches!(r.val, Val::ToneExposure | Val::ToneWhite) || self.s.tone_mapping != 0)
@@ -3437,7 +3605,7 @@ impl SettingsUi {
     #[cfg(test)]
     pub fn all_labels(in_game: bool, modern: bool) -> Vec<&'static str> {
         let pages = (0..PACKS).map(|t| (Kind::Settings, t)).chain((0..EXTRA_TABS.len()).map(|t| (Kind::Extras, t)));
-        let extra = MODERN_ONLY.iter().filter(|_| modern);
+        let extra = MODERN_ONLY.iter().filter(|_| modern).chain(COMPANION_ROWS);
         pages.flat_map(|(k, t)| rows(k, t, in_game, modern).iter()).chain(extra).map(|r| r.label).collect()
     }
 }
@@ -4798,6 +4966,18 @@ mod tests {
         ui.key(egui::Key::ArrowRight);
         ui.key(egui::Key::ArrowRight);
         assert_eq!(ui.tab, 4);
+    }
+
+    /// The companion's rows are on the Screen page on desktop as well. Second screen stays on the device.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn the_screen_page_lists_the_companion_rows() {
+        let c = Config::default();
+        let ui = SettingsUi::open(&c, [1280, 800]);
+        assert!(ui.item("Target card").is_some());
+        assert!(ui.item("Bestiary tab").is_some());
+        assert!(ui.item("Treasure tab").is_some());
+        assert!(ui.item("Second screen").is_none());
     }
 
     /// Turning Companion window on and back off in one visit stores both. After the window was closed this

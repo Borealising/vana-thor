@@ -222,6 +222,23 @@ pub fn pool_chrome(body: [f32; 4], target: f32, gap: f32) -> PoolChrome {
     PoolChrome { list, lots, rules: [body[0], rules_y, w.min(width), h] }
 }
 
+impl PoolChrome {
+    /// Lot, Pass, Lot all, Pass all, and Loot Rules, as one band. The target strip sits above it.
+    pub fn band(&self) -> [f32; 4] {
+        let mut x0 = self.rules[0];
+        let mut y0 = self.rules[1];
+        let mut x1 = self.rules[0] + self.rules[2];
+        let mut y1 = self.rules[1] + self.rules[3];
+        for r in &self.lots {
+            x0 = x0.min(r[0]);
+            y0 = y0.min(r[1]);
+            x1 = x1.max(r[0] + r[2]);
+            y1 = y1.max(r[1] + r[3]);
+        }
+        [x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0)]
+    }
+}
+
 /// One pool row. `body` opens the item card. Waiting rows put Lot and Pass on the right.
 #[derive(Clone, Copy, Debug)]
 pub struct PoolRowGeom {
