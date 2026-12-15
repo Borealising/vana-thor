@@ -137,7 +137,8 @@ pub struct BakedSprite {
     pub cells: Vec<BakedCell>,
 }
 
-/// A cell's blend as its (enable, A, B, D) picks it (render::ui::Blend, FUN_1011bc10).
+/// A cell's blend as its (enable, A, B, D) picks it (render::ui::Blend; FUN_10120880 in 30261204_0 sets the D3D blend
+/// states from them, and blending off when the enable byte is 0 or for (0, 2, 0)).
 #[derive(Clone, Copy, PartialEq)]
 enum CellMode {
     Alpha,
@@ -149,8 +150,8 @@ enum CellMode {
 }
 
 impl Sprite {
-    /// Each cell's texels as FFXiMain draws them (FUN_1011c9c0's colours, the cell's blend), from `images`; None for
-    /// a sprite with no cells. Texels wrap as the UI sampler's ADDRESSU/V = WRAP.
+    /// Each cell's texels as FFXiMain draws them (its colours as FUN_10121630 in 30261204_0 scales them, 0x80 = 1.0;
+    /// its blend), from `images`; None for a sprite with no cells. Texels wrap as the UI sampler's ADDRESSU/V = WRAP.
     pub fn bake(&self, images: &HashMap<String, UiImage>) -> Option<BakedSprite> {
         let xs = self.cells.iter().flat_map(|c| c.corners.iter().map(|p| p[0]));
         let ys = self.cells.iter().flat_map(|c| c.corners.iter().map(|p| p[1]));
@@ -597,7 +598,7 @@ mod tests {
     }
 
     const WHITE: [[u8; 4]; 4] = [[0x80, 0x80, 0x80, 0x80]; 4];
-    /// Alpha 1.5, as FUN_1011adf0 loads a cell's full alpha.
+    /// Alpha 1.5, a cell's full alpha as `cell_color` loads it.
     const FULL: [[u8; 4]; 4] = [[0x80, 0x80, 0x80, 192]; 4];
 
     /// The colour multiply and its clamp go into the texels: a half-alpha texel under alpha 1.5 is 0.75, a whole one

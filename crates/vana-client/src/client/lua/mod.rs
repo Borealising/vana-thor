@@ -2919,7 +2919,7 @@ mod tests {
     }
 
     /// hud.image takes a PNG's path or a game sprite's library and index, one of them; a game sprite needs the game's
-    /// UI data, which a test has none of.
+    /// UI data, which this test does not lend.
     #[test]
     fn hud_image_names_its_picture_one_way() {
         let vm = Vm::new(
