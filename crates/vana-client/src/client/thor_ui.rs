@@ -6570,11 +6570,21 @@ impl Model {
             return;
         };
         let copy = super::thor_bestiary::card_copy(&detail);
+        let drop_text = super::thor_bestiary::drop_lines(&detail, |id| {
+            let table = world.item_info.as_ref().and_then(|c| c.item(id)).map(|it| it.name.clone());
+            super::thor_bestiary::drop_item_name(id, table.as_deref())
+        });
         let mut measure = |s: &str| gu.text_width(s);
         // `layout` is already the page above the bar, the same rectangle the list uses.
-        let geom =
-            super::thor_bestiary::card_layout(layout.body, layout.target, &copy.title, &copy.lines, &mut measure);
-        self.beast_lines = geom.lines.len().max(1);
+        let geom = super::thor_bestiary::card_layout(
+            layout.body,
+            layout.target,
+            &copy.title,
+            &copy.lines,
+            &drop_text,
+            &mut measure,
+        );
+        self.beast_lines = geom.rows.max(1);
         self.beast_max = geom.max_scroll;
         self.beast_scroll = self.beast_scroll.clamp(0.0, self.beast_max);
         let [_, y, _, fh] = geom.plate;
@@ -6597,6 +6607,13 @@ impl Model {
         let clip_top = geom.body_clip[1];
         let clip_bot = geom.body_clip[1] + geom.body_clip[3];
         for line in geom.lines.iter().skip(geom.title_n) {
+            let ly = line.y - scroll;
+            if ly + 16.0 < clip_top || ly > clip_bot {
+                continue;
+            }
+            gu.companion_text(&line.text, line.x, ly, 0, WHITE);
+        }
+        for line in &geom.drop_lines {
             let ly = line.y - scroll;
             if ly + 16.0 < clip_top || ly > clip_bot {
                 continue;

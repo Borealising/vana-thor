@@ -1,11 +1,12 @@
-//! What this character has seen and defeated, per monster kind.
+//! What this character has seen and defeated, per monster kind, and what those kills dropped.
 //!
 //! A kind is a name in a zone. Seen means it was in the entity list or on Wide Scan. Defeated
 //! follows LandSandBoat's battle messages (`data/enums/msg_basic.yaml`, `CMobEntity::Die`,
 //! `CCharEntity::Die`): 6 is "<actor> defeats <target>" with the actor the last attacker and the
 //! target the mob; 20 is "<target> falls to the ground" with the actor the dying entity itself
 //! (no last attacker, which is how a damage-over-time tick kills); 97 is "<target> was defeated
-//! by <actor>" and the target is the player. The record sits beside the config, one file per character.
+//! by <actor>" and the target is the player. A drop is one new treasure-pool add (s2c 0x0D2)
+//! from a mob this client counted a defeat for. The record sits beside the config, one file per character.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -17,13 +18,21 @@ use super::gmdata::{self, Catalog};
 
 const KIND_CAP: usize = 4096;
 const NAME_CAP: usize = 48;
+/// Item ids remembered per monster. A new id past this is ignored; one already stored still counts.
+const DROP_CAP: usize = 32;
+/// Gil in the pool is item 65535. The Gold field of s2c 0x0D2 is the same drop.
+pub const GIL: u16 = 65535;
 /// One saved line: `S`, a zone, a name of `NAME_CAP` chars (four bytes each), a defeat count,
 /// the first defeat, the last defeat and the first time it was seen. The last two dates are
-/// optional, so a file written before them still loads.
+/// optional, so a file written before them still loads. `D` lines after it are item id and count.
 const LINE_CAP: usize = 2 + 1 + 5 + 1 + NAME_CAP * 4 + 1 + 10 + 1 + 10 + 1 + 10 + 1 + 10 + 1;
-const FILE_CAP: u64 = 16 + (KIND_CAP * LINE_CAP) as u64;
+const DROP_LINE: usize = 2 + 1 + 5 + 1 + 10 + 1;
+const FILE_CAP: u64 = 16 + (KIND_CAP * (LINE_CAP + DROP_CAP * DROP_LINE)) as u64;
 const SAVE_GAP: Duration = Duration::from_secs(1);
 const OBSERVE_GAP: Duration = Duration::from_secs(1);
+const FALLEN_CAP: usize = 64;
+const PENDING_CAP: usize = 128;
+const GOLD_CAP: usize = 64;
 
 /// Whether this message is a defeat we record.
 ///
@@ -65,6 +74,8 @@ struct Kind {
     last: String,
     /// First time this kind was seen. Empty on a file saved before this field existed.
     seen: String,
+    /// Item id to how many pool adds this client counted. At most [`DROP_CAP`] ids.
+    drops: Vec<(u16, u32)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -82,6 +93,20 @@ pub struct Book {
     bad: bool,
     /// Do not write: a read failed and the old file is still at `path`.
     hold: bool,
+    /// Entity id, zone and name of a mob this client just counted a defeat for. Not saved.
+    /// The pool packet often arrives after the defeat line, and sometimes before it.
+    fallen: Vec<(u32, u16, String)>,
+    /// Pool adds seen before that mob's defeat line. Not saved.
+    pending: Vec<Pending>,
+    /// `(slot, start)` of a gil Gold field already counted, so a resend does not add it twice.
+    gold_seen: Vec<(u8, u32)>,
+}
+
+#[derive(Clone, Debug)]
+struct Pending {
+    id: u32,
+    zone: u16,
+    item: u16,
 }
 
 impl Book {
@@ -161,6 +186,7 @@ impl Book {
             first: String::new(),
             last: String::new(),
             seen: when,
+            drops: Vec::new(),
         });
         self.index.insert(key, at);
         self.dirty = true;
@@ -211,6 +237,119 @@ impl Book {
             self.defeat(zone, name, date);
         }
     }
+
+    /// The mob `id` just died in `zone`. A pool add that arrived first is counted now.
+    fn note_fallen(&mut self, id: u32, zone: u16, name: &str) {
+        let name = name.trim();
+        if id == 0 || zone == 0 || !name_ok(name) {
+            return;
+        }
+        if let Some(row) = self.fallen.iter_mut().find(|row| row.0 == id) {
+            row.1 = zone;
+            row.2 = name.to_string();
+        } else {
+            if self.fallen.len() >= FALLEN_CAP {
+                self.fallen.remove(0);
+            }
+            self.fallen.push((id, zone, name.to_string()));
+        }
+        self.take_pending(id, zone, name);
+    }
+
+    /// One new pool add, or a gil amount in the Gold field. A chest, or a dropper this client
+    /// did not see die, is not counted. A drop that arrives before the defeat line is held.
+    fn offer_drop(
+        &mut self,
+        zone_now: u16,
+        dropper: u32,
+        container: bool,
+        item: u16,
+        gold: u16,
+        slot: u8,
+        start: u32,
+        new_slot: bool,
+    ) -> bool {
+        if container || dropper == 0 || zone_now == 0 {
+            return false;
+        }
+        let mut add = Vec::new();
+        if new_slot && item != 0 {
+            add.push(item);
+        }
+        if gold > 0 && item != GIL {
+            let fresh = if item == 0 { self.gold_fresh(slot, start) } else { new_slot };
+            if fresh {
+                self.remember_gold(slot, start);
+                add.push(GIL);
+            }
+        }
+        if add.is_empty() {
+            return false;
+        }
+        if let Some(name) = self.fallen_name(dropper, zone_now) {
+            let mut credited = false;
+            for item in add {
+                credited |= self.add_drop(zone_now, &name, item);
+            }
+            return credited;
+        }
+        for item in add {
+            self.hold_drop(dropper, zone_now, item);
+        }
+        false
+    }
+
+    fn fallen_name(&self, id: u32, zone: u16) -> Option<String> {
+        self.fallen.iter().find(|row| row.0 == id && row.1 == zone).map(|row| row.2.clone())
+    }
+
+    fn hold_drop(&mut self, id: u32, zone: u16, item: u16) {
+        if self.pending.len() >= PENDING_CAP {
+            self.pending.remove(0);
+        }
+        self.pending.push(Pending { id, zone, item });
+    }
+
+    fn take_pending(&mut self, id: u32, zone: u16, name: &str) {
+        let mut left = Vec::new();
+        let mut add = Vec::new();
+        for row in self.pending.drain(..) {
+            if row.id == id && row.zone == zone {
+                add.push(row.item);
+            } else {
+                left.push(row);
+            }
+        }
+        self.pending = left;
+        for item in add {
+            self.add_drop(zone, name, item);
+        }
+    }
+
+    fn gold_fresh(&self, slot: u8, start: u32) -> bool {
+        !self.gold_seen.iter().any(|&(s, t)| s == slot && t == start)
+    }
+
+    fn remember_gold(&mut self, slot: u8, start: u32) {
+        if !self.gold_fresh(slot, start) {
+            return;
+        }
+        if self.gold_seen.len() >= GOLD_CAP {
+            self.gold_seen.remove(0);
+        }
+        self.gold_seen.push((slot, start));
+    }
+
+    fn add_drop(&mut self, zone: u16, name: &str, item: u16) -> bool {
+        let Some(at) = self.index.get(&index_key(zone, name)).copied() else { return false };
+        let stored = self.kinds.get_mut(at).is_some_and(|kind| store_drop(&mut kind.drops, item, 1));
+        if !stored {
+            return false;
+        }
+        self.dirty = true;
+        self.seq = self.seq.wrapping_add(1);
+        true
+    }
 }
 
 fn index_key(zone: u16, name: &str) -> (u16, String) {
@@ -219,6 +358,32 @@ fn index_key(zone: u16, name: &str) -> (u16, String) {
 
 fn name_ok(name: &str) -> bool {
     !name.is_empty() && name.chars().count() <= NAME_CAP && !name.chars().any(|c| c.is_control() || c == '\t')
+}
+
+/// Adds `count` to `item`, or stores a new id until [`DROP_CAP`].
+fn store_drop(drops: &mut Vec<(u16, u32)>, item: u16, count: u32) -> bool {
+    if item == 0 || count == 0 {
+        return false;
+    }
+    if let Some(row) = drops.iter_mut().find(|row| row.0 == item) {
+        row.1 = row.1.saturating_add(count);
+        return true;
+    }
+    if drops.len() >= DROP_CAP {
+        return false;
+    }
+    drops.push((item, count));
+    true
+}
+
+fn parse_drop(rest: &str) -> Option<(u16, u32)> {
+    let mut cols = rest.split('\t');
+    let item = cols.next()?.parse().ok()?;
+    let count = cols.next()?.parse().ok()?;
+    if cols.next().is_some() {
+        return None;
+    }
+    Some((item, count))
 }
 
 fn clean_date(date: &str) -> String {
@@ -305,6 +470,8 @@ pub fn load_at(path: &Path) -> Book {
 pub fn parse(text: &str) -> Book {
     let mut book = Book::default();
     let mut header = false;
+    // The monster the following `D` lines belong to. A bad `S` line clears it.
+    let mut attach: Option<usize> = None;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -317,11 +484,23 @@ pub fn parse(text: &str) -> Book {
             header = true;
             continue;
         }
+        if let Some(rest) = line.strip_prefix("D\t") {
+            if let Some(at) = attach
+                && let Some((item, count)) = parse_drop(rest)
+                && let Some(kind) = book.kinds.get_mut(at)
+            {
+                store_drop(&mut kind.drops, item, count);
+            }
+            continue;
+        }
         let mut cols = line.split('\t');
         if cols.next() != Some("S") {
             continue;
         }
-        let Ok(zone) = cols.next().unwrap_or("").parse::<u16>() else { continue };
+        let Ok(zone) = cols.next().unwrap_or("").parse::<u16>() else {
+            attach = None;
+            continue;
+        };
         let name = cols.next().unwrap_or("");
         let defeats: u32 = cols.next().unwrap_or("0").parse().unwrap_or(0);
         let first = cols.next().unwrap_or("");
@@ -329,16 +508,23 @@ pub fn parse(text: &str) -> Book {
         let last = cols.next().unwrap_or("");
         let seen_on = cols.next().unwrap_or("");
         if cols.next().is_some() {
+            attach = None;
             continue;
         }
         book.see(zone, name);
-        if let Some(kind) = book.find_mut(zone, name) {
+        let at = book.index.get(&index_key(zone, name)).copied();
+        if let Some(at) = at
+            && let Some(kind) = book.kinds.get_mut(at)
+        {
             if defeats > 0 {
                 kind.defeats = defeats;
                 kind.first = clean_date(first);
                 kind.last = clean_date(last);
             }
             kind.seen = clean_date(seen_on);
+            attach = Some(at);
+        } else {
+            attach = None;
         }
     }
     book.dirty = false;
@@ -359,6 +545,11 @@ pub fn save_at(path: &Path, book: &Book) -> bool {
             "S\t{}\t{}\t{}\t{}\t{}\t{}\n",
             kind.zone, kind.name, kind.defeats, kind.first, kind.last, kind.seen
         ));
+        for &(item, count) in kind.drops.iter().take(DROP_CAP) {
+            if item != 0 && count > 0 {
+                text.push_str(&format!("D\t{item}\t{count}\n"));
+            }
+        }
     }
     let mut tmp_name = path.as_os_str().to_owned();
     tmp_name.push(".tmp");
@@ -507,6 +698,39 @@ pub fn on_battle(w: &mut World, actor: u32, actor_index: u16, target: u32, messa
         ensure_loaded(w);
         let date = today();
         w.bestiary.defeat(w.pos_zone, &name, &date);
+        // After the row exists, so a pool packet that arrived first can be stored.
+        w.bestiary.note_fallen(target, w.pos_zone, &name);
+        let path = w.bestiary.path.clone();
+        flush(&mut w.bestiary, &path, Instant::now(), true);
+    }
+}
+
+/// A treasure-pool packet. Counts a new add from a mob this client defeated. A resend of the
+/// same slot, a chest or coffer, and a dropper we never saw die do not count. Gil in the Gold
+/// field counts as [`GIL`]. Saved on the same path as a defeat, not every frame.
+pub fn on_pool(
+    w: &mut World,
+    dropper: u32,
+    container: bool,
+    item: u16,
+    gold: u16,
+    slot: u8,
+    start: u32,
+    new_slot: bool,
+) {
+    #[cfg(not(any(test, target_os = "android")))]
+    {
+        let _ = (w, dropper, container, item, gold, slot, start, new_slot);
+    }
+    #[cfg(any(test, target_os = "android"))]
+    {
+        if w.name.is_empty() || w.pos_zone == 0 {
+            return;
+        }
+        ensure_loaded(w);
+        if !w.bestiary.offer_drop(w.pos_zone, dropper, container, item, gold, slot, start, new_slot) {
+            return;
+        }
         let path = w.bestiary.path.clone();
         flush(&mut w.bestiary, &path, Instant::now(), true);
     }
@@ -692,6 +916,8 @@ pub struct Detail {
     pub first: String,
     pub last: String,
     pub seen: String,
+    /// Item id and how many times it dropped, most frequent first.
+    pub drops: Vec<(u16, u32)>,
 }
 
 pub fn detail(book: &Book, cat: Option<&Catalog>, zone: u16, name: &str) -> Option<Detail> {
@@ -701,6 +927,7 @@ pub fn detail(book: &Book, cat: Option<&Catalog>, zone: u16, name: &str) -> Opti
     let first = kind.first.clone();
     let last = kind.last.clone();
     let seen = kind.seen.clone();
+    let drops = sorted_drops(&kind.drops);
     let mut family = String::new();
     let mut nm = false;
     let mut zone_names = Vec::new();
@@ -740,7 +967,50 @@ pub fn detail(book: &Book, cat: Option<&Catalog>, zone: u16, name: &str) -> Opti
         first,
         last,
         seen,
+        drops,
     })
+}
+
+fn sorted_drops(drops: &[(u16, u32)]) -> Vec<(u16, u32)> {
+    let mut rows: Vec<(u16, u32)> = drops.iter().copied().filter(|&(item, count)| item != 0 && count > 0).collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    rows
+}
+
+/// The name to print. The item table wins. Gil has no row there, so 65535 reads Gil.
+pub fn drop_item_name(id: u16, table: Option<&str>) -> String {
+    if let Some(name) = table.map(str::trim).filter(|s| !s.is_empty()) {
+        return name.to_string();
+    }
+    if id == GIL { "Gil".into() } else { id.to_string() }
+}
+
+fn percent(count: u32, kills: u32) -> u32 {
+    if kills == 0 {
+        return 0;
+    }
+    ((u64::from(count) * 100) / u64::from(kills)) as u32
+}
+
+/// `Item name   k / N   (p%)`.
+pub fn drop_rate(name: &str, count: u32, kills: u32) -> String {
+    format!("{name}   {count} / {kills}   ({}%)", percent(count, kills))
+}
+
+/// The Drops section under the other lines. "No drops seen yet" is only when this kind has
+/// defeats and nothing in the pool was counted.
+pub fn drop_lines(d: &Detail, mut name_of: impl FnMut(u16) -> String) -> Vec<String> {
+    let mut lines = vec![format!("Drops (from {} kills)", d.defeats)];
+    if d.drops.is_empty() {
+        if d.defeats > 0 {
+            lines.push("No drops seen yet".into());
+        }
+        return lines;
+    }
+    for &(item, count) in &d.drops {
+        lines.push(drop_rate(&name_of(item), count, d.defeats));
+    }
+    lines
 }
 
 fn zone_label(cat: Option<&Catalog>, id: u16) -> String {
@@ -792,10 +1062,10 @@ pub struct CardLine {
     pub width: f32,
 }
 
-/// The plate, in the same shape as the treasure item card. `drops` is an empty band under the
-/// text for a later job. `y` on a line and on `drops` is the unscrolled position. The first
-/// `title_n` lines stay put, beside the close control. The rest, and `drops`, scroll inside
-/// `body_clip`.
+/// The plate, in the same shape as the treasure item card. `y` on a line and on `drops` is the
+/// unscrolled position. The first `title_n` lines stay put, beside the close control. The rest,
+/// and the drop lines, scroll inside `body_clip`. `rows` is the count [`card_plate`] uses, so
+/// the close control stays on the same plate the card draws.
 #[derive(Clone, Debug)]
 pub struct CardLayout {
     pub plate: [f32; 4],
@@ -805,12 +1075,17 @@ pub struct CardLayout {
     /// Scrolling body and drops. Its top is under the title and under the close control.
     pub body_clip: [f32; 4],
     pub lines: Vec<CardLine>,
+    pub drop_lines: Vec<CardLine>,
+    /// The band the drop lines occupy. One text row when there are none yet.
     pub drops: [f32; 4],
+    /// Argument for [`card_plate`]. The plate adds one row for the first drop line.
+    pub rows: usize,
     pub content_h: f32,
     pub max_scroll: f32,
 }
 
-/// `text_lines` is the wrapped title and body. One more row is kept for drops.
+/// `text_lines` is the wrapped title and body, plus every drop row after the first. One more
+/// row is kept for the first drop line.
 pub fn card_plate(body: [f32; 4], target: f32, text_lines: usize) -> [f32; 4] {
     super::thor_logic::help_frame(body, target, text_lines.saturating_add(1).max(1))
 }
@@ -822,11 +1097,17 @@ pub fn close_at(plate: [f32; 4], target: f32) -> [f32; 4] {
     [(plate[0] + plate[2] - bw - 2.0).max(plate[0]), plate[1] + 2.0, bw, close_h]
 }
 
+fn wrap_rows(line: &str, width: f32, measure: &mut dyn FnMut(&str) -> f32) -> Vec<String> {
+    let rows = super::thor_chat::wrap_text(line, width, measure);
+    if rows.is_empty() { vec![String::new()] } else { rows }
+}
+
 pub fn card_layout(
     body: [f32; 4],
     target: f32,
     title: &str,
     lines: &[String],
+    drops_text: &[String],
     measure: &mut dyn FnMut(&str) -> f32,
 ) -> CardLayout {
     let probe = card_plate(body, target, 1);
@@ -839,15 +1120,16 @@ pub fn card_layout(
         if title.is_empty() { Vec::new() } else { super::thor_chat::wrap_text(title, title_w, measure) };
     let mut wrapped_body = Vec::new();
     for line in lines {
-        let rows = super::thor_chat::wrap_text(line, body_w, measure);
-        if rows.is_empty() {
-            wrapped_body.push(String::new());
-        } else {
-            wrapped_body.extend(rows);
-        }
+        wrapped_body.extend(wrap_rows(line, body_w, measure));
     }
-    let n = wrapped_title.len() + wrapped_body.len();
-    let plate = card_plate(body, target, n);
+    let mut wrapped_drops = Vec::new();
+    for line in drops_text {
+        wrapped_drops.extend(wrap_rows(line, body_w, measure));
+    }
+    // card_plate keeps one row for the first drop line. Further drop rows are added here.
+    let drop_rows = if wrapped_drops.is_empty() { 1 } else { wrapped_drops.len() };
+    let rows = wrapped_title.len() + wrapped_body.len() + drop_rows.saturating_sub(1);
+    let plate = card_plate(body, target, rows);
     let close = close_at(plate, target);
     let title_n = wrapped_title.len();
     let mut out = Vec::new();
@@ -865,11 +1147,21 @@ pub fn card_layout(
         out.push(CardLine { text: text.clone(), x: plate[0] + 8.0, y: plate[1] + y, width: body_w });
         y += TEXT_LINE;
     }
-    let drops = [plate[0] + 8.0, plate[1] + y, body_w, TEXT_LINE];
-    y += TEXT_LINE + 4.0;
+    let drop_top = plate[1] + y;
+    let mut drop_lines = Vec::new();
+    for text in &wrapped_drops {
+        drop_lines.push(CardLine { text: text.clone(), x: plate[0] + 8.0, y: plate[1] + y, width: body_w });
+        y += TEXT_LINE;
+    }
+    let drop_h = if drop_lines.is_empty() { TEXT_LINE } else { drop_lines.len() as f32 * TEXT_LINE };
+    if drop_lines.is_empty() {
+        y += TEXT_LINE;
+    }
+    y += 4.0;
+    let drops = [plate[0] + 8.0, drop_top, body_w, drop_h];
     let content_h = y;
     let max_scroll = (content_h - plate[3]).max(0.0);
-    CardLayout { plate, close, title_n, body_clip, lines: out, drops, content_h, max_scroll }
+    CardLayout { plate, close, title_n, body_clip, lines: out, drop_lines, drops, rows, content_h, max_scroll }
 }
 
 #[cfg(test)]
@@ -1033,6 +1325,8 @@ mod tests {
         assert!(copy.lines.iter().any(|l| l.contains("Funguar") && l.starts_with("Family")));
         assert!(copy.lines.iter().any(|l| l == "NM"));
         assert!(copy.lines.iter().all(|l| !l.contains("Drops")));
+        let lines = drop_lines(&d, |_| "Fire Crystal".into());
+        assert_eq!(lines, vec!["Drops (from 0 kills)".to_string()]);
     }
 
     #[test]
@@ -1049,6 +1343,8 @@ mod tests {
         assert_eq!(rabbit.first, "2026-02-01");
         assert!(rabbit.last.is_empty(), "a file from before last-defeat has no last date");
         assert!(rabbit.seen.is_empty());
+        assert!(rabbit.drops.is_empty(), "a file from before drops has none");
+        assert!(drop_lines(&rabbit, |_| "Gil".into()).iter().any(|l| l == "No drops seen yet"));
         let hare = detail(&old, None, 100, "Forest Hare").unwrap();
         assert_eq!(hare.defeats, 0);
         assert!(hare.seen.is_empty());
@@ -1090,7 +1386,7 @@ mod tests {
             let body =
                 [layout.body[0], layout.body[1], layout.body[2], (layout.body[3] - layout.target).max(layout.target)];
             let mut measure = |s: &str| s.chars().count() as f32 * 8.0;
-            let geom = card_layout(body, layout.target, title, &lines, &mut measure);
+            let geom = card_layout(body, layout.target, title, &lines, &[], &mut measure);
             let plate = geom.plate;
             assert!(plate[0] + 0.6 >= body[0] && plate[1] + 0.6 >= body[1], "{name} origin {plate:?}");
             assert!(plate[0] + plate[2] <= body[0] + body[2] + 0.6, "{name} right");
@@ -1148,7 +1444,7 @@ mod tests {
             let body =
                 [layout.body[0], layout.body[1], layout.body[2], (layout.body[3] - layout.target).max(layout.target)];
             let mut measure = |s: &str| s.chars().count() as f32 * 8.0;
-            let geom = card_layout(body, layout.target, title, &lines, &mut measure);
+            let geom = card_layout(body, layout.target, title, &lines, &[], &mut measure);
             let plate = geom.plate;
             let close = geom.close;
             let clip = geom.body_clip;
@@ -1189,6 +1485,206 @@ mod tests {
             if name == "narrow" {
                 assert!(geom.max_scroll > 4.0, "narrow card scrolls: {}", geom.max_scroll);
                 assert!(bare_hit, "narrow scroll never reaches the close control");
+            }
+        }
+    }
+
+    #[test]
+    fn a_mob_drop_is_credited_and_a_chest_or_stranger_is_not() {
+        let mut book = Book::default();
+        book.defeat(100, "Forest Hare", "2026-01-02");
+        book.note_fallen(42, 100, "Forest Hare");
+        let stamp = book.generation();
+        assert!(book.offer_drop(100, 42, false, 4096, 0, 0, 10, true), "a crystal");
+        assert!(book.generation() != stamp, "a recorded drop changes the bestiary frame stamp");
+        assert!(book.offer_drop(100, 42, false, GIL, 80, 1, 11, true), "gil item, Gold is not a second gil");
+        assert!(book.offer_drop(100, 42, false, 4350, 40, 2, 12, true), "an item and a gil amount");
+        let d = detail(&book, None, 100, "Forest Hare").unwrap();
+        assert_eq!(d.defeats, 1);
+        assert_eq!(d.drops.iter().find(|row| row.0 == 4096).map(|row| row.1), Some(1));
+        assert_eq!(d.drops.iter().find(|row| row.0 == GIL).map(|row| row.1), Some(2));
+        assert_eq!(d.drops.iter().find(|row| row.0 == 4350).map(|row| row.1), Some(1));
+        let stamp = book.generation();
+        assert!(!book.offer_drop(100, 42, true, 4096, 0, 3, 13, true), "a chest");
+        assert!(!book.offer_drop(100, 99, false, 500, 0, 3, 14, true), "a dropper we have not seen die");
+        assert!(!book.offer_drop(101, 42, false, 4096, 0, 4, 15, true), "another zone");
+        assert_eq!(book.generation(), stamp);
+        assert_eq!(
+            detail(&book, None, 100, "Forest Hare").unwrap().drops.iter().find(|row| row.0 == 4096).unwrap().1,
+            1
+        );
+        book.defeat(100, "Bee", "2026-01-02");
+        book.note_fallen(8, 100, "Bee");
+        assert!(detail(&book, None, 100, "Bee").unwrap().drops.is_empty(), "the stranger's drop is not the bee's");
+        assert_eq!(drop_item_name(GIL, None), "Gil");
+        assert_eq!(drop_item_name(GIL, Some(" Gil ")), "Gil");
+        assert_eq!(drop_item_name(4096, Some("Fire Crystal")), "Fire Crystal");
+        assert_eq!(drop_item_name(12, None), "12");
+    }
+
+    #[test]
+    fn a_resent_slot_is_not_counted_twice_and_an_early_drop_waits() {
+        let seen = std::time::Instant::now();
+        assert!(super::super::thor_loot::slot_is_new(0, 0, 0, None, 4096, 10));
+        assert!(!super::super::thor_loot::slot_is_new(2, 4096, 10, Some(seen), 4096, 10));
+        assert!(super::super::thor_loot::slot_is_new(2, 4096, 10, Some(seen), 4100, 11));
+        assert!(!super::super::thor_loot::slot_is_new(2, 4096, 10, Some(seen), 0, 10));
+        let mut book = Book::default();
+        assert!(!book.offer_drop(100, 42, false, 4096, 0, 0, 10, true), "the defeat line has not arrived");
+        book.defeat(100, "Forest Hare", "2026-01-02");
+        let stamp = book.generation();
+        book.note_fallen(42, 100, "Forest Hare");
+        assert!(book.generation() != stamp, "the held drop is recorded when the mob dies");
+        assert_eq!(detail(&book, None, 100, "Forest Hare").unwrap().drops, vec![(4096, 1)]);
+        let again = super::super::thor_loot::slot_is_new(2, 4096, 10, Some(seen), 4096, 10);
+        assert!(!book.offer_drop(100, 42, false, 4096, 0, 0, 10, again));
+        assert_eq!(detail(&book, None, 100, "Forest Hare").unwrap().drops, vec![(4096, 1)]);
+        assert!(book.offer_drop(100, 42, false, 0, 25, 1, 8, false));
+        assert!(!book.offer_drop(100, 42, false, 0, 25, 1, 8, false), "the same gil packet again");
+        assert_eq!(
+            detail(&book, None, 100, "Forest Hare").unwrap().drops.iter().find(|row| row.0 == GIL).unwrap().1,
+            1
+        );
+        // A second kill with nothing in the pool still counts.
+        book.defeat(100, "Forest Hare", "2026-01-03");
+        book.note_fallen(42, 100, "Forest Hare");
+        let d = detail(&book, None, 100, "Forest Hare").unwrap();
+        assert_eq!(d.defeats, 2);
+        let lines = drop_lines(&d, |id| if id == GIL { "Gil".into() } else { "Fire Crystal".into() });
+        assert_eq!(lines[0], "Drops (from 2 kills)");
+        assert!(lines.iter().any(|l| l == "Fire Crystal   1 / 2   (50%)"));
+        assert!(lines.iter().any(|l| l == "Gil   1 / 2   (50%)"));
+    }
+
+    #[test]
+    fn drop_rates_list_the_most_frequent_first_and_round_trip() {
+        let mut book = Book::default();
+        for _ in 0..4 {
+            book.defeat(100, "Forest Hare", "2026-01-04");
+        }
+        book.note_fallen(42, 100, "Forest Hare");
+        assert!(book.offer_drop(100, 42, false, 30, 0, 0, 1, true));
+        assert!(book.offer_drop(100, 42, false, 10, 0, 1, 2, true));
+        assert!(book.offer_drop(100, 42, false, 20, 0, 2, 3, true));
+        assert!(book.offer_drop(100, 42, false, 20, 0, 3, 4, true));
+        assert!(book.offer_drop(100, 42, false, 20, 0, 4, 5, true));
+        assert!(book.offer_drop(100, 42, false, 10, 0, 5, 6, true));
+        let d = detail(&book, None, 100, "Forest Hare").unwrap();
+        assert_eq!(d.drops, vec![(20, 3), (10, 2), (30, 1)]);
+        let lines = drop_lines(&d, |id| match id {
+            20 => "Fire Crystal".into(),
+            10 => "Hare Meat".into(),
+            _ => "Rabbit Hide".into(),
+        });
+        assert_eq!(
+            lines,
+            vec![
+                "Drops (from 4 kills)".to_string(),
+                "Fire Crystal   3 / 4   (75%)".into(),
+                "Hare Meat   2 / 4   (50%)".into(),
+                "Rabbit Hide   1 / 4   (25%)".into(),
+            ]
+        );
+        let dir = std::env::temp_dir().join(format!("thor-beast-drop-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("A-B.txt");
+        assert!(save_at(&path, &book));
+        let loaded = load_at(&path);
+        assert_eq!(detail(&loaded, None, 100, "Forest Hare").unwrap().drops, d.drops);
+        assert!(loaded.fallen.is_empty() && loaded.pending.is_empty(), "a death id is not stored");
+        let text = "V1\nS\t100\tForest Hare\t4\t2026-01-04\t2026-01-04\t2026-01-01\nD\tnope\nD\t20\t3\nD\t20\t1\textra\nS\t100\tBee\t1\t2026-01-04\t\t\textra\nD\t10\t9\n";
+        let parsed = parse(text);
+        assert_eq!(detail(&parsed, None, 100, "Forest Hare").unwrap().drops, vec![(20, 3)]);
+        assert!(detail(&parsed, None, 100, "Bee").is_none(), "a bad row does not take the next drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_monster_keeps_at_most_thirty_two_drop_ids() {
+        let mut book = Book::default();
+        book.defeat(100, "Forest Hare", "2026-01-02");
+        book.note_fallen(42, 100, "Forest Hare");
+        for id in 1..=32 {
+            assert!(book.offer_drop(100, 42, false, id, 0, 0, u32::from(id), true), "{id}");
+        }
+        let stamp = book.generation();
+        assert!(!book.offer_drop(100, 42, false, 33, 0, 0, 33, true), "a 33rd id");
+        assert_eq!(book.generation(), stamp);
+        assert!(book.offer_drop(100, 42, false, 1, 0, 0, 34, true), "an id already stored still counts");
+        let d = detail(&book, None, 100, "Forest Hare").unwrap();
+        assert_eq!(d.drops.len(), 32);
+        assert!(d.drops.iter().all(|row| row.0 != 33));
+        assert_eq!(d.drops.iter().find(|row| row.0 == 1).unwrap().1, 2);
+        assert_eq!(d.drops[0].0, 1, "the repeated id is the most frequent");
+        let mut bare = Book::default();
+        bare.defeat(100, "Wild Rabbit", "2026-01-02");
+        let d = detail(&bare, None, 100, "Wild Rabbit").unwrap();
+        let lines = drop_lines(&d, |_| "x".to_string());
+        assert_eq!(lines, vec!["Drops (from 1 kills)".to_string(), "No drops seen yet".to_string()]);
+    }
+
+    #[test]
+    fn drop_lines_scroll_with_the_body_on_three_screens() {
+        let title = "Forest Hare";
+        let lines = vec![
+            "Family  Rabbit".into(),
+            "Zone  West Ronfaure".into(),
+            "Level  2-4".into(),
+            "Defeated  12".into(),
+            "First defeated  2026-01-02".into(),
+            "Last defeated  2026-12-14".into(),
+            "First seen  2026-01-01".into(),
+        ];
+        let mut drops = vec!["Drops (from 12 kills)".into()];
+        for i in 0..24 {
+            drops.push(format!("Fire Crystal {i}   {i} / 12   ({}%)", i * 100 / 12));
+        }
+        drops.push(format!("A Very Long Drop Name That Has To Wrap {}", "Crystal ".repeat(12)));
+        let screens =
+            [([1240u32, 1080], 2.5_f32, "landscape"), ([1080, 1920], 3.0, "portrait"), ([800, 480], 2.0, "narrow")];
+        for (px, density, name) in screens {
+            let layout = super::super::thor_logic::screen_layout(px, density);
+            let body =
+                [layout.body[0], layout.body[1], layout.body[2], (layout.body[3] - layout.target).max(layout.target)];
+            let mut measure = |s: &str| s.chars().count() as f32 * 8.0;
+            let geom = card_layout(body, layout.target, title, &lines, &drops, &mut measure);
+            let plate = geom.plate;
+            let close = geom.close;
+            let clip = geom.body_clip;
+            assert!(plate[0] + 0.6 >= body[0] && plate[1] + 0.6 >= body[1], "{name} origin");
+            assert!(plate[0] + plate[2] <= body[0] + body[2] + 0.6, "{name} right");
+            assert!(plate[1] + plate[3] <= body[1] + body[3] + 0.6, "{name} bottom");
+            assert!(clip[1] + 0.6 >= close[1] + close[3], "{name} the X stays above the scrolling band");
+            assert_eq!(geom.rows, geom.lines.len() + geom.drop_lines.len().saturating_sub(1));
+            assert!(geom.drop_lines.len() >= drops.len(), "{name} wrapped");
+            assert!(geom.drop_lines.iter().any(|line| line.text.contains("Drops (from 12 kills)")));
+            let meets = |a: [f32; 4], b: [f32; 4]| {
+                a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+            };
+            for line in &geom.drop_lines {
+                let width_of = |s: &str| s.chars().count() as f32 * 8.0;
+                assert!(
+                    width_of(&line.text) <= line.width + 0.6 || line.text.chars().count() <= 1,
+                    "{name} {:?}",
+                    line.text
+                );
+                assert!(line.y + 0.6 >= clip[1], "{name} drop starts in the title band: {}", line.text);
+                assert!(line.x + line.width <= plate[0] + plate[2] + 0.6, "{name} line past the plate");
+                let into = (line.y - clip[1]).clamp(0.0, geom.max_scroll);
+                let ly = line.y - into;
+                assert!(ly + 0.6 >= clip[1] && ly <= clip[1] + clip[3] + 0.6, "{name} cannot scroll into view");
+                for scroll in [0.0, into, geom.max_scroll] {
+                    let ly = line.y - scroll;
+                    let top = ly.max(clip[1]);
+                    let bot = (ly + 16.0).min(clip[1] + clip[3]);
+                    if bot > top + 0.5 {
+                        let drawn = [line.x, top, line.width, bot - top];
+                        assert!(!meets(drawn, close), "{name} scroll {scroll} covers the X: {}", line.text);
+                    }
+                }
+            }
+            if name == "narrow" {
+                assert!(geom.max_scroll > 4.0, "narrow card scrolls the drops: {}", geom.max_scroll);
             }
         }
     }

@@ -64,30 +64,33 @@ pub(super) fn on_list(w: &mut World, l: TrophyList) {
         let me = w.my_id;
         line(w, 0x13, Some(me), l.target, l.gold as i32, Default::default());
     }
-    let Some(s) = w.treasure.get_mut(l.slot as usize) else { return };
+    let Some(prev) = w.treasure.get(l.slot as usize).map(|s| (s.state, s.item, s.start, s.seen)) else { return };
+    let new_slot = super::thor_loot::slot_is_new(prev.0, prev.1, prev.2, prev.3, l.item, l.start);
     if l.item == 0 {
-        *s = Slot { state: 3, ..Default::default() };
-        return;
+        w.treasure[l.slot as usize] = Slot { state: 3, ..Default::default() };
+    } else {
+        let high = l.loot_id != 0;
+        let seen =
+            super::thor_loot::keep_seen(prev.0, prev.1, prev.2, prev.3, l.item, l.start, std::time::Instant::now());
+        w.treasure[l.slot as usize] = Slot {
+            state: 2,
+            item: l.item,
+            qty: l.qty,
+            from: l.target,
+            start: l.start,
+            seen,
+            acted: l.entry as u32,
+            own_lot: l.own_lot,
+            high_lot: if high { l.loot_point } else { 0 },
+            high_id: if high { l.loot_id } else { 0 },
+            high_name: if high { l.loot_name } else { String::new() },
+        };
+        if l.target != 0 {
+            line(w, if l.container { 0xda } else { 0x10 }, None, l.target, l.item as i32, Default::default());
+        }
     }
-    let high = l.loot_id != 0;
-    let seen =
-        super::thor_loot::keep_seen(s.state, s.item, s.start, s.seen, l.item, l.start, std::time::Instant::now());
-    *s = Slot {
-        state: 2,
-        item: l.item,
-        qty: l.qty,
-        from: l.target,
-        start: l.start,
-        seen,
-        acted: l.entry as u32,
-        own_lot: l.own_lot,
-        high_lot: if high { l.loot_point } else { 0 },
-        high_id: if high { l.loot_id } else { 0 },
-        high_name: if high { l.loot_name } else { String::new() },
-    };
-    if l.target != 0 {
-        line(w, if l.container { 0xda } else { 0x10 }, None, l.target, l.item as i32, Default::default());
-    }
+    // One new pool add. A resend of this slot is not a second drop. Chests are ignored inside.
+    super::thor_bestiary::on_pool(w, l.target, l.container, l.item, l.gold, l.slot, l.start, new_slot);
 }
 
 /// 0x0D3 by JudgeFlg: 0 a lot (0x11 "X's lot for the Y: N points."), 1 won (that lot line, then 0x12 "X obtains
