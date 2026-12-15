@@ -1284,11 +1284,10 @@ pub fn card_plate(body: [f32; 4], target: f32, text_lines: usize) -> [f32; 4] {
     super::thor_logic::help_frame(body, target, text_lines.saturating_add(1).max(1))
 }
 
+/// The card's close control. The same square as an item card, so the painted X, a fresh
+/// hit and the pad hand share one rectangle.
 pub fn close_at(plate: [f32; 4], target: f32) -> [f32; 4] {
-    let bh = target.min(plate[3]).max(1.0);
-    let bw = bh.min(plate[2]);
-    let close_h = (bh * 0.85).min((plate[3] - 4.0).max(1.0));
-    [(plate[0] + plate[2] - bw - 2.0).max(plate[0]), plate[1] + 2.0, bw, close_h]
+    super::thor_logic::help_close(plate, target)
 }
 
 fn wrap_rows(line: &str, width: f32, measure: &mut dyn FnMut(&str) -> f32) -> Vec<String> {

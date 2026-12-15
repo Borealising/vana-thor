@@ -1115,6 +1115,7 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
     if page.beast_card && page.tab == thor_logic::BESTIARY_TAB {
         let help_layout = thor_logic::help_page(layout, bar.occlude);
         let plate = super::thor_bestiary::card_plate(help_layout.body, help_layout.target, page.beast_lines.max(1));
+        // Same square as `close_at` and a fresh hit on the X.
         push(&mut out, Wid::Close, super::thor_bestiary::close_at(plate, help_layout.target));
         push_nav(&mut out, &help_layout, page, &pins, pin_n);
         return out;

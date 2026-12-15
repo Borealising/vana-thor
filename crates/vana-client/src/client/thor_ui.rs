@@ -637,6 +637,8 @@ pub struct Model {
     beast_rows: Vec<super::thor_bestiary::Row>,
     /// The open detail card. The name is the kind, not a row index, so a filter change cannot swap it.
     beast_card: Option<BeastPick>,
+    /// The list row that opened the card. Closing the card puts the pad back there.
+    beast_from: Option<u16>,
     beast_scroll: f32,
     beast_max: f32,
     /// Wrapped lines from the last paint. The pad's Close button uses the same plate.
@@ -1167,6 +1169,7 @@ impl Model {
             beast_note: String::new(),
             beast_rows: Vec::new(),
             beast_card: None,
+            beast_from: None,
             beast_scroll: 0.0,
             beast_max: 0.0,
             beast_lines: 1,
@@ -1446,22 +1449,24 @@ impl Model {
         h ^= (self.menu_scroll as u32) as u64 ^ (self.key_scroll as u32 as u64) << 8;
         h ^= (self.web_focus as u64) << 22;
         h ^= (self.android_kb as u64) << 25;
-        h ^= (self.ime_note.len() as u64) << 26 ^ (self.ime_tell_to.as_ref().map_or(0, |n| n.len() + 1) as u64) << 34;
-        h ^= (self.gm_tab as u64) << 33;
+        h ^= (self.ime_note.len() as u64) << 26;
         h ^= (self.time_tab as u64) << 35;
         h ^= (self.progress_tab as u64) << 36;
         h ^= (self.treasure_tab as u64) << 37;
-        h ^= (self.rules.on as u64) << 40
-            ^ (self.rules.pass_rest as u64) << 41
-            ^ (self.rules.drop as u64) << 42
-            ^ (self.rules.stack as u64) << 43;
+        h ^= (self.rules.on as u64) << 40 ^ (self.rules.drop as u64) << 42 ^ (self.rules.stack as u64) << 43;
         h ^= (self.rules_installed as u64) << 44
             ^ (self.rules_enabled as u64) << 45
             ^ (self.tracker_installed as u64) << 46
             ^ (self.loot_rx.is_some() as u64) << 47;
         h ^= (self.bestiary_tab as u64) << 49 ^ (self.beast_all as u64) << 50 ^ (self.beast_nm as u64) << 51;
         // These used to share bits with the fields above (a note's length, the slot, the family).
+        // pass_rest and the server menu both used bit 41. A tell name's length started at bit 34
+        // and ran into the tab flags beside gm_tab (bit 33). Folding keeps each change on its own.
         let fold = |h: u64, v: u64| h.wrapping_mul(0x100000001b3).wrapping_add(v);
+        h = fold(h, self.rules.pass_rest as u64);
+        h = fold(h, self.server_menu as u64);
+        h = fold(h, self.gm_tab as u64);
+        h = fold(h, self.ime_tell_to.as_ref().map_or(0, |n| n.len() + 1) as u64);
         h = fold(h, self.target_bits);
         let pick = self.pool_at.map(|p| p.slot as u64 ^ (p.item as u64) << 8 ^ p.start as u64).unwrap_or(0);
         h = fold(h, pick);
@@ -1551,7 +1556,6 @@ impl Model {
         h ^= self.ask_text.len() as u64 ^ self.camp_name.len() as u64;
         h ^= self.camp_lo as u64 ^ (self.camp_hi as u64) << 8;
         h ^= (self.pending.is_some() as u64) ^ (self.ask.is_some() as u64) << 1;
-        h ^= (self.server_menu as u64) << 41;
         h ^= self.gm_menu_n as u64;
         h ^= self.gm_menu_scroll.to_bits() as u64;
         h ^= self.gm_menu_cursor as u64;
@@ -2721,6 +2725,16 @@ impl Model {
         self.act(Kind::Tab(n), w, span);
     }
 
+    /// Drop the detail card. The pad goes back to the row that opened it.
+    fn close_beast_card(&mut self) {
+        let opened = self.beast_from.take();
+        let was_open = self.beast_card.take().is_some();
+        self.beast_scroll = 0.0;
+        if was_open && let Some(row) = opened {
+            self.focus = Some(super::thor_focus::Wid::BeastRow(row));
+        }
+    }
+
     fn pad_back(&mut self) -> bool {
         if self.nav_sheet {
             self.nav_sheet = false;
@@ -2742,8 +2756,7 @@ impl Model {
             return false;
         }
         if self.beast_card.is_some() {
-            self.beast_card = None;
-            self.beast_scroll = 0.0;
+            self.close_beast_card();
             self.hits_stale = true;
             return false;
         }
@@ -3319,6 +3332,7 @@ impl Model {
             let bar = self.current_nav(&layout);
             let help_layout = thor_logic::help_page(&layout, bar.occlude);
             let plate = super::thor_bestiary::card_plate(help_layout.body, help_layout.target, self.beast_lines.max(1));
+            // Same square as `close_at` (the item card's `help_close`) and the pad's Close widget.
             let close = super::thor_bestiary::close_at(plate, help_layout.target);
             if in_rect(p, close) || (in_rect(p, help_layout.body) && !in_rect(p, plate)) {
                 return Some(Kind::Close);
@@ -3464,10 +3478,7 @@ impl Model {
                 self.help = None;
                 self.gear = None;
             }
-            thor_logic::BackLayer::Beast => {
-                self.beast_card = None;
-                self.beast_scroll = 0.0;
-            }
+            thor_logic::BackLayer::Beast => self.close_beast_card(),
             thor_logic::BackLayer::Picker => self.picker_back(),
             thor_logic::BackLayer::Pins => {
                 self.pins_open = false;
@@ -3831,6 +3842,7 @@ impl Model {
         self.gear = None;
         self.beast_card = None;
         self.beast_scroll = 0.0;
+        self.beast_from = None;
         self.scroll = 0.0;
         self.party_scroll = 0.0;
         self.key_scroll = 0.0;
@@ -3920,8 +3932,7 @@ impl Model {
                 self.hits_stale = true;
                 self.help = None;
                 self.gear = None;
-                self.beast_card = None;
-                self.beast_scroll = 0.0;
+                self.close_beast_card();
             }
             Kind::Bag(c) => {
                 self.hits_stale = true;
@@ -4281,6 +4292,7 @@ impl Model {
                     && !row.unseen
                 {
                     self.beast_card = Some(BeastPick { zone: row.zone, name: row.name.clone() });
+                    self.beast_from = Some(i);
                     self.beast_scroll = 0.0;
                     self.beast_lines = 8;
                     // The card is not in this frame's hits. The next tap reads the layout, including a tap outside it.
@@ -4289,8 +4301,7 @@ impl Model {
             }
             Kind::TargetCard => self.open_target_card(w),
             Kind::Beast(i) => {
-                self.beast_card = None;
-                self.beast_scroll = 0.0;
+                self.close_beast_card();
                 self.beast_key = u64::MAX;
                 self.scroll = 0.0;
                 match i {
@@ -5331,6 +5342,7 @@ impl Model {
             self.scroll = 0.0;
             self.beast_card = None;
             self.beast_scroll = 0.0;
+            self.beast_from = None;
         }
     }
 
@@ -5540,8 +5552,7 @@ impl Model {
         if self.fact_zone == zone && self.fact_name == name && self.fact_stamp == stamp {
             return;
         }
-        let (_family, nm, est) =
-            super::thor_bestiary::catalog_facts(super::gmdata::catalog().as_deref(), zone, name);
+        let (_family, nm, est) = super::thor_bestiary::catalog_facts(super::gmdata::catalog().as_deref(), zone, name);
         self.fact_zone = zone;
         self.fact_name = name.to_string();
         self.fact_stamp = stamp;
@@ -5616,6 +5627,7 @@ impl Model {
         self.change_tab(super::thor_logic::BESTIARY_TAB, w);
         if self.tab == super::thor_logic::BESTIARY_TAB {
             self.beast_card = Some(BeastPick { zone, name });
+            self.beast_from = None;
             self.beast_scroll = 0.0;
             self.beast_lines = 8;
             self.hits_stale = true;
@@ -6824,7 +6836,7 @@ impl Model {
             self.button(gu, *r, &fit_label(gu, labels[i], r[2] - 8.0), Kind::Beast(i as u8));
         }
         if w.is_none() {
-            self.beast_card = None;
+            self.close_beast_card();
             self.page_max = 0.0;
             return;
         }
@@ -6899,12 +6911,12 @@ impl Model {
     fn paint_beast_card(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         let Some(pick) = self.beast_card.clone() else { return };
         let Some(world) = w else {
-            self.beast_card = None;
+            self.close_beast_card();
             return;
         };
         let cat = super::gmdata::catalog();
         let Some(detail) = super::thor_bestiary::detail(&world.bestiary, cat.as_deref(), pick.zone, &pick.name) else {
-            self.beast_card = None;
+            self.close_beast_card();
             return;
         };
         let copy = super::thor_bestiary::card_copy(&detail);
@@ -16939,11 +16951,42 @@ mod tests {
         m.focus = Some(super::super::thor_focus::Wid::BeastRow(1));
         m.apply_pad(&[3], [0.0; 6], false, 0.016, None, &layout, &mut span);
         assert_eq!(m.beast_card.as_ref().map(|p| p.name.as_str()), Some("Funguar"));
+        let open = m.page_widgets(&layout, &m.focus_in(), &[]);
+        m.place_hand(&open);
+        assert_eq!(m.focus, Some(Wid::Close), "the pad moves onto the card");
         assert!(m.system_back(None));
         assert!(m.beast_card.is_none(), "Back closes the card");
+        let closed = m.page_widgets(&layout, &m.focus_in(), &[]);
+        m.place_hand(&closed);
+        assert_eq!(m.focus, Some(Wid::BeastRow(1)), "Back returns to the row that opened the card");
+        assert!(closed.iter().any(|w| w.id == Wid::BeastRow(1)));
+        assert_ne!(closed.first().map(|w| w.id), Some(Wid::BeastRow(1)), "the row is not simply the first widget");
         m.beast_card = Some(super::BeastPick { zone: 101, name: "Hare".into() });
         assert!(!m.pad_back(), "pad Back stays on the companion");
         assert!(m.beast_card.is_none());
+    }
+
+    #[test]
+    fn the_bestiary_close_is_the_item_card_square() {
+        let mut m = Model::new();
+        m.tab = thor_logic::BESTIARY_TAB;
+        m.bestiary_tab = true;
+        m.beast_card = Some(super::BeastPick { zone: 100, name: "Funguar".into() });
+        m.beast_lines = 8;
+        let screen = [1240u32, 1080];
+        let layout = thor_logic::screen_layout(screen, 2.5);
+        let ws = m.page_widgets(&layout, &m.focus_in(), &[]);
+        let widget = ws.iter().find(|w| w.id == Wid::Close).expect("the pad's close control");
+        let bar = m.current_nav(&layout);
+        let help_layout = thor_logic::help_page(&layout, bar.occlude);
+        let plate = super::super::thor_bestiary::card_plate(help_layout.body, help_layout.target, m.beast_lines);
+        let at = super::super::thor_bestiary::close_at(plate, help_layout.target);
+        assert_eq!(at, thor_logic::help_close(plate, help_layout.target));
+        assert_eq!(widget.rect, at, "the pad, close_at and a fresh hit share one square");
+        assert!((at[2] - at[3]).abs() < 0.01, "the close plate is square {at:?}");
+        let mid = [at[0] + at[2] * 0.5, at[1] + at[3] * 0.5];
+        m.hits_stale = true;
+        assert!(matches!(m.fresh_hit(mid, screen, None), Some(Kind::Close)));
     }
 
     #[test]
@@ -17666,6 +17709,189 @@ mod tests {
             let missing: Vec<_> = (0..n).filter(|i| !seen[*i]).collect();
             assert!(missing.is_empty(), "unreachable tabs {missing:?} on {px:?} d={density}");
         }
+    }
+
+    /// Index 0 of every variant. A new `Wid` fails this match until its sample is added.
+    fn wid_zero(id: Wid) -> Wid {
+        match id {
+            Wid::Tab(_) => Wid::Tab(0),
+            Wid::Menu => Wid::Menu,
+            Wid::NavMore => Wid::NavMore,
+            Wid::NavShrink => Wid::NavShrink,
+            Wid::NavClose => Wid::NavClose,
+            Wid::Zoom(_) => Wid::Zoom(0),
+            Wid::Filter(_) => Wid::Filter(0),
+            Wid::AutoScan => Wid::AutoScan,
+            Wid::MapNames => Wid::MapNames,
+            Wid::MapPins => Wid::MapPins,
+            Wid::MapDraw => Wid::MapDraw,
+            Wid::MapClear => Wid::MapClear,
+            Wid::MapTools => Wid::MapTools,
+            Wid::MapToolsClose => Wid::MapToolsClose,
+            Wid::Map => Wid::Map,
+            Wid::Gear(_) => Wid::Gear(0),
+            Wid::Status => Wid::Status,
+            Wid::Levels => Wid::Levels,
+            Wid::Bag(_) => Wid::Bag(0),
+            Wid::Sort => Wid::Sort,
+            Wid::Pack => Wid::Pack,
+            Wid::Item(_) => Wid::Item(0),
+            Wid::List => Wid::List,
+            Wid::Party(_) => Wid::Party(0),
+            Wid::Channel(_) => Wid::Channel(0),
+            Wid::Key(_) => Wid::Key(0),
+            Wid::Chip(_) => Wid::Chip(0),
+            Wid::Search => Wid::Search,
+            Wid::Wiki(_) => Wid::Wiki(0),
+            Wid::Quest(_) => Wid::Quest(0),
+            Wid::Web => Wid::Web,
+            Wid::Close => Wid::Close,
+            Wid::Page(_) => Wid::Page(0),
+            Wid::Swipe(_) => Wid::Swipe(0),
+            Wid::ChatTab(_) => Wid::ChatTab(0),
+            Wid::ChatLine(_) => Wid::ChatLine(0),
+            Wid::ChatReply => Wid::ChatReply,
+            Wid::ChatJump => Wid::ChatJump,
+            Wid::Emote(_) => Wid::Emote(0),
+            Wid::EmoteMotion => Wid::EmoteMotion,
+            Wid::Gm(_) => Wid::Gm(0),
+            Wid::Camp(_) => Wid::Camp(0),
+            Wid::Spot(_, _) => Wid::Spot(0, 0),
+            Wid::Pick(_) => Wid::Pick(0),
+            Wid::GmRow(_) => Wid::GmRow(0),
+            Wid::GmZone => Wid::GmZone,
+            Wid::GmBack => Wid::GmBack,
+            Wid::GmFallback => Wid::GmFallback,
+            Wid::Prompt(_) => Wid::Prompt(0),
+            Wid::PromptBack => Wid::PromptBack,
+            Wid::Guide(_, _) => Wid::Guide(0, 0),
+            Wid::Warp(_) => Wid::Warp(0),
+            Wid::Prog(_) => Wid::Prog(0),
+            Wid::Time(_) => Wid::Time(0),
+            Wid::QuestStep(_, _) => Wid::QuestStep(0, 0),
+            Wid::Pool(_) => Wid::Pool(0),
+            Wid::RowBubble(_, _) => Wid::RowBubble(0, 0),
+            Wid::Loot(_) => Wid::Loot(0),
+            Wid::Bubble(_) => Wid::Bubble(0),
+            Wid::Rule(_) => Wid::Rule(0),
+            Wid::LootRules => Wid::LootRules,
+            Wid::RulesBack => Wid::RulesBack,
+            Wid::Beast(_) => Wid::Beast(0),
+            Wid::BeastRow(_) => Wid::BeastRow(0),
+            Wid::Cross(_) => Wid::Cross(0),
+            Wid::CrossBar(_) => Wid::CrossBar(0),
+            Wid::CrossRow(_) => Wid::CrossRow(0),
+        }
+    }
+
+    #[test]
+    fn wid_bits_tags_are_distinct() {
+        let samples = [
+            Wid::Tab(0),
+            Wid::Menu,
+            Wid::NavMore,
+            Wid::NavShrink,
+            Wid::NavClose,
+            Wid::Zoom(0),
+            Wid::Filter(0),
+            Wid::AutoScan,
+            Wid::MapNames,
+            Wid::MapPins,
+            Wid::MapDraw,
+            Wid::MapClear,
+            Wid::MapTools,
+            Wid::MapToolsClose,
+            Wid::Map,
+            Wid::Gear(0),
+            Wid::Status,
+            Wid::Levels,
+            Wid::Bag(0),
+            Wid::Sort,
+            Wid::Pack,
+            Wid::Item(0),
+            Wid::List,
+            Wid::Party(0),
+            Wid::Channel(0),
+            Wid::Key(0),
+            Wid::Chip(0),
+            Wid::Search,
+            Wid::Wiki(0),
+            Wid::Quest(0),
+            Wid::Web,
+            Wid::Close,
+            Wid::Page(0),
+            Wid::Swipe(0),
+            Wid::ChatTab(0),
+            Wid::ChatLine(0),
+            Wid::ChatReply,
+            Wid::ChatJump,
+            Wid::Emote(0),
+            Wid::EmoteMotion,
+            Wid::Gm(0),
+            Wid::Camp(0),
+            Wid::Spot(0, 0),
+            Wid::Pick(0),
+            Wid::GmRow(0),
+            Wid::GmZone,
+            Wid::GmBack,
+            Wid::GmFallback,
+            Wid::Prompt(0),
+            Wid::PromptBack,
+            Wid::Guide(0, 0),
+            Wid::Warp(0),
+            Wid::Prog(0),
+            Wid::Time(0),
+            Wid::QuestStep(0, 0),
+            Wid::Pool(0),
+            Wid::RowBubble(0, 0),
+            Wid::Loot(0),
+            Wid::Bubble(0),
+            Wid::Rule(0),
+            Wid::LootRules,
+            Wid::RulesBack,
+            Wid::Beast(0),
+            Wid::BeastRow(0),
+            Wid::Cross(0),
+            Wid::CrossBar(0),
+            Wid::CrossRow(0),
+        ];
+        let mut tags = std::collections::BTreeMap::new();
+        for id in samples {
+            assert_eq!(wid_zero(id), id, "sample is index 0 of {id:?}");
+            let tag = super::wid_bits(id) >> 16;
+            if let Some(prev) = tags.insert(tag, id) {
+                panic!("Wid tag {tag} is shared by {prev:?} and {id:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn stamp_folds_the_bits_that_used_to_overlap() {
+        let mut m = Model::new();
+        let base = m.stamp();
+        m.rules.pass_rest = true;
+        let pass = m.stamp();
+        m.rules.pass_rest = false;
+        m.server_menu = true;
+        let menu = m.stamp();
+        assert_ne!(pass, base);
+        assert_ne!(menu, base);
+        assert_ne!(pass, menu, "pass_rest must not hash as the server menu");
+        m.server_menu = false;
+        m.gm_tab = true;
+        let gm = m.stamp();
+        m.gm_tab = false;
+        m.ime_tell_to = Some("A".into());
+        let ime = m.stamp();
+        m.ime_tell_to = None;
+        // Time is on by default. Turning it off must not land on the tell-name hash.
+        m.time_tab = false;
+        let time = m.stamp();
+        assert_ne!(gm, base);
+        assert_ne!(ime, base);
+        assert_ne!(time, base);
+        assert_ne!(gm, ime);
+        assert_ne!(ime, time, "a one-letter tell name must not hash as the Time tab");
     }
 
     #[test]
