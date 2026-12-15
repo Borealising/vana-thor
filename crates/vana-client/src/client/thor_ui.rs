@@ -4721,7 +4721,7 @@ impl Model {
         self.cross_cover_rect = Some(live.backing);
         self.hits.push((live.backing, Kind::CrossCover));
         let b = live.backing;
-        gu.rect(b[0], b[1], b[2], b[3], [0.07, 0.08, 0.11, 1.0]);
+        draw_ffxi_window(gu, b);
         let name = super::thor_cross::SIDE_NAME[side as usize];
         gu.companion_text(name, live.title_at[0], live.title_at[1], 0, WHITE);
         for cell in &live.cells {
@@ -7035,8 +7035,11 @@ impl Model {
         let sheet = thor_logic::nav_sheet(layout, &ids, n);
         draw_ffxi_window(gu, sheet.panel);
         self.hits.push((sheet.panel, Kind::NavGrab));
+        let title_x = sheet.panel[0] + thor_logic::SHEET_RADIUS + 4.0;
         let title_y = sheet.panel[1] + (sheet.close[3] - 16.0).max(0.0) * 0.5 + 4.0;
-        gu.companion_text("All tabs", sheet.panel[0] + thor_logic::SHEET_RADIUS + 4.0, title_y, 0, WHITE);
+        let sq = thor_logic::sheet_x(sheet.panel, sheet.close);
+        let title = fit_label(gu, "All tabs", (sq[0] - title_x - 4.0).max(1.0));
+        gu.companion_text(&title, title_x, title_y, 0, WHITE);
         self.paint_close_x(gu, sheet.panel, sheet.close, Kind::SheetClose);
         let pinned = &self.nav_pins[..self.nav_n as usize];
         for (id, r) in sheet.cells.iter().take(sheet.n as usize) {
@@ -8322,8 +8325,11 @@ impl Model {
         let tools = thor_logic::map_tools(layout);
         draw_ffxi_window(gu, tools.card);
         self.hits.push((tools.card, Kind::MapToolsGrab));
+        let title_x = tools.card[0] + thor_logic::SHEET_RADIUS + 4.0;
         let title_y = tools.close[1] + (tools.close[3] - 16.0).max(0.0) * 0.5;
-        gu.companion_text("Map", tools.card[0] + thor_logic::SHEET_RADIUS + 4.0, title_y, 0, WHITE);
+        let sq = thor_logic::sheet_x(tools.card, tools.close);
+        let title = fit_label(gu, "Map", (sq[0] - title_x - 4.0).max(1.0));
+        gu.companion_text(&title, title_x, title_y, 0, WHITE);
         self.paint_close_x(gu, tools.card, tools.close, Kind::MapToolsClose);
         self.chip_hit(gu, tools.zoom[0], "−", Kind::Zoom(-1), false);
         self.chip_hit(gu, tools.zoom[1], "+", Kind::Zoom(1), false);
@@ -9910,7 +9916,7 @@ impl Model {
         if let Ok(id) = u8::try_from(cursor) {
             self.focus = Some(super::thor_focus::Wid::Prompt(id));
         }
-        gu.rect(layout.body[0], layout.body[1], layout.body[2], layout.body[3], [0.05, 0.04, 0.03, 0.92]);
+        draw_ffxi_window(gu, layout.body);
         gu.companion_text(
             &fit_label(gu, &title, split.title[2] - 8.0),
             split.title[0] + 4.0,
@@ -14691,6 +14697,18 @@ mod tests {
             method_body(src, "fn paint_loot_card").contains("draw_ffxi_window"),
             "the loot card does not use the window"
         );
+        for name in ["fn paint_gm_menu", "fn draw_cross_live"] {
+            let body = method_body(src, name);
+            assert!(body.contains("draw_ffxi_window"), "{name} does not use the window");
+        }
+        assert!(
+            !method_body(src, "fn paint_gm_menu").contains("[0.05, 0.04, 0.03, 0.92]"),
+            "the server menu still paints a flat fill"
+        );
+        assert!(
+            !method_body(src, "fn draw_cross_live").contains("[0.07, 0.08, 0.11, 1.0]"),
+            "the held crossbar card still paints a flat fill"
+        );
         let mut gu = super::super::game_ui::GameUi::with_font(crate::dat::font::Font::mono(8));
         let layout = thor_logic::screen_layout([1240, 1080], 2.0);
         let mut m = Model::new();
@@ -14761,6 +14779,57 @@ mod tests {
             &mut span,
         );
         assert!(!m.nav_sheet, "a tap on the X closes the More sheet");
+
+        // Painted hits: the X this frame drew, not a layout rebuilt because the hits were stale.
+        let mut gu = super::super::game_ui::GameUi::with_font(crate::dat::font::Font::mono(8));
+        m.map_tools = true;
+        m.tab = 0;
+        m.draw(None, &mut gu, &sl, screen, 512.0, None, None, false);
+        assert!(!m.hits_stale, "draw keeps the painted hits");
+        let tools = thor_logic::map_tools(&sl);
+        let x = thor_logic::sheet_x(tools.card, tools.close);
+        let mid = [x[0] + x[2] * 0.5, x[1] + x[3] * 0.5];
+        assert!(matches!(m.hit(mid), Some(Kind::MapToolsClose)), "a painted X is the close hit");
+        let pos = at(x);
+        m.apply(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 0, pos, tool: 1 }, Touch::Up { id: 0, pos }],
+            sl.size,
+            screen,
+            &mut span,
+        );
+        assert!(!m.map_tools, "a tap on the painted X closes the tools sheet");
+
+        // The item card's plate is square, and both the painted hit and a fresh hit close it.
+        m.help = Some((1, 0, 0, false));
+        m.gear = Some(3);
+        m.help_rows = 8;
+        let bar = m.current_nav(&sl);
+        let help_layout = thor_logic::help_page(&sl, bar.occlude);
+        let card = thor_logic::help_frame(help_layout.body, help_layout.target, m.help_rows);
+        let plate = thor_logic::help_close(card, sl.target);
+        assert!((plate[2] - plate[3]).abs() < 0.01, "the item close plate is square {plate:?}");
+        let hx = thor_logic::sheet_x(card, plate);
+        assert!((hx[0] - plate[0]).abs() < 0.4, "the X and the pad hand share the plate {hx:?} {plate:?}");
+        gu.clear();
+        m.hits.clear();
+        m.paint_close_x(&mut gu, card, plate, Kind::Close);
+        m.hits_stale = false;
+        let hmid = [hx[0] + hx[2] * 0.5, hx[1] + hx[3] * 0.5];
+        assert!(matches!(m.hit(hmid), Some(Kind::Close)), "a painted item X is the close hit");
+        m.hits_stale = true;
+        assert!(matches!(m.fresh_hit(hmid, screen, None), Some(Kind::Close)), "a fresh item X is the close hit");
+        let pos = at(hx);
+        m.apply(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 1, pos, tool: 1 }, Touch::Up { id: 1, pos }],
+            sl.size,
+            screen,
+            &mut span,
+        );
+        assert!(m.help.is_none() && m.gear.is_none(), "a tap on the X closes the item card");
     }
 
     #[test]

@@ -561,9 +561,15 @@ pub fn loot_hit(p: [f32; 2], card: &LootCard, page: [f32; 4]) -> Option<LootHit>
     }
 }
 
+/// Bevel of the menu frame (`UiBatch::push_frame` edge pieces). Card contents stay inside it.
+const FRAME_EDGE: f32 = 5.0;
+/// Two 24-unit frame corners. A card this tall does not stack them.
+const FRAME_SPAN: f32 = 48.0;
+
 /// A compact card centred above the nav pill. The pill rect is only read: the bar stays where it is.
 /// The drop shadow under the shell is kept off the pill. Bubbles stay thumb-sized until the panel
-/// cannot hold them, then they shrink together so nothing is clipped.
+/// cannot hold them, then they shrink together so nothing is clipped. The card is at least the frame's
+/// two corners when the room allows, and the icon, name and bubbles sit inside the bevel.
 pub fn loot_card(layout: &ScreenLayout, pill: [f32; 4]) -> LootCard {
     let lw = layout.size[0] as f32;
     let margin = (14.0 * nav_factor(layout)).max(4.0);
@@ -573,28 +579,35 @@ pub fn loot_card(layout: &ScreenLayout, pill: [f32; 4]) -> LootCard {
     let avail_w = (lw - margin * 2.0).max(16.0);
     let room_h = (pill[1] - shadow - gap).max(4.0);
     let min_name = GLYPH * 3.0;
-    let mut side = layout.target.max(8.0).min(room_h);
-    let overhead = gap * 5.0 + min_name;
+    // The outer pad clears the bevel. The gaps between icon, name, Lot and Pass stay the usual gap.
+    let outer = FRAME_EDGE.max(gap);
+    let gaps = outer * 2.0 + gap * 3.0;
+    let inner_h = (room_h - FRAME_EDGE * 2.0).max(4.0);
+    let mut side = layout.target.max(8.0).min(inner_h);
+    let overhead = gaps + min_name;
     if side * 3.0 + overhead > avail_w {
-        side = ((avail_w - overhead) / 3.0).max(4.0).min(room_h);
+        side = ((avail_w - overhead) / 3.0).max(4.0).min(inner_h);
     }
-    if side * 3.0 + gap * 5.0 + 4.0 > avail_w {
-        side = ((avail_w - gap * 5.0 - 4.0) / 3.0).max(4.0).min(room_h);
+    if side * 3.0 + gaps + 4.0 > avail_w {
+        side = ((avail_w - gaps - 4.0) / 3.0).max(4.0).min(inner_h);
     }
-    side = side.min(room_h).max(4.0);
-    let name_w = (avail_w - side * 3.0 - gap * 5.0).clamp(4.0, GLYPH * 18.0);
-    let card_w = side * 3.0 + name_w + gap * 5.0;
-    let card_h = side;
+    side = side.min(inner_h).max(4.0);
+    let name_w = (avail_w - side * 3.0 - gaps).clamp(4.0, GLYPH * 18.0);
+    let card_w = side * 3.0 + name_w + gaps;
+    let card_h =
+        (side + FRAME_EDGE * 2.0).max(if room_h >= FRAME_SPAN { FRAME_SPAN } else { 0.0 }).min(room_h).max(4.0);
+    let content = side.min((card_h - FRAME_EDGE * 2.0).max(1.0));
     let card_x = (margin + (avail_w - card_w) * 0.5).max(0.0);
     let card_y = (pill[1] - shadow - gap - card_h).max(0.0);
-    let mut x = card_x + gap;
-    let icon = [x, card_y, side, side];
-    x += side + gap;
-    let name = [x, card_y, name_w, card_h];
+    let mut x = card_x + outer;
+    let y = card_y + (card_h - content) * 0.5;
+    let icon = [x, y, content, content];
+    x += content + gap;
+    let name = [x, y, name_w, content];
     x += name_w + gap;
-    let lot = [x, card_y, side, side];
-    x += side + gap;
-    let pass = [x, card_y, side, side];
+    let lot = [x, y, content, content];
+    x += content + gap;
+    let pass = [x, y, content, content];
     let inset = (pill[1] - card_y).max(card_h);
     LootCard { card: [card_x, card_y, card_w, card_h], icon, name, lot, pass, inset }
 }
@@ -2043,12 +2056,12 @@ pub fn help_frame(body: [f32; 4], target: f32, rows: usize) -> [f32; 4] {
     [x, y, fw, fh]
 }
 
-/// The item card's close plate. The pad focuses this rectangle, and a tap on it closes the card.
+/// The item card's close plate. Square, the 7 mm target, limited by the card, so the X and the
+/// pad hand share one box. The pad focuses this rectangle, and a tap on it closes the card.
 pub fn help_close(card: [f32; 4], target: f32) -> [f32; 4] {
     let bh = target.min(card[3]).max(1.0);
-    let bw = bh.min(card[2]);
-    let close_h = (bh * 0.85).min((card[3] - 4.0).max(1.0));
-    [(card[0] + card[2] - bw - 2.0).max(card[0]), card[1] + 2.0, bw, close_h]
+    let side = bh.min((card[3] - 4.0).max(1.0)).min(card[2]).max(1.0);
+    [(card[0] + card[2] - side - 2.0).max(card[0]), card[1] + 2.0, side, side]
 }
 
 pub fn to_layout(px: [f32; 2], screen: [u32; 2], layout: [u32; 2]) -> [f32; 2] {
@@ -3019,18 +3032,13 @@ mod tests {
             let card = help_frame(l.body, l.target, 8);
             let plate = help_close(card, l.target);
             let bh = l.target.min(card[3]).max(1.0);
-            let bw = bh.min(card[2]);
-            let old = [
-                (card[0] + card[2] - bw - 2.0).max(card[0]),
-                card[1] + 2.0,
-                bw,
-                (bh * 0.85).min((card[3] - 4.0).max(1.0)),
-            ];
-            for i in 0..4 {
-                assert!((plate[i] - old[i]).abs() < 0.01, "close plate moved {plate:?} {old:?}");
-            }
+            let side = bh.min((card[3] - 4.0).max(1.0)).min(card[2]).max(1.0);
+            assert!((plate[2] - plate[3]).abs() < 0.01, "item close is square {plate:?}");
+            assert!((plate[2] - side).abs() < 0.01, "item close is the 7 mm target {plate:?}");
+            assert!(plate[2] + 0.01 >= bh * 0.85, "item close is at least the old plate {plate:?}");
             let hx = sheet_x(card, plate);
             assert!(holds(card, hx) && holds(plate, hx), "item X {hx:?} {px:?}");
+            assert!((hx[0] - plate[0]).abs() < 0.4 && (hx[2] - plate[2]).abs() < 0.4, "X fills the plate {hx:?}");
             let name = [card[0] + 51.0, card[1] + 4.0, label_width("Bronze Sword"), 16.0];
             assert!(!overlaps(hx, name), "X covers the item name {hx:?} {name:?} {px:?}");
         }
@@ -4672,6 +4680,16 @@ mod tests {
                 assert!((c.lot[2] - c.lot[3]).abs() < 0.6, "Lot is round");
                 assert!(c.lot[2] + 0.6 >= l.target * 0.75, "Lot is thumb-sized {} vs {}", c.lot[2], l.target);
                 assert!(c.inset + 0.6 >= c.card[3], "the list inset covers the card");
+                assert!(c.card[3] + 0.6 >= FRAME_SPAN, "the frame corners have room {c:?}");
+                let inner = [
+                    c.card[0] + FRAME_EDGE,
+                    c.card[1] + FRAME_EDGE,
+                    (c.card[2] - FRAME_EDGE * 2.0).max(0.0),
+                    (c.card[3] - FRAME_EDGE * 2.0).max(0.0),
+                ];
+                for r in [c.icon, c.name, c.lot, c.pass] {
+                    assert!(fully_inside(r, inner), "piece {r:?} paints the frame on {px:?}");
+                }
             }
         }
     }

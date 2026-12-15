@@ -1011,16 +1011,25 @@ impl UiBatch {
         if no_edges {
             return;
         }
-        piece(2, 24.0, 0.0, w - 48.0, 5.0);
-        piece(7, 24.0, h - 5.0, w - 48.0, 5.0);
-        if h > 48.0 {
-            piece(4, 0.0, 24.0, 5.0, h - 48.0);
-            piece(5, w - 5.0, 24.0, 5.0, h - 48.0);
+        // Corners are 24 units. A window shorter or narrower than that stacks them, and the top
+        // and bottom edges were given a negative width. The corner fits the rect. An edge is drawn
+        // only when its span clears the same 48 the sides already required. A window at least 48
+        // by 48 is unchanged: the corner stays 24 and the spans stay w - 48 and h - 48.
+        let corner = 24.0_f32.min(w * 0.5).min(h * 0.5).max(0.0);
+        if w > 48.0 {
+            let span = (w - corner * 2.0).max(0.0);
+            piece(2, corner, 0.0, span, 5.0);
+            piece(7, corner, h - 5.0, span, 5.0);
         }
-        piece(1, 0.0, 0.0, 24.0, 24.0);
-        piece(3, w - 24.0, 0.0, 24.0, 24.0);
-        piece(6, 0.0, h - 24.0, 24.0, 24.0);
-        piece(8, w - 24.0, h - 24.0, 24.0, 24.0);
+        if h > 48.0 {
+            let span = (h - corner * 2.0).max(0.0);
+            piece(4, 0.0, corner, 5.0, span);
+            piece(5, w - 5.0, corner, 5.0, span);
+        }
+        piece(1, 0.0, 0.0, corner, corner);
+        piece(3, w - corner, 0.0, corner, corner);
+        piece(6, 0.0, h - corner, corner, corner);
+        piece(8, w - corner, h - corner, corner, corner);
     }
 }
 
@@ -1587,4 +1596,71 @@ pub fn write_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -
     enc.set_color(png::ColorType::Rgba);
     enc.write_header()?.write_image_data(rgba)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UiBatch;
+    use crate::dat::ui::{Cell, Sprite, SpriteLib, UiFile};
+
+    fn style() -> SpriteLib {
+        let cell = Cell {
+            corners: [[0, 0], [1, 0], [0, 1], [1, 1]],
+            size: [1, 1],
+            uv: [0, 0],
+            flip: 0,
+            colors: [[0x80, 0x80, 0x80, 0x80]; 4],
+            blend: [0, 0, 0, 0],
+            texture: String::new(),
+        };
+        SpriteLib {
+            name: String::new(),
+            textures: Vec::new(),
+            sprites: (0..9).map(|_| Sprite { cells: vec![cell.clone()] }).collect(),
+        }
+    }
+
+    fn frame_quads(w: f32, h: f32) -> Vec<[f32; 4]> {
+        let mut batch = UiBatch::default();
+        batch.push_frame(&UiFile::default(), &style(), 0.0, 0.0, w, h, 1.0, 1.0, 0x8080_8080, 0, false, false);
+        batch.solid_quads().into_iter().map(|(r, _)| r).collect()
+    }
+
+    fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+        let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+        let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+        x1 - a[0].max(b[0]) > 0.05 && y1 - a[1].max(b[1]) > 0.05
+    }
+
+    #[test]
+    fn a_small_frame_keeps_positive_edges_and_separate_corners() {
+        // A normal menu window keeps the 24-unit corners and the spans between them.
+        let big = frame_quads(200.0, 160.0);
+        assert!(big.iter().any(|r| (r[2] - 24.0).abs() < 0.01 && (r[3] - 24.0).abs() < 0.01), "24-unit corners");
+        assert!(big.iter().any(|r| (r[2] - (200.0 - 48.0)).abs() < 0.01 && (r[3] - 5.0).abs() < 0.01), "top edge");
+        assert!(big.iter().any(|r| (r[2] - 5.0).abs() < 0.01 && (r[3] - (160.0 - 48.0)).abs() < 0.01), "side edge");
+
+        // The loot card is 35 tall. A 20-unit window is the narrow panel. Neither may overlap its
+        // corners or pass a negative edge width.
+        for (w, h) in [(120.0, 35.0), (20.0, 20.0), (30.0, 80.0)] {
+            let quads = frame_quads(w, h);
+            assert!(!quads.is_empty(), "frame {w}x{h}");
+            for r in &quads {
+                assert!(r[2] >= -0.01 && r[3] >= -0.01, "negative piece {r:?} on {w}x{h}");
+            }
+            let c = 24.0f32.min(w * 0.5).min(h * 0.5);
+            let corners = [[0.0, 0.0, c, c], [w - c, 0.0, c, c], [0.0, h - c, c, c], [w - c, h - c, c, c]];
+            for corner in corners {
+                assert!(
+                    quads.iter().any(|r| r.iter().zip(corner).all(|(a, b)| (a - b).abs() < 0.05)),
+                    "missing corner {corner:?} on {w}x{h}"
+                );
+            }
+            for i in 0..4 {
+                for j in (i + 1)..4 {
+                    assert!(!overlaps(corners[i], corners[j]), "corners overlap on {w}x{h}");
+                }
+            }
+        }
+    }
 }
