@@ -39,3 +39,11 @@ Nothing of retail's is claimed: the game has no mods.
   turned cell (516, 525, 526) that pair is a diagonal, so its placement of those differs; whether retail's does was not
   read (its FUN_101ee7b0 citation is from a build before 30261102_0). Tested with the game's files
   (`hud_sprite_info_reads_the_game`, which also runs hud.md's example; skipped where the game is not installed).
+- Each baked cell has a border of one texel: the texels beside it in its image, wrapping past the image's edge, in its
+  nearest edge's colour; its uv sit one texel in (`bake_cell`). The game draws a cell straight from its image, so a
+  filtered sample at the cell's edge mixes in the image's next texel. A cell baked alone instead mixed in its own far
+  edge in the classic UI (its sampler repeats) and its own edge texel in the modern one (egui clamps); with the
+  border both mix in the neighbour (`bake_borders_the_cell_with_its_neighbours`). The colour and the alpha test are
+  still baked per texel, where the game applies them after filtering, so a blend-off or opaque cell's edge alpha can
+  still differ. Only for a cell drawn over its own corners: a tiled piece (a window's background) is drawn from its
+  image with wrapping.
