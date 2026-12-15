@@ -4896,7 +4896,7 @@ impl Model {
         self.cross_cover_rect = Some(live.backing);
         self.hits.push((live.backing, Kind::CrossCover));
         let b = live.backing;
-        gu.rect(b[0], b[1], b[2], b[3], [0.07, 0.08, 0.11, 1.0]);
+        draw_ffxi_window(gu, b);
         let name = super::thor_cross::SIDE_NAME[side as usize];
         gu.companion_text(name, live.title_at[0], live.title_at[1], 0, WHITE);
         for cell in &live.cells {
@@ -6570,6 +6570,9 @@ impl Model {
 
     /// Loot Rules and Loot Tracker, with Back on the bottom edge. Back returns to the pool.
     fn paint_rules_sheet(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
+        draw_popup_scrim(gu, lw, lh);
+        draw_ffxi_window(gu, layout.body);
         let (list, back) = super::thor_loot::rules_sheet(layout.body, layout.target, layout.gap);
         self.hits.push((list, Kind::List));
         self.pool_rows.clear();
@@ -6618,7 +6621,7 @@ impl Model {
         let cache = world.item_info.as_deref().map(|c| c as &dyn ItemInfo);
         let bar = self.current_nav(layout);
         let geom = thor_logic::loot_card(layout, bar.pill);
-        paint_nav_shell(gu, geom.card);
+        draw_ffxi_window(gu, geom.card);
         self.hits.push((geom.card, Kind::BubbleOpen));
         self.icon(gu, cache, item, geom.icon[0], geom.icon[1], geom.icon[2].min(geom.icon[3]));
         let mark = super::thor_loot::waiting_mark(n);
@@ -7560,18 +7563,20 @@ impl Model {
 
     fn draw_sheet(&mut self, gu: &mut GameUi, layout: &thor_logic::ScreenLayout) {
         let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
-        gu.rect(0.0, 0.0, lw, lh, [0.0, 0.0, 0.0, 0.55]);
+        draw_popup_scrim(gu, lw, lh);
         // The dim closes the sheet. The panel, pushed after, keeps a tap on the sheet itself.
         self.hits.push(([0.0, 0.0, lw, lh], Kind::SheetClose));
         let shown = self.shown();
         let (ids, n) = thor_logic::sheet_ids(shown, &self.nav_pins, self.nav_n);
         let sheet = thor_logic::nav_sheet(layout, &ids, n);
-        paint_sheet_shell(gu, sheet.panel);
+        draw_ffxi_window(gu, sheet.panel);
         self.hits.push((sheet.panel, Kind::NavGrab));
+        let title_x = sheet.panel[0] + thor_logic::SHEET_RADIUS + 4.0;
         let title_y = sheet.panel[1] + (sheet.close[3] - 16.0).max(0.0) * 0.5 + 4.0;
-        gu.companion_text("All tabs", sheet.panel[0] + thor_logic::SHEET_RADIUS + 4.0, title_y, 0, WHITE);
-        paint_x(gu, sheet.close);
-        self.hits.push((sheet.close, Kind::SheetClose));
+        let sq = thor_logic::sheet_x(sheet.panel, sheet.close);
+        let title = fit_label(gu, "All tabs", (sq[0] - title_x - 4.0).max(1.0));
+        gu.companion_text(&title, title_x, title_y, 0, WHITE);
+        self.paint_close_x(gu, sheet.panel, sheet.close, Kind::SheetClose);
         let pinned = &self.nav_pins[..self.nav_n as usize];
         for (id, r) in sheet.cells.iter().take(sheet.n as usize) {
             let on = self.tab == *id;
@@ -8851,15 +8856,17 @@ impl Model {
     /// Opaque card over the map. A tap on the dimmed map closes it; a tap on the card does not.
     fn draw_map_tools(&mut self, gu: &mut GameUi, layout: &thor_logic::ScreenLayout) {
         let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
-        gu.rect(0.0, 0.0, lw, lh, [0.0, 0.0, 0.0, 0.35]);
+        draw_popup_scrim(gu, lw, lh);
         self.hits.push(([0.0, 0.0, lw, lh], Kind::MapToolsClose));
         let tools = thor_logic::map_tools(layout);
-        paint_sheet_shell(gu, tools.card);
+        draw_ffxi_window(gu, tools.card);
         self.hits.push((tools.card, Kind::MapToolsGrab));
+        let title_x = tools.card[0] + thor_logic::SHEET_RADIUS + 4.0;
         let title_y = tools.close[1] + (tools.close[3] - 16.0).max(0.0) * 0.5;
-        gu.companion_text("Map", tools.card[0] + thor_logic::SHEET_RADIUS + 4.0, title_y, 0, WHITE);
-        let close = fit_label(gu, "Close", (tools.close[2] - 8.0).max(1.0));
-        self.key_face(gu, tools.close, &close, Kind::MapToolsClose, WHITE);
+        let sq = thor_logic::sheet_x(tools.card, tools.close);
+        let title = fit_label(gu, "Map", (sq[0] - title_x - 4.0).max(1.0));
+        gu.companion_text(&title, title_x, title_y, 0, WHITE);
+        self.paint_close_x(gu, tools.card, tools.close, Kind::MapToolsClose);
         self.chip_hit(gu, tools.zoom[0], "−", Kind::Zoom(-1), false);
         self.chip_hit(gu, tools.zoom[1], "+", Kind::Zoom(1), false);
         for (i, r) in tools.filters.iter().enumerate() {
@@ -9626,37 +9633,59 @@ impl Model {
         self.help_rows = rows.max(1);
         self.help_pages = pages;
         let card = thor_logic::help_frame(layout.body, layout.target, rows);
-        let [x, y, fw, fh] = card;
-        // The pool's card sits over the page. A solid plate keeps the rows from showing through the
-        // frame, and a tap on the page outside the card closes it. The card's own hits are pushed after.
+        let [x, y, _, _] = card;
+        // The dim is behind the card. A tap on the pool page, outside the card, still closes it.
+        // The card's own hits are pushed after the dim, so they win a shared point.
+        let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
+        draw_popup_scrim(gu, lw, lh);
         if self.tab == super::thor_logic::TREASURE_TAB {
-            gu.rect(x, y, fw, fh, [0.05, 0.06, 0.10, 1.0]);
             self.hits.push((layout.body, Kind::Close));
         }
         // The card is drawn last. This hit sits under Close and the page buttons, and above the tab bar.
         self.hits.push((card, Kind::List));
+        draw_ffxi_window(gu, card);
         gu.parts().0.set_clip(Some(card));
-        gu.plain_frame(x, y, fw, fh);
         let icon = self.cache_icon(gu, Some(cache.as_ref() as &dyn ItemInfo), id);
         iteminfo::draw(gu, &info, self.help_page, icon.as_deref(), x, y);
-        let bh = layout.target.min(fh).max(1.0);
-        let bw = bh.min(fw);
-        let close_h = (bh * 0.85).min((fh - 4.0).max(1.0));
-        let close = [(x + fw - bw - 2.0).max(x), y + 2.0, bw, close_h];
-        self.button(gu, close, "x", Kind::Close);
+        gu.parts().0.set_clip(None);
+        let close = thor_logic::help_close(card, layout.target);
+        let (bw, close_h) = (close[2], close[3]);
+        let bh = layout.target.min(card[3]).max(1.0);
+        // After the clip, so the corner of the frame cannot cut the X.
+        self.paint_close_x(gu, card, close, Kind::Close);
         if pages > 1 {
-            let by = (y + fh - bh).max(y);
-            self.button(gu, [x + 4.0, by, bw, close_h], "<", Kind::Page(-1));
-            let next_x = x + bw + 8.0;
-            if next_x + bw <= x + fw + 0.4 {
+            let by = (card[1] + card[3] - bh).max(card[1]);
+            self.button(gu, [card[0] + 4.0, by, bw, close_h], "<", Kind::Page(-1));
+            let next_x = card[0] + bw + 8.0;
+            if next_x + bw <= card[0] + card[2] + 0.4 {
                 self.button(gu, [next_x, by, bw, close_h], ">", Kind::Page(1));
             }
         }
-        gu.parts().0.set_clip(None);
     }
 
     fn button(&mut self, gu: &mut GameUi, r: [f32; 4], label: &str, kind: Kind) {
         self.key_face(gu, r, label, kind, WHITE);
+    }
+
+    /// A square X in the top-right of a card. The hit is the old plate, so it stays at least that large.
+    /// The mark itself is the square, drawn after the frame so the corner does not cover it.
+    fn paint_close_x(&mut self, gu: &mut GameUi, card: [f32; 4], plate: [f32; 4], kind: Kind) {
+        let sq = thor_logic::sheet_x(card, plate);
+        let fill = [0.10, 0.12, 0.18, 0.94];
+        let edge = [0.72, 0.68, 0.55, 1.0];
+        let (x, y, w, h) = (sq[0], sq[1], sq[2].max(1.0), sq[3].max(1.0));
+        gu.rect(x, y, w, h, fill);
+        let b = 1.0;
+        gu.rect(x, y, w, b, edge);
+        gu.rect(x, y + h - b, w, b, edge);
+        gu.rect(x, y, b, h, edge);
+        gu.rect(x + w - b, y, b, h, edge);
+        let hot = if self.swiping { self.under == Some(kind) } else { self.press == Some(kind) };
+        if hot {
+            gu.rect(x + 2.0, y + 2.0, (w - 4.0).max(1.0), (h - 4.0).max(1.0), [1.0, 0.92, 0.55, 0.28]);
+        }
+        paint_x(gu, sq);
+        self.hits.push((plate, kind));
     }
 
     /// A round-ended chip. `on` is the gold one; off is a light chip with dark text.
@@ -10423,7 +10452,7 @@ impl Model {
         if let Ok(id) = u8::try_from(cursor) {
             self.focus = Some(super::thor_focus::Wid::Prompt(id));
         }
-        gu.rect(layout.body[0], layout.body[1], layout.body[2], layout.body[3], [0.05, 0.04, 0.03, 0.92]);
+        draw_ffxi_window(gu, layout.body);
         gu.companion_text(
             &fit_label(gu, &title, split.title[2] - 8.0),
             split.title[0] + 4.0,
@@ -11963,6 +11992,11 @@ fn paint_pill(gu: &mut GameUi, r: [f32; 4], rgba: [f32; 4]) {
 
 const NAVY: [f32; 4] = [22.0 / 255.0, 26.0 / 255.0, 44.0 / 255.0, 0.92];
 const GOLD: [f32; 4] = [0.78, 0.66, 0.38, 1.0];
+/// Near-opaque blue under the menu frame. 0.93 sits in the 90-95% the popups use.
+const WINDOW_TOP: [f32; 4] = [0.11, 0.18, 0.36, 0.93];
+const WINDOW_BOTTOM: [f32; 4] = [0.04, 0.07, 0.16, 0.93];
+/// Dim over the page behind a popup.
+const POPUP_SCRIM: [f32; 4] = [0.0, 0.0, 0.0, 0.40];
 
 fn paint_nav_shell(gu: &mut GameUi, r: [f32; 4]) {
     paint_pill(gu, [r[0] + 1.5, r[1] + 3.0, r[2], r[3]], [0.0, 0.0, 0.0, 0.35]);
@@ -11970,12 +12004,21 @@ fn paint_nav_shell(gu: &mut GameUi, r: [f32; 4]) {
     paint_pill_rim(gu, r, GOLD, 1.5);
 }
 
-/// The More sheet: a short radius on the top corners, square at the bottom, gold as an outline.
-fn paint_sheet_shell(gu: &mut GameUi, r: [f32; 4]) {
-    let rad = thor_logic::SHEET_RADIUS.min(r[2] * 0.5).min(r[3] * 0.25);
-    let fill = [NAVY[0], NAVY[1], NAVY[2], 0.96];
-    paint_round_top(gu, r, rad, fill);
-    paint_round_top_rim(gu, r, rad, GOLD, 1.5);
+/// About 40% black over the page, so a popup stands off what is behind it.
+fn draw_popup_scrim(gu: &mut GameUi, w: f32, h: f32) {
+    gu.rect(0.0, 0.0, w.max(1.0), h.max(1.0), POPUP_SCRIM);
+}
+
+/// The game's menu window: a darker near-opaque fill, then the style library's bevelled frame
+/// (`GameUi::plain_frame`, the same frame the page already uses). The fill is drawn first so the
+/// frame texture's own translucency cannot show the page through the card.
+fn draw_ffxi_window(gu: &mut GameUi, r: [f32; 4]) {
+    if r[2] < 1.0 || r[3] < 1.0 {
+        return;
+    }
+    let (x, y, w, h) = (r[0], r[1], r[2], r[3]);
+    gu.quad([[x, y], [x + w, y], [x, y + h], [x + w, y + h]], [WINDOW_TOP, WINDOW_TOP, WINDOW_BOTTOM, WINDOW_BOTTOM]);
+    gu.plain_frame(x, y, w, h);
 }
 
 fn paint_pill_rim(gu: &mut GameUi, r: [f32; 4], rgba: [f32; 4], t: f32) {
@@ -11997,57 +12040,6 @@ fn paint_pill_rim(gu: &mut GameUi, r: [f32; 4], rgba: [f32; 4], t: f32) {
         let inside = (1.0 - dy * dy).max(0.0).sqrt();
         let inset = rad * (1.0 - inside);
         let h = (r[3] / n).max(0.4);
-        gu.rect(r[0] + inset, r[1] + y0, t, h, rgba);
-        gu.rect(r[0] + r[2] - inset - t, r[1] + y0, t, h, rgba);
-        i += 1.0;
-    }
-}
-
-fn paint_round_top(gu: &mut GameUi, r: [f32; 4], rad: f32, rgba: [f32; 4]) {
-    if r[2] < 1.0 || r[3] < 1.0 {
-        return;
-    }
-    let rad = rad.max(0.0);
-    gu.rect(r[0], r[1] + rad, r[2], (r[3] - rad).max(0.4), rgba);
-    if rad < 0.5 {
-        gu.rect(r[0], r[1], r[2], rad.max(0.4), rgba);
-        return;
-    }
-    gu.rect(r[0] + rad, r[1], (r[2] - rad * 2.0).max(0.4), rad, rgba);
-    let n = 4.0;
-    let mut i = 0.0;
-    while i < n {
-        let y0 = rad * (i / n);
-        let y1 = rad * ((i + 1.0) / n);
-        let mid = (i + 0.5) / n;
-        let dy = 1.0 - mid;
-        let inside = (1.0 - dy * dy).max(0.0).sqrt();
-        let inset = rad * (1.0 - inside);
-        let w = (rad - inset).max(0.4);
-        let h = (y1 - y0).max(0.4);
-        gu.rect(r[0] + inset, r[1] + y0, w, h, rgba);
-        gu.rect(r[0] + r[2] - rad, r[1] + y0, w, h, rgba);
-        i += 1.0;
-    }
-}
-
-fn paint_round_top_rim(gu: &mut GameUi, r: [f32; 4], rad: f32, rgba: [f32; 4], t: f32) {
-    gu.rect(r[0] + rad, r[1], (r[2] - rad * 2.0).max(0.4), t, rgba);
-    gu.rect(r[0], r[1] + rad, t, (r[3] - rad).max(0.4), rgba);
-    gu.rect(r[0] + r[2] - t, r[1] + rad, t, (r[3] - rad).max(0.4), rgba);
-    gu.rect(r[0], r[1] + r[3] - t, r[2], t, rgba);
-    if rad < 0.5 {
-        return;
-    }
-    let n = 4.0;
-    let mut i = 0.0;
-    while i < n {
-        let y0 = rad * (i / n);
-        let mid = (i + 0.5) / n;
-        let dy = 1.0 - mid;
-        let inside = (1.0 - dy * dy).max(0.0).sqrt();
-        let inset = rad * (1.0 - inside);
-        let h = (rad / n).max(0.4);
         gu.rect(r[0] + inset, r[1] + y0, t, h, rgba);
         gu.rect(r[0] + r[2] - inset - t, r[1] + y0, t, h, rgba);
         i += 1.0;
@@ -15588,6 +15580,183 @@ mod tests {
         assert!(!m.map_tools, "drawing closes the sheet so the map takes the strokes");
         m.act(Kind::MapDraw, None, &mut span);
         assert!(!m.draw_on);
+    }
+
+    fn window_fill(gu: &super::super::game_ui::GameUi, rect: [f32; 4]) -> bool {
+        let top = super::WINDOW_TOP;
+        gu.solid_quads()
+            .iter()
+            .any(|(r, c)| (0..4).all(|i| (r[i] - rect[i]).abs() < 0.6) && (0..4).all(|i| (c[i] - top[i]).abs() < 0.02))
+    }
+
+    fn scrim_at(gu: &super::super::game_ui::GameUi, layout: &thor_logic::ScreenLayout) -> bool {
+        let want = [0.0, 0.0, layout.size[0] as f32, layout.size[1] as f32];
+        let scrim = super::POPUP_SCRIM;
+        gu.solid_quads().iter().any(|(r, c)| {
+            (0..4).all(|i| (r[i] - want[i]).abs() < 0.6) && (0..4).all(|i| (c[i] - scrim[i]).abs() < 0.02)
+        })
+    }
+
+    fn framed(gu: &super::super::game_ui::GameUi, rect: [f32; 4]) -> bool {
+        gu.plain_frames().iter().any(|r| (0..4).all(|i| (r[i] - rect[i]).abs() < 0.6))
+    }
+
+    /// The body of one method, so a call in the next method does not count.
+    fn method_body<'a>(src: &'a str, name: &str) -> &'a str {
+        let at = src.find(name).unwrap_or_else(|| panic!("missing {name}"));
+        let rest = &src[at + name.len()..];
+        let end = rest.find("\n    fn ").unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    #[test]
+    fn popup_sheets_draw_the_ffxi_window() {
+        assert!((0.90..=0.95).contains(&super::WINDOW_TOP[3]), "fill opacity");
+        assert!((super::WINDOW_BOTTOM[3] - super::WINDOW_TOP[3]).abs() < 0.001);
+        assert!((super::POPUP_SCRIM[3] - 0.40).abs() < 0.001, "scrim");
+        let src = include_str!("thor_ui.rs");
+        for name in ["fn draw_map_tools", "fn draw_sheet", "fn paint_rules_sheet", "fn help_window"] {
+            let body = method_body(src, name);
+            assert!(body.contains("draw_ffxi_window"), "{name} does not use the window");
+            assert!(body.contains("draw_popup_scrim"), "{name} does not dim the page");
+        }
+        assert!(
+            method_body(src, "fn paint_loot_card").contains("draw_ffxi_window"),
+            "the loot card does not use the window"
+        );
+        for name in ["fn paint_gm_menu", "fn draw_cross_live"] {
+            let body = method_body(src, name);
+            assert!(body.contains("draw_ffxi_window"), "{name} does not use the window");
+        }
+        assert!(
+            !method_body(src, "fn paint_gm_menu").contains("[0.05, 0.04, 0.03, 0.92]"),
+            "the server menu still paints a flat fill"
+        );
+        assert!(
+            !method_body(src, "fn draw_cross_live").contains("[0.07, 0.08, 0.11, 1.0]"),
+            "the held crossbar card still paints a flat fill"
+        );
+        let mut gu = super::super::game_ui::GameUi::with_font(crate::dat::font::Font::mono(8));
+        let layout = thor_logic::screen_layout([1240, 1080], 2.0);
+        let mut m = Model::new();
+        m.draw_map_tools(&mut gu, &layout);
+        let tools = thor_logic::map_tools(&layout);
+        assert!(window_fill(&gu, tools.card), "map tools fill");
+        assert!(framed(&gu, tools.card), "map tools frame");
+        assert!(scrim_at(&gu, &layout), "map tools scrim");
+        gu.clear();
+        m.draw_sheet(&mut gu, &layout);
+        let (ids, n) = thor_logic::sheet_ids(m.shown(), &m.nav_pins, m.nav_n);
+        let sheet = thor_logic::nav_sheet(&layout, &ids, n);
+        assert!(window_fill(&gu, sheet.panel), "More sheet fill");
+        assert!(framed(&gu, sheet.panel), "More sheet frame");
+        assert!(scrim_at(&gu, &layout), "More sheet scrim");
+        gu.clear();
+        m.paint_rules_sheet(&mut gu, None, &layout);
+        assert!(window_fill(&gu, layout.body), "Loot Rules fill");
+        assert!(framed(&gu, layout.body), "Loot Rules frame");
+        assert!(scrim_at(&gu, &layout), "Loot Rules scrim");
+    }
+
+    #[test]
+    fn the_x_hit_closes_the_sheet() {
+        let screen = [1240u32, 1080];
+        let density = 2.0;
+        let mut m = Model::new();
+        m.note_density(density);
+        let sl = thor_logic::screen_for(screen, density, m.shown());
+        let at = |r: [f32; 4]| {
+            let c = [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
+            [c[0] * screen[0] as f32 / sl.size[0] as f32, c[1] * screen[1] as f32 / sl.size[1] as f32]
+        };
+        m.tab = 0;
+        m.map_tools = true;
+        m.hits_stale = true;
+        let tools = thor_logic::map_tools(&sl);
+        let x = thor_logic::sheet_x(tools.card, tools.close);
+        let mid = [x[0] + x[2] * 0.5, x[1] + x[3] * 0.5];
+        assert!(matches!(m.fresh_hit(mid, screen, None), Some(Kind::MapToolsClose)), "the X is the close hit");
+        let mut cfg = crate::config::Config::default();
+        let mut span = 512.0;
+        let pos = at(x);
+        m.apply(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 0, pos, tool: 1 }, Touch::Up { id: 0, pos }],
+            sl.size,
+            screen,
+            &mut span,
+        );
+        assert!(!m.map_tools, "a tap on the X closes the tools sheet");
+
+        m.nav_sheet = true;
+        m.hits_stale = true;
+        let (ids, n) = thor_logic::sheet_ids(m.shown(), &m.nav_pins, m.nav_n);
+        let sheet = thor_logic::nav_sheet(&sl, &ids, n);
+        let sx = thor_logic::sheet_x(sheet.panel, sheet.close);
+        let mid = [sx[0] + sx[2] * 0.5, sx[1] + sx[3] * 0.5];
+        assert!(matches!(m.fresh_hit(mid, screen, None), Some(Kind::SheetClose)), "the More X is the close hit");
+        let pos = at(sx);
+        m.apply(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 0, pos, tool: 1 }, Touch::Up { id: 0, pos }],
+            sl.size,
+            screen,
+            &mut span,
+        );
+        assert!(!m.nav_sheet, "a tap on the X closes the More sheet");
+
+        // Painted hits: the X this frame drew, not a layout rebuilt because the hits were stale.
+        let mut gu = super::super::game_ui::GameUi::with_font(crate::dat::font::Font::mono(8));
+        m.map_tools = true;
+        m.tab = 0;
+        m.draw(None, &mut gu, &sl, screen, 512.0, None, None, false);
+        assert!(!m.hits_stale, "draw keeps the painted hits");
+        let tools = thor_logic::map_tools(&sl);
+        let x = thor_logic::sheet_x(tools.card, tools.close);
+        let mid = [x[0] + x[2] * 0.5, x[1] + x[3] * 0.5];
+        assert!(matches!(m.hit(mid), Some(Kind::MapToolsClose)), "a painted X is the close hit");
+        let pos = at(x);
+        m.apply(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 0, pos, tool: 1 }, Touch::Up { id: 0, pos }],
+            sl.size,
+            screen,
+            &mut span,
+        );
+        assert!(!m.map_tools, "a tap on the painted X closes the tools sheet");
+
+        // The item card's plate is square, and both the painted hit and a fresh hit close it.
+        m.help = Some((1, 0, 0, false));
+        m.gear = Some(3);
+        m.help_rows = 8;
+        let bar = m.current_nav(&sl);
+        let help_layout = thor_logic::help_page(&sl, bar.occlude);
+        let card = thor_logic::help_frame(help_layout.body, help_layout.target, m.help_rows);
+        let plate = thor_logic::help_close(card, sl.target);
+        assert!((plate[2] - plate[3]).abs() < 0.01, "the item close plate is square {plate:?}");
+        let hx = thor_logic::sheet_x(card, plate);
+        assert!((hx[0] - plate[0]).abs() < 0.4, "the X and the pad hand share the plate {hx:?} {plate:?}");
+        gu.clear();
+        m.hits.clear();
+        m.paint_close_x(&mut gu, card, plate, Kind::Close);
+        m.hits_stale = false;
+        let hmid = [hx[0] + hx[2] * 0.5, hx[1] + hx[3] * 0.5];
+        assert!(matches!(m.hit(hmid), Some(Kind::Close)), "a painted item X is the close hit");
+        m.hits_stale = true;
+        assert!(matches!(m.fresh_hit(hmid, screen, None), Some(Kind::Close)), "a fresh item X is the close hit");
+        let pos = at(hx);
+        m.apply(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 1, pos, tool: 1 }, Touch::Up { id: 1, pos }],
+            sl.size,
+            screen,
+            &mut span,
+        );
+        assert!(m.help.is_none() && m.gear.is_none(), "a tap on the X closes the item card");
     }
 
     #[test]

@@ -3090,9 +3090,23 @@ impl GameUi {
 
     /// A classic window frame (the menu style library) at (x, y), size w x h, with no window-manager gate.
     pub fn plain_frame(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        #[cfg(test)]
+        self.batch.plain_frames.push([x, y, w, h]);
         let ui = &self.data.lobby;
         let style = &self.data.style;
         self.batch.push_frame(ui, style, x, y, w, h, 1.0, 1.0, 0x8080_8080, 0, false, false);
+    }
+
+    /// Untextured quads pushed so far. Tests read a popup's fill.
+    #[cfg(test)]
+    pub fn solid_quads(&self) -> Vec<([f32; 4], [f32; 4])> {
+        self.batch.solid_quads()
+    }
+
+    /// Menu frames drawn with [`GameUi::plain_frame`] this frame.
+    #[cfg(test)]
+    pub fn plain_frames(&self) -> &[[f32; 4]] {
+        &self.batch.plain_frames
     }
 
     /// The retail gauge on `menu windowps` (frame 38, fill 97), the one the status and cast bars use.
