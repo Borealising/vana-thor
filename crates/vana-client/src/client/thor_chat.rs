@@ -1026,16 +1026,18 @@ pub fn first_row(s: &Follow, total: usize, visible: usize) -> usize {
 }
 
 /// Shorten the log and the emote grid so they end at `stop`. Find and Reply stay where they are.
-/// The scroll range grows by the height the grid lost, so a row the strip covers can still be reached.
+/// The scroll range is measured again from the buttons, so a row the strip covers can still be reached
+/// and a grid that still fits does not scroll.
 pub fn lift_chrome(chrome: &mut Chrome, stop: f32) {
     let old = chrome.emote_clip[3];
     chrome.log = clip_end(chrome.log, stop);
     chrome.emote_clip = clip_end(chrome.emote_clip, stop);
     chrome.motion = clip_end(chrome.motion, stop);
     chrome.under = chrome.under.min(chrome.log[3].max(0.0));
-    let lost = (old - chrome.emote_clip[3]).max(0.0);
-    if lost > 0.0 {
-        chrome.emote_max = (chrome.emote_max + lost).max(0.0);
+    if old - chrome.emote_clip[3] > 0.0 {
+        let top = chrome.emote_clip[1];
+        let content = chrome.emotes.iter().map(|(_, r)| r[1] + r[3]).fold(top, f32::max) - top;
+        chrome.emote_max = (content - chrome.emote_clip[3]).max(0.0);
     }
 }
 

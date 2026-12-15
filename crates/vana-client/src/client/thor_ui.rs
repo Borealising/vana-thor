@@ -13819,12 +13819,17 @@ mod tests {
                 continue;
             }
             covered += 1;
+            // Measured from the buttons: a grid shorter than its area has slack, and the range does not grow past it.
+            let top = bare.emote_clip[1];
+            let content = bare.emotes.iter().map(|(_, r)| r[1] + r[3]).fold(top, f32::max) - top;
+            let want = (content - lifted.emote_clip[3]).max(0.0);
             assert!(
-                (lifted.emote_max - (bare.emote_max + lost)).abs() < 0.51,
-                "scroll range {screen:?} lifted {} bare {} lost {lost}",
+                (lifted.emote_max - want).abs() < 0.51,
+                "scroll range {screen:?} lifted {} want {want} bare {} lost {lost}",
                 lifted.emote_max,
                 bare.emote_max
             );
+            assert!(lifted.emote_max <= bare.emote_max + lost + 0.51, "the range never grows by more than the clip lost");
             let ws = m.page_widgets(&sl, &m.focus_in(), &[]);
             for w in &ws {
                 if matches!(w.id, Wid::Emote(_) | Wid::EmoteMotion) {
