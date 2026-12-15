@@ -1731,6 +1731,7 @@ impl Model {
     }
 
     /// Chat, find, a pin name, or another companion text field is up, so the desktop window's keys go there.
+    #[cfg(not(target_os = "android"))]
     pub(super) fn accepts_keys(&self) -> bool {
         self.pin_edit.is_some()
             || self.finding()
@@ -1741,7 +1742,14 @@ impl Model {
     }
 
     /// Characters from the desktop window's keyboard or IME. The on-screen keys use the same path.
+    #[cfg(not(target_os = "android"))]
     pub(super) fn desktop_type(&mut self, mut w: Option<&mut super::World>, text: &str) {
+        if self.pin_edit.is_some() {
+            for ch in text.chars() {
+                self.push_pin_char(ch);
+            }
+            return;
+        }
         for ch in text.chars() {
             if !ch.is_control() {
                 self.type_char(w.as_deref_mut(), ch);
@@ -1749,15 +1757,22 @@ impl Model {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     pub(super) fn desktop_backspace(&mut self, w: Option<&mut super::World>) {
         self.backspace(w);
     }
 
+    #[cfg(not(target_os = "android"))]
     pub(super) fn desktop_enter(&mut self, w: Option<&mut super::World>) {
+        if self.pin_edit.is_some() {
+            self.commit_pin_name();
+            return;
+        }
         self.enter(w);
     }
 
     /// The wheel over a list. A notch is about one row. The map is left alone: the wheel is for the list under the pointer.
+    #[cfg(not(target_os = "android"))]
     pub(super) fn wheel_scroll(&mut self, x: f32, y: f32, notches: f32, layout: [u32; 2], screen: [u32; 2]) {
         if notches == 0.0 || !notches.is_finite() {
             return;
@@ -11951,6 +11966,21 @@ mod tests {
         m.apply_at(None, &mut cfg, &[], box_, box_, &mut span, t0 + std::time::Duration::from_millis(500));
         assert_eq!(m.pin_name, "Ca", "a held Back repeats on the pin name");
         assert_eq!(m.keys_sent, 0);
+    }
+
+    /// Desktop keys while a pin name is open edit that name. Enter commits it. They do not open game chat.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn renaming_a_pin_from_the_desktop_keyboard_edits_the_pin() {
+        let mut m = Model::new();
+        m.map_pins.push(super::super::thor_map::Pin { x: 1.0, z: 2.0, colour: 0, name: "Camp".into() });
+        m.pin_edit = Some(0);
+        m.pin_name = "Camp".into();
+        m.desktop_type(None, " 9");
+        assert_eq!(m.pin_name, "Camp 9");
+        m.desktop_enter(None);
+        assert!(m.pin_edit.is_none());
+        assert_eq!(m.map_pins[0].name, "Camp 9");
     }
 
     #[test]

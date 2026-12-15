@@ -134,6 +134,9 @@ struct Shared {
     pad_zoom: bool,
     /// When the Map tab's auto Wide Scan last sent c2s 0x0F4.
     auto_scan_at: Option<Instant>,
+    /// Do not rebuild the surface before this. A failed open or paint sets it so the next game frames
+    /// wait instead of warning again.
+    retry_at: Option<Instant>,
 }
 
 impl Shared {
@@ -149,6 +152,7 @@ impl Shared {
             span_hold: None,
             pad_zoom: false,
             auto_scan_at: None,
+            retry_at: None,
         }
     }
 }
@@ -292,19 +296,29 @@ pub(super) fn after_frame(
         auto_scan_tick(&mut g.auto_scan_at, w, cfg.thor_auto_scan, map_tab, foreground, Instant::now());
     }
     if g.view.as_ref().is_none_or(|v| v.window != g.window) {
+        // The last open or paint failed. Wait out that deadline instead of warning on every game frame.
+        if let Some(at) = g.retry_at.filter(|t| Instant::now() < *t) {
+            drop(g);
+            return Some(at);
+        }
         g.view = None;
         match View::open(gfx, g.window, g.width, g.height) {
-            Ok(v) => g.view = Some(v),
+            Ok(v) => {
+                g.view = Some(v);
+                g.retry_at = None;
+            }
             Err(e) => {
                 log::warn!("thor: creating the companion surface: {e}");
                 // Queued touches would make about_to_wait wake at once instead of waiting for this retry.
                 // The UP in that queue is discarded, so the finger is not still held.
                 g.model.cancel();
+                let at = Instant::now() + Duration::from_millis(500);
+                g.retry_at = Some(at);
                 drop(g);
                 clear_touches();
                 // No frame until the retry: queued keyboard lines are refused now, so Java keeps them.
                 refuse_ime_input();
-                return Some(Instant::now() + Duration::from_millis(500));
+                return Some(at);
             }
         }
     }
@@ -329,7 +343,7 @@ pub(super) fn after_frame(
     if g.model.pull_inbox() {
         g.hot_until = Some(now + Duration::from_millis(400));
     }
-    let pending = touch_pending() || ime_pending();
+    let pending = touch_pending() || ime_pending() || desk_pending();
     // A finger still down (held Backspace) is touched, even after the 400 ms hot window.
     // A fling animates like a held finger (ACTIVE pacing), and only while it moves.
     let finger = g.model.finger_down() || g.model.flinging();
@@ -452,10 +466,12 @@ pub(super) fn after_frame(
             // Pointer state used to live on the view, so dropping it ended the hold.
             g.model.abandon();
             g.view = None;
+            let at = Instant::now() + Duration::from_millis(500);
+            g.retry_at = Some(at);
             drop(g);
             clear_touches();
             answer_ime(&ime_answers);
-            return Some(Instant::now() + Duration::from_millis(500));
+            return Some(at);
         }
     }
     let tab_now = g.model.tab;
@@ -725,6 +741,9 @@ fn state_hash(
     h = mix(h, model.cross_held.map(|side| side as u64 + 1).unwrap_or(0));
     h ^= WIKI_EXTERNAL.load(Ordering::Relaxed) as u64;
     h ^= density.to_bits() as u64;
+    // Every tab, not only the map. A resize has to dirty the frame or the new swapchain sits unpresented.
+    h = mix(h, screen[0] as u64);
+    h = mix(h, screen[1] as u64);
     let Phase::World(w) = phase else { return h ^ 0x9e37 };
     // The floating card is drawn on every tab. A new drop, a lot, or a pass has to wake the panel.
     h = mix(h, model.loot_card_bits());
@@ -1334,15 +1353,22 @@ static NOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The game frame just appended `swkbd_out` into its input. The chip-enter token stays until the
 /// next companion pass, so this frame can still match the Enter it just took.
-#[cfg(target_os = "android")]
 pub(super) fn note_swkbd_drained() {
+    // Desktop with the window closed: the model is idle. Android still counts every frame, as before.
+    #[cfg(not(target_os = "android"))]
+    if !companion_showing() {
+        return;
+    }
     shared().model.note_swkbd_drained();
 }
 
 /// A sent line that is a short `/` command (one argument word, or a macro target). Hardware and
 /// companion Enter both come through here.
-#[cfg(target_os = "android")]
 pub(super) fn note_command(line: &str) {
+    #[cfg(not(target_os = "android"))]
+    if !companion_showing() {
+        return;
+    }
     let Some(cmd) = super::thor_logic::command_chip(line) else { return };
     let mut v = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     v.retain(|c| c != &cmd);
@@ -1570,9 +1596,29 @@ fn on_surface(env: &jni::JNIEnv<'_>, surface: &jni::objects::JObject<'_>, width:
 
 fn on_resized(width: i32, height: i32, density: f32) {
     let mut g = shared();
+    #[cfg(not(target_os = "android"))]
+    if width <= 0 || height <= 0 {
+        // Minimised. Drop the surface and pause. The window token stays, so a later size reopens it
+        // without attaching again, and nothing here tries to present a 0×0 swapchain.
+        g.width = 0;
+        g.height = 0;
+        g.view = None;
+        if density > 0.0 {
+            g.density = density;
+        }
+        return;
+    }
     if width > 0 && height > 0 {
-        g.width = width as u32;
-        g.height = height as u32;
+        let (next_w, next_h) = (width as u32, height as u32);
+        if g.width != next_w || g.height != next_h {
+            g.hot_until = Some(Instant::now() + Duration::from_millis(400));
+            g.retry_at = None;
+            if let Some(view) = g.view.as_mut() {
+                view.presented = None;
+            }
+        }
+        g.width = next_w;
+        g.height = next_h;
     }
     if density > 0.0 {
         g.density = density;
@@ -2007,6 +2053,19 @@ struct DeskIn {
 fn desk_in() -> &'static Mutex<DeskIn> {
     static IN: Mutex<DeskIn> = Mutex::new(DeskIn { back: false, wheel: Vec::new(), keys: Vec::new() });
     &IN
+}
+
+/// Wheel, right click and keys waiting on the desktop companion. False on Android.
+fn desk_pending() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        false
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let q = desk_in().lock().unwrap_or_else(|e| e.into_inner());
+        q.back || !q.wheel.is_empty() || !q.keys.is_empty()
+    }
 }
 
 #[cfg(not(target_os = "android"))]

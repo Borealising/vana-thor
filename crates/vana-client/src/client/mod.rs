@@ -3515,7 +3515,6 @@ fn world_hud(
                         let text = std::mem::take(&mut world.chat_input);
                         (world.chat_caret, world.chat_anchor) = (None, None);
                         world.line_hist.record(&text);
-                        #[cfg(target_os = "android")]
                         thor::note_command(&text);
                         let text = fep::outgoing(world, text);
                         if world.lua.synth_enter {
@@ -20634,7 +20633,6 @@ impl App {
         // What the software keyboard typed, as the keys a field reads.
         if let Phase::World(w) = &mut self.phase {
             raw.events.append(&mut w.swkbd_out);
-            #[cfg(target_os = "android")]
             thor::note_swkbd_drained();
             // A middle click is the numpad's minus (middle_release).
             if minus_pressed(&w.mouse_keys) {
@@ -24005,6 +24003,10 @@ impl App {
         if self.companion.is_some() || self.gfx.is_none() {
             return;
         }
+        // The game window stays hidden through the opening movie and the first-run screen.
+        if !self.shown || self.opening.is_some() || self.first_run.is_some() {
+            return;
+        }
         self.open_companion(event_loop);
     }
 
@@ -24045,6 +24047,8 @@ impl App {
             Ok(w) => std::sync::Arc::new(w),
             Err(e) => {
                 log::warn!("companion window: {e}");
+                // One failure is enough. Leaving the option live would warn again on every about_to_wait.
+                self.cfg.companion_suppressed = true;
                 return;
             }
         };
@@ -24082,12 +24086,16 @@ impl App {
     #[cfg(not(target_os = "android"))]
     fn note_companion_geom(&mut self) {
         let Some(c) = &self.companion else { return };
-        let Ok(pos) = c.window.outer_position() else { return };
         let s = c.window.inner_size();
         if s.width == 0 || s.height == 0 {
             return;
         }
-        self.geom_burst.push([pos.x, pos.y, s.width as i32, s.height as i32], deskcomp::millis());
+        // Wayland reports no outer position. Keep the saved origin (or the monitor origin) and still store the size.
+        let (x, y) = match c.window.outer_position() {
+            Ok(pos) => (pos.x, pos.y),
+            Err(_) => self.cfg.companion_rect.map(|r| (r[0], r[1])).unwrap_or((0, 0)),
+        };
+        self.geom_burst.push([x, y, s.width as i32, s.height as i32], deskcomp::millis());
     }
 
     #[cfg(not(target_os = "android"))]
@@ -24126,6 +24134,7 @@ impl App {
                     thor::desktop_resize(size.width, size.height, scale_factor as f32);
                 }
                 self.note_companion_geom();
+                self.wake_companion();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = (position.x as f32, position.y as f32);
@@ -24170,21 +24179,26 @@ impl App {
                     self.wake_companion();
                 }
             }
-            WindowEvent::Ime(winit::event::Ime::Enabled) => {
-                if let Some(c) = self.companion.as_mut() {
-                    c.ime = true;
-                }
-            }
+            // Enabled only means the IME subsystem is on. A composition is a Preedit that still has text.
+            // Treating Enabled as "drop key text" swallows ordinary typing on Windows, X11 and Wayland.
+            WindowEvent::Ime(winit::event::Ime::Enabled) => {}
             WindowEvent::Ime(winit::event::Ime::Disabled) => {
                 if let Some(c) = self.companion.as_mut() {
                     c.ime = false;
                 }
             }
             WindowEvent::Ime(winit::event::Ime::Commit(text)) => {
+                if let Some(c) = self.companion.as_mut() {
+                    c.ime = false;
+                }
                 thor::desktop_text(&text);
                 self.wake_companion();
             }
-            WindowEvent::Ime(winit::event::Ime::Preedit { .. }) => {}
+            WindowEvent::Ime(winit::event::Ime::Preedit(text, _)) => {
+                if let Some(c) = self.companion.as_mut() {
+                    c.ime = !text.is_empty();
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
                     return;
@@ -24209,8 +24223,14 @@ impl App {
                     _ => {}
                 }
             }
-            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => self.companion_release_left(),
-            WindowEvent::RedrawRequested => {}
+            WindowEvent::Focused(false) => {
+                if let Some(c) = self.companion.as_mut() {
+                    c.ime = false;
+                }
+                self.companion_release_left();
+            }
+            WindowEvent::CursorLeft { .. } => self.companion_release_left(),
+            WindowEvent::RedrawRequested => self.wake_companion(),
             _ => {}
         }
     }
@@ -24269,6 +24289,13 @@ impl ApplicationHandler for App {
             }
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        // The wgpu device drops with `gfx`. The companion surface has to go first, and a move still
+        // inside the quiet window has to be written. `close_companion` does both.
+        #[cfg(not(target_os = "android"))]
+        self.close_companion();
     }
 
     fn suspended(&mut self, _: &ActiveEventLoop) {

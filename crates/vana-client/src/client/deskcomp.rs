@@ -10,6 +10,10 @@ pub(super) const MIN_W: u32 = 800;
 pub(super) const MIN_H: u32 = 480;
 /// Quiet time after the last move or resize before the rect is written. Not every event, and not every frame.
 const QUIET_MS: u64 = 250;
+/// Title bar, frame and a taskbar, in physical pixels. The placed origin is the window's outer top and the
+/// size is the inner size, so an inner height of the whole monitor (a 1080p screen, the default 1080) runs
+/// off the bottom. 120 covers a 1080p taskbar and caption at the scale that screen is usually used at.
+const CHROME_H: u32 = 120;
 
 /// A window or a monitor, in physical pixels. `x` and `y` are the outer origin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +66,8 @@ fn best_monitor(r: PxBox, monitors: &[PxBox]) -> Option<PxBox> {
 }
 
 fn fit(want_w: u32, want_h: u32, mon: PxBox) -> (u32, u32) {
-    (want_w.min(mon.w).max(1), want_h.min(mon.h).max(1))
+    let max_h = mon.h.saturating_sub(CHROME_H).max(1);
+    (want_w.min(mon.w).max(1), want_h.min(max_h).max(1))
 }
 
 fn clamp_inside(r: PxBox, mon: PxBox) -> PxBox {
@@ -85,8 +90,9 @@ fn overlap_area(a: PxBox, b: PxBox) -> i64 {
     let y0 = a.y.max(b.y);
     let x1 = right(a).min(right(b));
     let y1 = bottom(a).min(bottom(b));
-    let w = i64::from((x1 - x0).max(0));
-    let h = i64::from((y1 - y0).max(0));
+    // Widen before the subtract. A corrupt rect can put the ends further apart than an i32 holds.
+    let w = (i64::from(x1) - i64::from(x0)).max(0);
+    let h = (i64::from(y1) - i64::from(y0)).max(0);
     w * h
 }
 
@@ -159,13 +165,14 @@ pub(super) fn wheel_notches(delta_y: f32, pixels: bool) -> f32 {
     if pixels { delta_y / 40.0 } else { delta_y }
 }
 
-/// The system browser. Only http and https. The Wiki tab has no native view on the desktop.
+    /// The system browser. Only http and https. The Wiki tab has no native view on the desktop.
 pub(super) fn open_browser(url: &str) {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return;
     }
+    // One argument, not `cmd /C start`. A wiki query with `&` would otherwise be split by the shell.
     #[cfg(target_os = "windows")]
-    let r = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    let r = std::process::Command::new("explorer.exe").arg(url).spawn();
     #[cfg(target_os = "macos")]
     let r = std::process::Command::new("open").arg(url).spawn();
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -209,12 +216,14 @@ mod tests {
         let r = open_rect(None, Some(game), &[m]);
         // 540 px to the right and 100 to the left: 1240 fits in neither, so it opens over the game.
         assert!(r.x < game.x + game.w as i32 && right(game) > r.x);
-        assert_eq!((r.w, r.h), (DEFAULT_W, DEFAULT_H));
+        // The width fits. The height leaves the title bar and the taskbar on the screen.
+        assert_eq!((r.w, r.h), (DEFAULT_W, m.h - CHROME_H));
+        assert!(r.h + CHROME_H <= m.h);
         assert!(fully_inside(r, m));
         // A short monitor shrinks the window, and a game that fills the screen still stays on it.
         let small = mon(0, 0, 1024, 768);
         let r = place_first(mon(0, 0, 1024, 768), small, DEFAULT_W, DEFAULT_H);
-        assert_eq!(r, small);
+        assert_eq!(r, mon(0, 0, 1024, small.h - CHROME_H));
         assert!(fully_inside(r, small));
     }
 
@@ -225,7 +234,7 @@ mod tests {
         let r = open_rect(Some(saved), Some(mon(0, 0, 800, 600)), &[m]);
         assert!(fully_inside(r, m));
         assert_eq!(r.w, DEFAULT_W);
-        assert_eq!(r.h, DEFAULT_H);
+        assert_eq!(r.h, m.h - CHROME_H);
         assert_eq!(r.x, 1920 - DEFAULT_W as i32);
         assert_eq!(r.y, 0);
     }
@@ -272,5 +281,12 @@ mod tests {
         assert_eq!(pointer_action(Pointer::Right), Err(()));
         assert!((wheel_notches(120.0, true) - 3.0).abs() < 0.01);
         assert!((wheel_notches(-1.0, false) + 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn overlap_of_rects_wider_than_i32_does_not_overflow() {
+        let a = PxBox { x: i32::MIN + 10, y: i32::MIN + 10, w: u32::MAX / 2, h: u32::MAX / 2 };
+        let area = overlap_area(a, a);
+        assert!(area > 0);
     }
 }

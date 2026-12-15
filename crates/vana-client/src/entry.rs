@@ -1357,8 +1357,9 @@ pub fn entry() -> Result<()> {
         windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
     }
     // Android passes unpredictable argv; clap can exit the process before logging is ready.
+    // The companion window is a desktop flag. It stays off here, where there is no second winit window.
     #[cfg(target_os = "android")]
-    let cli = Cli { cmd: None };
+    let cli = Cli { companion_window: false, cmd: None };
     #[cfg(not(target_os = "android"))]
     let cli = Cli::parse();
     // The client also logs to a file (the last run's kept as .prev), its effect lines included for now; Windows logs
