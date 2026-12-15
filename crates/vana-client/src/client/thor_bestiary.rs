@@ -127,6 +127,11 @@ impl Book {
         self.find(zone, name).map(|k| k.defeats).unwrap_or(0)
     }
 
+    /// Drops for this kind, most frequent first. Empty when it has not been seen.
+    pub fn drop_rows(&self, zone: u16, name: &str) -> Vec<(u16, u32)> {
+        self.find(zone, name).map(|k| sorted_drops(&k.drops)).unwrap_or_default()
+    }
+
     pub fn seen_count(&self) -> usize {
         self.kinds.len()
     }
@@ -1164,6 +1169,230 @@ pub fn card_layout(
     CardLayout { plate, close, title_n, body_clip, lines: out, drop_lines, drops, rows, content_h, max_scroll }
 }
 
+/// How long the compact card stays after the mob dies. A drop often arrives with the defeat line,
+/// and the treasure pool keeps that drop for the same five minutes. A despawn clears the card sooner.
+pub const DROP_WINDOW: Duration = Duration::from_millis(super::thor_loot::POOL_MS as u64);
+
+/// The targeted actor, as the compact card needs it. Not a copy of the whole entity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MobSnap {
+    pub id: u32,
+    pub index: u16,
+    pub name: String,
+    pub mob: bool,
+    pub hpp: u8,
+    pub despawned: bool,
+    /// Motion status. 2 is despawning, 3 is dead.
+    pub status: u8,
+}
+
+#[derive(Clone, Debug)]
+struct Hold {
+    id: u32,
+    index: u16,
+    zone: u16,
+    died: Option<Instant>,
+    /// This corpse's drop window already closed. Another id or index may open a card again.
+    closed: bool,
+}
+
+/// Which mob the compact card is following. The key is the entity id and its index, not the name.
+#[derive(Clone, Debug, Default)]
+pub struct TargetWatch {
+    hold: Option<Hold>,
+}
+
+impl TargetWatch {
+    pub const fn new() -> Self {
+        Self { hold: None }
+    }
+
+    pub fn held_key(&self) -> Option<(u32, u16)> {
+        self.hold.as_ref().map(|h| (h.id, h.index))
+    }
+
+    /// `target` is the current target. `corpse` is the entity the card was holding, if it is still
+    /// listed. A corpse that is not that entity is ignored. `None` when the card should be hidden.
+    pub fn follow(
+        &mut self,
+        now: Instant,
+        zone: u16,
+        target: Option<&MobSnap>,
+        corpse: Option<&MobSnap>,
+        enabled: bool,
+    ) -> Option<MobSnap> {
+        if !enabled || zone == 0 {
+            self.hold = None;
+            return None;
+        }
+        if let Some(mob) = target {
+            if !mob.mob {
+                self.hold = None;
+                return None;
+            }
+            return self.keep(now, zone, mob, true);
+        }
+        let held = self.hold.as_ref()?;
+        let Some(body) = corpse.filter(|e| e.id == held.id && e.index == held.index && e.mob) else {
+            self.hold = None;
+            return None;
+        };
+        if body.despawned || body.status == 2 || held.zone != zone {
+            self.hold = None;
+            return None;
+        }
+        // The target is gone. Only a corpse still inside the drop window stays on screen.
+        let dead = body.status == 3 || body.hpp == 0;
+        if !dead {
+            self.hold = None;
+            return None;
+        }
+        self.keep(now, zone, body, false)
+    }
+
+    fn keep(&mut self, now: Instant, zone: u16, snap: &MobSnap, targeted: bool) -> Option<MobSnap> {
+        if snap.despawned || snap.status == 2 {
+            self.hold = None;
+            return None;
+        }
+        let dead = snap.status == 3 || (!targeted && snap.hpp == 0);
+        let same = self.hold.as_ref().is_some_and(|h| h.id == snap.id && h.index == snap.index && h.zone == zone);
+        if !same {
+            self.hold = Some(Hold { id: snap.id, index: snap.index, zone, died: dead.then_some(now), closed: false });
+            return Some(snap.clone());
+        }
+        let hold = self.hold.as_mut().unwrap();
+        if hold.closed && dead {
+            return None;
+        }
+        if dead {
+            let at = *hold.died.get_or_insert(now);
+            if now.saturating_duration_since(at) >= DROP_WINDOW {
+                hold.closed = true;
+                return None;
+            }
+        } else {
+            hold.died = None;
+            hold.closed = false;
+        }
+        Some(snap.clone())
+    }
+}
+
+/// Wide Scan's level for this monster. A row whose name does not match is an older mob in that slot.
+pub fn known_level(scan: &super::widescan::Scan, index: u16, name: &str) -> Option<u8> {
+    let row = scan.entries.get(&index)?;
+    if row.kind != 2 || row.level == 0 || !row.name.eq_ignore_ascii_case(name) {
+        return None;
+    }
+    Some(row.level)
+}
+
+/// A real level when the client has one. Otherwise the Bestiary range, labelled as an estimate.
+pub fn level_text(known: Option<u8>, estimate: Option<(u16, u16)>) -> String {
+    if let Some(lv) = known.filter(|n| *n > 0) {
+        return format!("Lv {lv}");
+    }
+    if let Some((lo, hi)) = estimate.filter(|(lo, hi)| *lo > 0 || *hi > 0) {
+        return format!("Lv ~{lo}-{hi} (est.)");
+    }
+    "Lv ?".into()
+}
+
+/// Seen and defeated, the family, and the NM tag. A targeted mob counts as seen.
+pub fn compact_lines(family: &str, nm: bool, defeats: u32) -> Vec<String> {
+    let mut lines = Vec::new();
+    if defeats > 0 {
+        lines.push(format!("Seen · Defeated x{defeats}"));
+    } else {
+        lines.push("Seen".into());
+    }
+    if !family.is_empty() {
+        lines.push(format!("Family {family}"));
+    }
+    if nm {
+        lines.push("NM".into());
+    }
+    lines
+}
+
+/// At most four drops, most frequent first, as `name  k / N (p%)`.
+pub fn compact_drops(defeats: u32, drops: &[(u16, u32)], mut name_of: impl FnMut(u16) -> String) -> Vec<String> {
+    if defeats == 0 {
+        return vec!["Not defeated yet".into()];
+    }
+    let rows = sorted_drops(drops);
+    if rows.is_empty() {
+        return vec!["No drops seen yet".into()];
+    }
+    rows.into_iter()
+        .take(4)
+        .map(|(item, count)| format!("{}  {count} / {defeats} ({}%)", name_of(item), percent(count, defeats)))
+        .collect()
+}
+
+/// Mixed into the frame stamp. A new drop, a learned level, or a zone change moves it. Health does not.
+pub fn card_generation(book_gen: u64, known: Option<u8>, zone: u16) -> u64 {
+    book_gen
+        .wrapping_mul(0x100000001b3)
+        .wrapping_add(u64::from(known.unwrap_or(0)))
+        .wrapping_mul(0x100000001b3)
+        .wrapping_add(u64::from(zone))
+}
+
+fn catalog_facts(cat: Option<&Catalog>, zone: u16, name: &str) -> (String, bool, Option<(u16, u16)>) {
+    let Some(cat) = cat else { return (String::new(), false, None) };
+    let Some(mob) = cat.all_mobs().iter().find(|m| m.zone == zone && m.name.eq_ignore_ascii_case(name)) else {
+        return (String::new(), false, None);
+    };
+    (mob.family.clone(), mob.nm, cat.levels(zone, name))
+}
+
+/// The lines the compact card draws. Item names come from `name_of`.
+pub struct Brief {
+    pub name: String,
+    pub level: String,
+    pub hpp: u8,
+    pub lines: Vec<String>,
+    pub drops: Vec<String>,
+    pub generation: u64,
+}
+
+pub fn brief(
+    snap: &MobSnap,
+    zone: u16,
+    book: &Book,
+    cat: Option<&Catalog>,
+    known: Option<u8>,
+    name_of: impl FnMut(u16) -> String,
+) -> Brief {
+    let (family, nm, estimate) = catalog_facts(cat, zone, &snap.name);
+    let defeats = book.defeats(zone, &snap.name);
+    let drops = book.drop_rows(zone, &snap.name);
+    let name = if snap.name.is_empty() { "???".into() } else { snap.name.clone() };
+    Brief {
+        name,
+        level: level_text(known, estimate),
+        hpp: snap.hpp,
+        lines: compact_lines(&family, nm, defeats),
+        drops: compact_drops(defeats, &drops, name_of),
+        generation: card_generation(book.generation(), known, zone),
+    }
+}
+
+pub fn entity_snap(w: &World, id: u32) -> Option<MobSnap> {
+    let e = w.entities.get(&id)?;
+    Some(MobSnap {
+        id,
+        index: e.index,
+        name: e.name.clone(),
+        mob: e.mob,
+        hpp: e.hpp,
+        despawned: e.despawned,
+        status: e.motion.status,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1687,5 +1916,132 @@ mod tests {
                 assert!(geom.max_scroll > 4.0, "narrow card scrolls the drops: {}", geom.max_scroll);
             }
         }
+    }
+
+    fn hare(id: u32, index: u16, hpp: u8) -> MobSnap {
+        MobSnap { id, index, name: "Hare".into(), mob: true, hpp, despawned: false, status: 0 }
+    }
+
+    #[test]
+    fn the_target_card_shows_for_a_mob_and_not_for_a_player_an_npc_or_nothing() {
+        let t0 = std::time::Instant::now();
+        let mut watch = TargetWatch::new();
+        let mob = hare(1, 10, 80);
+        let shown = watch.follow(t0, 100, Some(&mob), None, true).unwrap();
+        assert_eq!((shown.id, shown.index, shown.hpp), (1, 10, 80));
+        let player = MobSnap { mob: false, name: "Tylenol".into(), ..hare(2, 11, 100) };
+        assert!(watch.follow(t0, 100, Some(&player), None, true).is_none(), "a player");
+        let npc = MobSnap { mob: false, name: "A.M.A.N.".into(), ..hare(3, 12, 100) };
+        assert!(watch.follow(t0, 100, Some(&npc), None, true).is_none(), "an NPC");
+        assert!(watch.follow(t0, 100, None, None, true).is_none(), "no target");
+        assert!(watch.follow(t0, 100, Some(&mob), None, false).is_none(), "the setting is off");
+    }
+
+    #[test]
+    fn two_mobs_with_the_same_name_each_get_their_own_card() {
+        let t0 = std::time::Instant::now();
+        let mut watch = TargetWatch::new();
+        let a = hare(1, 10, 90);
+        let b = hare(2, 11, 40);
+        assert_eq!(watch.follow(t0, 100, Some(&a), None, true).unwrap().hpp, 90);
+        let shown = watch.follow(t0, 100, Some(&b), Some(&a), true).unwrap();
+        assert_eq!((shown.id, shown.index, shown.hpp), (2, 11, 40), "the other Hare, not the first one's health");
+    }
+
+    #[test]
+    fn the_card_clears_on_despawn_and_on_a_zone_change() {
+        let t0 = std::time::Instant::now();
+        let mut watch = TargetWatch::new();
+        let mut mob = hare(1, 10, 70);
+        assert!(watch.follow(t0, 100, Some(&mob), None, true).is_some());
+        mob.despawned = true;
+        assert!(watch.follow(t0, 100, Some(&mob), None, true).is_none(), "despawn");
+        let mut watch = TargetWatch::new();
+        let mob = hare(1, 10, 70);
+        assert!(watch.follow(t0, 100, Some(&mob), None, true).is_some());
+        let fading = MobSnap { status: 2, ..mob.clone() };
+        assert!(watch.follow(t0, 100, Some(&fading), None, true).is_none(), "status 2 is the despawn");
+        let mut watch = TargetWatch::new();
+        assert!(watch.follow(t0, 100, Some(&mob), None, true).is_some());
+        assert!(watch.follow(t0, 200, None, Some(&mob), true).is_none(), "the old zone's mob does not follow");
+        let bee = MobSnap { id: 8, index: 1, name: "Bee".into(), ..hare(8, 1, 100) };
+        assert_eq!(watch.follow(t0, 200, Some(&bee), Some(&mob), true).unwrap().id, 8);
+    }
+
+    #[test]
+    fn a_dead_mob_stays_through_the_drop_window_and_then_clears() {
+        let t0 = std::time::Instant::now();
+        let mut watch = TargetWatch::new();
+        let dead = MobSnap { status: 3, hpp: 0, ..hare(1, 10, 0) };
+        assert!(watch.follow(t0, 100, Some(&dead), None, true).is_some(), "the drop can still arrive");
+        assert!(
+            watch.follow(t0, 100, None, Some(&dead), true).is_some(),
+            "losing the target does not hide the corpse yet"
+        );
+        let later = t0 + DROP_WINDOW;
+        assert!(watch.follow(later, 100, None, Some(&dead), true).is_none(), "the window has closed");
+        assert!(
+            watch.follow(later + std::time::Duration::from_secs(1), 100, Some(&dead), None, true).is_none(),
+            "the same corpse stays hidden"
+        );
+        let mut watch = TargetWatch::new();
+        assert!(watch.follow(t0, 100, Some(&dead), None, true).is_some());
+        let gone = MobSnap { despawned: true, ..dead };
+        assert!(watch.follow(t0, 100, Some(&gone), None, true).is_none(), "a despawn does not wait for the window");
+    }
+
+    #[test]
+    fn a_late_update_for_another_entity_is_ignored() {
+        let t0 = std::time::Instant::now();
+        let mut watch = TargetWatch::new();
+        let a = hare(1, 10, 80);
+        let stale = hare(9, 10, 5);
+        let shown = watch.follow(t0, 100, Some(&a), Some(&stale), true).unwrap();
+        assert_eq!((shown.id, shown.hpp), (1, 80));
+        assert!(
+            watch.follow(t0, 100, None, Some(&stale), true).is_none(),
+            "that entity is not the one the card was holding"
+        );
+        let mut watch = TargetWatch::new();
+        assert!(watch.follow(t0, 100, Some(&a), None, true).is_some());
+        let reused = MobSnap { index: 99, ..a.clone() };
+        assert!(watch.follow(t0, 100, None, Some(&reused), true).is_none(), "the slot's new index is not the held mob");
+    }
+
+    #[test]
+    fn level_text_uses_a_known_level_and_labels_an_estimate() {
+        assert_eq!(level_text(Some(25), Some((37, 41))), "Lv 25");
+        assert_eq!(level_text(None, Some((37, 41))), "Lv ~37-41 (est.)");
+        assert_eq!(level_text(Some(0), Some((2, 4))), "Lv ~2-4 (est.)");
+        assert_eq!(level_text(None, None), "Lv ?");
+        let mut scan = super::super::widescan::Scan::default();
+        scan.entries.insert(
+            10,
+            super::super::widescan::Entry { index: 10, level: 25, kind: 2, dx: 0, dz: 0, name: "Hare".into() },
+        );
+        assert_eq!(known_level(&scan, 10, "Hare"), Some(25));
+        assert_eq!(known_level(&scan, 10, "hare"), Some(25));
+        assert_eq!(known_level(&scan, 10, "Bee"), None, "this index was a different monster");
+        scan.entries.get_mut(&10).unwrap().kind = 0;
+        assert_eq!(known_level(&scan, 10, "Hare"), None, "a player on that index is not a mob level");
+    }
+
+    #[test]
+    fn drop_text_is_the_top_rows_or_the_empty_lines() {
+        assert_eq!(compact_drops(0, &[], |_| "X".into()), vec!["Not defeated yet".to_string()]);
+        assert_eq!(compact_drops(3, &[], |_| "X".into()), vec!["No drops seen yet".to_string()]);
+        let rows = [(9, 1u32), (4, 8), (2, 4), (7, 2), (3, 1)];
+        let lines = compact_drops(10, &rows, |id| format!("I{id}"));
+        assert_eq!(lines.len(), 4, "the fifth drop stays off the compact card");
+        assert_eq!(lines[0], "I4  8 / 10 (80%)");
+        assert_eq!(lines[1], "I2  4 / 10 (40%)");
+        let stats = compact_lines("Rabbit", true, 2);
+        assert!(stats.iter().any(|l| l.contains("Defeated x2")));
+        assert!(stats.iter().any(|l| l.contains("Seen")));
+        assert!(stats.iter().any(|l| l.contains("Rabbit")));
+        assert!(stats.iter().any(|l| l == "NM"));
+        let fresh = compact_lines("", false, 0);
+        assert!(fresh.iter().any(|l| l.contains("Seen")));
+        assert!(!fresh.iter().any(|l| l.contains("NM")));
     }
 }

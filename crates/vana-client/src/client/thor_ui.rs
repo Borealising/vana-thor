@@ -281,6 +281,8 @@ enum Kind {
     Beast(u8),
     /// One bestiary row. The index is into `beast_rows`. An unseen row does not open the card.
     BeastRow(u16),
+    /// The compact card for the targeted monster. A tap opens the Bestiary card. Not a pad stop.
+    TargetCard,
     /// One crossbar slot. The index is the layer times 8 plus the button.
     Cross(u8),
     /// A Crossbar setup, category, or Back button.
@@ -592,6 +594,16 @@ pub struct Model {
     rule_rows: Vec<(u8, [f32; 4])>,
     /// Config `thor_bestiary_tab`. Off, the Bestiary tab is not in the row.
     bestiary_tab: bool,
+    /// Config `thor_target_card`. Off, the compact card is not drawn.
+    target_on: bool,
+    target_watch: super::thor_bestiary::TargetWatch,
+    /// Folded into [`Self::stamp`]. Target id, index, health, and the card's data generation.
+    target_bits: u64,
+    target_show: bool,
+    target_id: u32,
+    target_index: u16,
+    target_zone: u16,
+    target_name: String,
     beast_all: bool,
     beast_family: usize,
     /// Zone the family index belongs to. A zone change clears it.
@@ -1107,6 +1119,14 @@ impl Model {
             loot_live_drops: Vec::new(),
             rule_rows: Vec::new(),
             bestiary_tab: true,
+            target_on: true,
+            target_watch: super::thor_bestiary::TargetWatch::new(),
+            target_bits: 0,
+            target_show: false,
+            target_id: 0,
+            target_index: 0,
+            target_zone: 0,
+            target_name: String::new(),
             beast_all: false,
             beast_family: 0,
             beast_zone: u16::MAX,
@@ -1406,6 +1426,7 @@ impl Model {
         h ^= (self.bestiary_tab as u64) << 49 ^ (self.beast_all as u64) << 50 ^ (self.beast_nm as u64) << 51;
         // These used to share bits with the fields above (a note's length, the slot, the family).
         let fold = |h: u64, v: u64| h.wrapping_mul(0x100000001b3).wrapping_add(v);
+        h = fold(h, self.target_bits);
         let pick = self.pool_at.map(|p| p.slot as u64 ^ (p.item as u64) << 8 ^ p.start as u64).unwrap_or(0);
         h = fold(h, pick);
         h = fold(h, self.loot_bits);
@@ -1683,6 +1704,7 @@ impl Model {
         self.note_world(w.as_deref(), now);
         self.take_habitat_reset(w.as_ref().map(|world| world.pos_zone));
         self.note_loot_card(cfg.thor_loot_bubbles, w.as_deref());
+        self.note_target(cfg.thor_target_card, w.as_deref(), now);
         for (i, ev) in events.iter().enumerate() {
             self.ev_at = stamps.get(i).copied().flatten().filter(|t| *t <= now);
             match *ev {
@@ -1720,6 +1742,7 @@ impl Model {
         self.note_pool_open(cfg.thor_open_treasure, cfg.thor_treasure_at, w.as_deref_mut());
         // A lot, a pass, or a tab change in this batch moves or hides the card before the next paint.
         self.note_loot_card(cfg.thor_loot_bubbles, w.as_deref());
+        self.note_target(cfg.thor_target_card, w.as_deref(), now);
         held
     }
 
@@ -3152,6 +3175,10 @@ impl Model {
         if let Some(k) = self.loot_at(p, &layout, w) {
             return Some(k);
         }
+        // After the loot card, before the page. A point on the card opens the Bestiary; the page still gets the rest.
+        if let Some(k) = self.target_at(p, &layout) {
+            return Some(k);
+        }
         let page_layout = self.view_for(&layout);
         if self.tab == 4 && self.picker_open() {
             return self.picker_touch(p, &page_layout, w);
@@ -4165,6 +4192,7 @@ impl Model {
                     self.hits_stale = true;
                 }
             }
+            Kind::TargetCard => self.open_target_card(w),
             Kind::Beast(i) => {
                 self.beast_card = None;
                 self.beast_scroll = 0.0;
@@ -4968,6 +4996,7 @@ impl Model {
         self.hits_stale = false;
         let enabled = self.loot_bubbles;
         self.note_loot_card(enabled, w);
+        self.note_target(self.target_on, w, std::time::Instant::now());
         self.chip_paint.clear();
         self.keys_overflow = false;
         self.row_h = layout.target;
@@ -5009,6 +5038,8 @@ impl Model {
         if !layout.menu {
             self.menu_open = false;
         }
+        // After the page, before a modal. The help scrim and the loot card are painted later, so they win a shared point.
+        self.paint_target_card(gu, w, layout);
         let help_layout = thor_logic::help_page(layout, bar.occlude);
         self.help_window(gu, w, &help_layout);
         // After the page, before the bar, so a bubble wins over the page and the pill stays on top.
@@ -5317,6 +5348,84 @@ impl Model {
         self.loot_snap_ok = false;
         let enabled = self.loot_bubbles;
         self.note_loot_card(enabled, w);
+    }
+
+    /// The compact card for the current target. Called before the frame hash, so a health change
+    /// wakes an idle panel, and again before paint so the card matches that hash.
+    pub(super) fn note_target(&mut self, enabled: bool, w: Option<&super::World>, now: std::time::Instant) {
+        self.target_on = enabled;
+        let Some(world) = w else {
+            self.clear_target();
+            return;
+        };
+        if !enabled {
+            self.clear_target();
+            return;
+        }
+        let target = world.target.and_then(|id| super::thor_bestiary::entity_snap(world, id));
+        let corpse = self.target_watch.held_key().and_then(|(id, _)| super::thor_bestiary::entity_snap(world, id));
+        match self.target_watch.follow(now, world.pos_zone, target.as_ref(), corpse.as_ref(), true) {
+            Some(snap) => {
+                let known = super::thor_bestiary::known_level(&world.scan, snap.index, &snap.name);
+                let generation =
+                    super::thor_bestiary::card_generation(world.bestiary.generation(), known, world.pos_zone);
+                self.target_bits = super::thor_logic::target_bits(true, snap.id, snap.index, snap.hpp, generation);
+                self.target_show = true;
+                self.target_id = snap.id;
+                self.target_index = snap.index;
+                self.target_zone = world.pos_zone;
+                self.target_name = snap.name;
+            }
+            None => {
+                self.target_show = false;
+                self.target_bits = 0;
+                self.target_name.clear();
+            }
+        }
+    }
+
+    fn clear_target(&mut self) {
+        self.target_watch = super::thor_bestiary::TargetWatch::new();
+        self.target_show = false;
+        self.target_bits = 0;
+        self.target_name.clear();
+    }
+
+    /// A tap on the compact card. The full Bestiary card is set after the tab change, which clears it.
+    fn open_target_card(&mut self, mut w: Option<&mut super::World>) {
+        if !self.bestiary_tab || !self.target_show || self.target_name.is_empty() {
+            return;
+        }
+        let zone = self.target_zone;
+        let name = self.target_name.clone();
+        if let Some(world) = w.as_deref_mut() {
+            world.bestiary.see(zone, &name);
+        }
+        self.change_tab(super::thor_logic::BESTIARY_TAB, w);
+        if self.tab == super::thor_logic::BESTIARY_TAB {
+            self.beast_card = Some(BeastPick { zone, name });
+            self.beast_scroll = 0.0;
+            self.beast_lines = 8;
+            self.hits_stale = true;
+        }
+    }
+
+    /// The compact card, ahead of the page and behind the loot card. A miss is the page.
+    fn target_at(&self, p: [f32; 2], layout: &thor_logic::ScreenLayout) -> Option<Kind> {
+        if !self.target_show {
+            return None;
+        }
+        let geom = self.target_geom(layout);
+        match super::thor_logic::target_hit(p, geom.card, layout.body) {
+            Some(super::thor_logic::TargetHit::Open) => Some(Kind::TargetCard),
+            _ => None,
+        }
+    }
+
+    fn target_geom(&self, layout: &thor_logic::ScreenLayout) -> super::thor_logic::TargetGeom {
+        let bar = self.current_nav(layout);
+        let loot = self.loot_show.then(|| super::thor_logic::loot_card(layout, bar.pill).card);
+        super::thor_logic::target_card(layout, bar.pill, loot)
     }
 
     pub(super) fn note_loot_card(&mut self, enabled: bool, w: Option<&super::World>) {
@@ -6770,6 +6879,56 @@ impl Model {
         }
         let label = fit_label(gu, super::thor_loot::RULES_BUTTON, chrome.rules[2] - 8.0);
         self.button(gu, chrome.rules, &label, Kind::LootRules);
+    }
+
+    /// Name, level, health, and the Bestiary lines for the targeted monster. No scrim: the page stays usable.
+    fn paint_target_card(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        if !self.target_show {
+            return;
+        }
+        let Some(world) = w else { return };
+        let Some(snap) = super::thor_bestiary::entity_snap(world, self.target_id) else { return };
+        if snap.index != self.target_index {
+            return;
+        }
+        let known = super::thor_bestiary::known_level(&world.scan, snap.index, &snap.name);
+        let cat = super::gmdata::catalog();
+        let info = super::thor_bestiary::brief(&snap, world.pos_zone, &world.bestiary, cat.as_deref(), known, |id| {
+            let table = world.item_info.as_ref().and_then(|c| c.item(id)).map(|it| it.name.clone());
+            super::thor_bestiary::drop_item_name(id, table.as_deref())
+        });
+        let geom = self.target_geom(layout);
+        draw_ffxi_window(gu, geom.card);
+        self.hits.push((geom.card, Kind::TargetCard));
+        let title = fit_label(gu, &format!("{}  {}", info.name, info.level), geom.title[2]);
+        let title_y = geom.title[1] + (geom.title[3] - 16.0).max(0.0) * 0.5;
+        gu.companion_text(&title, geom.title[0], title_y, 0, WHITE);
+        gu.rect(geom.bar[0], geom.bar[1], geom.bar[2], geom.bar[3], [0.12, 0.12, 0.16, 1.0]);
+        let fill = geom.bar[2] * (info.hpp.min(100) as f32 / 100.0);
+        if fill > 0.5 {
+            let ink = if info.hpp > 75 {
+                [0.35, 0.75, 0.35, 1.0]
+            } else if info.hpp > 25 {
+                [0.85, 0.75, 0.25, 1.0]
+            } else {
+                [0.80, 0.28, 0.22, 1.0]
+            };
+            gu.rect(geom.bar[0], geom.bar[1], fill, geom.bar[3], ink);
+        }
+        let hp = fit_label(gu, &format!("{}%", info.hpp), geom.hp[2]);
+        let hp_y = geom.hp[1] + (geom.hp[3] - 14.0).max(0.0) * 0.5;
+        gu.companion_text(&hp, geom.hp[0], hp_y, 0, WHITE);
+        gu.parts().0.set_clip(Some(geom.body));
+        let mut y = geom.body[1];
+        for line in info.lines.iter().chain(info.drops.iter()) {
+            if y + 12.0 > geom.body[1] + geom.body[3] {
+                break;
+            }
+            let text = fit_label(gu, line, geom.body[2]);
+            gu.companion_text(&text, geom.body[0], y, 0, WHITE);
+            y += 15.0;
+        }
+        gu.parts().0.set_clip(None);
     }
 
     /// Lot and Pass above the bar. The body hit is pushed first, so the bubbles win a shared point.
@@ -12837,6 +12996,20 @@ pub(super) fn quest_titles(w: Option<&super::World>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::super::thor_cross;
+
+    #[test]
+    fn the_target_card_stamp_follows_health_and_stays_idle() {
+        let mut m = Model::new();
+        let idle = m.stamp();
+        m.target_bits = thor_logic::target_bits(true, 7, 3, 80, 1);
+        assert_ne!(m.stamp(), idle);
+        let shown = m.stamp();
+        m.target_bits = thor_logic::target_bits(true, 7, 3, 80, 1);
+        assert_eq!(m.stamp(), shown, "an idle card does not move the stamp");
+        m.target_bits = thor_logic::target_bits(true, 7, 3, 40, 1);
+        assert_ne!(m.stamp(), shown, "health");
+    }
+
     use super::super::thor_page;
     use super::thor_logic;
     use super::{

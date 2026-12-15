@@ -3259,6 +3259,87 @@ pub fn watch_loot(
     stay
 }
 
+/// What a point on the compact target card does. The card is not a scrim: a point outside it is the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetHit {
+    Open,
+    Page,
+}
+
+/// The compact card. Docked at the top of the body, left of the map tools.
+/// The loot card and the nav pill own the bottom edge, so this card stays above them.
+#[derive(Clone, Copy, Debug)]
+pub struct TargetGeom {
+    pub card: [f32; 4],
+    pub title: [f32; 4],
+    pub bar: [f32; 4],
+    pub hp: [f32; 4],
+    pub body: [f32; 4],
+}
+
+fn fit_in(r: [f32; 4], card: [f32; 4]) -> [f32; 4] {
+    let x = r[0].clamp(card[0], card[0] + card[2] - 1.0);
+    let y = r[1].clamp(card[1], card[1] + card[3] - 1.0);
+    let w = r[2].min(card[0] + card[2] - x).max(2.0);
+    let h = r[3].min(card[1] + card[3] - y).max(2.0);
+    let w = w.min((card[0] + card[2] - x).max(2.0));
+    let h = h.min((card[1] + card[3] - y).max(2.0));
+    [x, y, w, h]
+}
+
+pub fn target_card(layout: &ScreenLayout, pill: [f32; 4], loot: Option<[f32; 4]>) -> TargetGeom {
+    let margin = (10.0 * nav_factor(layout)).max(4.0);
+    let gap = layout.gap.max(4.0);
+    let lw = layout.size[0] as f32;
+    let top = margin;
+    let stop = loot.map(|c| c[1]).unwrap_or(pill[1]);
+    let avail = (stop - gap - top).max(12.0);
+    // Name, level, a thin bar, and a few lines. Never tall enough to meet the loot card.
+    let want: f32 = 16.0 + 10.0 + 15.0 * 6.0 + 16.0;
+    let h = want.min(avail).min(layout.size[1] as f32 * 0.38).max(12.0).min(avail);
+    let tools = map_layout(layout).tools;
+    let right_limit = (tools[0] - gap).max(margin + 24.0);
+    let w = (lw * 0.46).min(right_limit - margin).max(24.0).min((lw - margin * 2.0).max(24.0));
+    let w = w.min((tools[0] - gap - margin).max(24.0));
+    let card_h = h.min((stop - gap - top).max(12.0));
+    let card = [margin, top, w, card_h];
+    let pad = 4.0_f32;
+    let inner_w = (card[2] - pad * 2.0).max(2.0);
+    let title_h = 16.0_f32.min((card[3] * 0.34).max(2.0));
+    let title = fit_in([card[0] + pad, card[1] + pad, inner_w, title_h], card);
+    let bar_y = (title[1] + title[3] + 2.0).min(card[1] + card[3] - 6.0);
+    let bar_h = 6.0_f32.min((card[1] + card[3] - pad - bar_y).max(2.0)).max(2.0);
+    let hp_w = (inner_w * 0.28).clamp(16.0, 48.0);
+    let bar_w = (inner_w - hp_w - 4.0).max(2.0);
+    let bar = fit_in([card[0] + pad, bar_y, bar_w, bar_h], card);
+    let hp = fit_in([bar[0] + bar[2] + 4.0, bar_y, hp_w, bar_h], card);
+    let body_y = (bar[1] + bar[3] + 2.0).min(card[1] + card[3] - pad - 2.0);
+    let body_h = (card[1] + card[3] - pad - body_y).max(2.0);
+    let body = fit_in([card[0] + pad, body_y, inner_w, body_h], card);
+    TargetGeom { card, title, bar, hp, body }
+}
+
+pub fn target_hit(p: [f32; 2], card: [f32; 4], page: [f32; 4]) -> Option<TargetHit> {
+    if rect_has(p, card) {
+        Some(TargetHit::Open)
+    } else if rect_has(p, page) {
+        Some(TargetHit::Page)
+    } else {
+        None
+    }
+}
+
+/// Frame-stamp bits. Hidden is 0, so an idle hidden card does not repaint. Health is included.
+pub fn target_bits(show: bool, id: u32, index: u16, hpp: u8, generation: u64) -> u64 {
+    if !show {
+        return 0;
+    }
+    let mut h = u64::from(id);
+    h = h.wrapping_mul(0x100000001b3).wrapping_add(u64::from(index));
+    h = h.wrapping_mul(0x100000001b3).wrapping_add(u64::from(hpp));
+    h.wrapping_mul(0x100000001b3).wrapping_add(generation)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5377,5 +5458,46 @@ mod tests {
         assert_eq!(unnamed.0.0, jobs.main, "a zero main job is not live yet");
         let live = gear_job_marks(3, 5, &jobs.levels, Some((1, 18)), Some((2, 1)));
         assert_eq!(live, ((1, 18), (2, 1)), "s2c 0x061 wins once it names a main job");
+    }
+
+    #[test]
+    fn the_target_card_sits_clear_of_the_nav_and_the_loot_card() {
+        // Landscape Thor, a portrait panel, and a narrow one. The card is docked at the top.
+        for (px, density) in [([1240u32, 1080], 2.5), ([1080u32, 1920], 3.0), ([800u32, 480], 2.0)] {
+            let l = screen_layout(px, density);
+            let panel = [0.0, 0.0, l.size[0] as f32, l.size[1] as f32];
+            for shrunk in [false, true] {
+                let bar = nav_geom(&l, &DEFAULT_NAV_PINS, 5, shrunk, 0);
+                let loot = loot_card(&l, bar.pill);
+                let g = target_card(&l, bar.pill, Some(loot.card));
+                assert!(fully_inside(g.card, panel), "card {:?} on {px:?} shrunk={shrunk}", g.card);
+                for r in [g.title, g.bar, g.hp, g.body] {
+                    assert!(fully_inside(r, g.card), "piece {r:?} leaves the card on {px:?}");
+                    assert!(r[2] > 1.0 && r[3] > 1.0, "clipped {r:?}");
+                }
+                assert!(!overlaps(g.card, bar.pill), "the nav bar {px:?} shrunk={shrunk}");
+                assert!(!overlaps(g.card, loot.card), "the floating loot card {px:?}");
+                assert!(!overlaps(g.card, loot.lot), "Lot {px:?}");
+                assert!(!overlaps(g.card, loot.pass), "Pass {px:?}");
+                assert!(
+                    g.card[1] + g.card[3] + 2.0 <= loot.card[1] + 0.6,
+                    "a gap above the loot card {g:?} {:?}",
+                    loot.card
+                );
+                assert!(g.card[2] + 8.0 < panel[2], "the card leaves the page usable {g:?}");
+                let tools = map_layout(&l).tools;
+                assert!(!overlaps(g.card, tools), "map tools stay tappable {px:?}");
+                let mid = [g.card[0] + g.card[2] * 0.5, g.card[1] + g.card[3] * 0.5];
+                assert_eq!(target_hit(mid, g.card, panel), Some(TargetHit::Open));
+                assert_eq!(target_hit([panel[2] - 2.0, g.card[1] + 2.0], g.card, panel), Some(TargetHit::Page));
+            }
+        }
+        let idle = target_bits(true, 1, 10, 80, 4);
+        assert_eq!(idle, target_bits(true, 1, 10, 80, 4), "an idle card does not change the stamp");
+        assert_ne!(idle, target_bits(true, 1, 10, 79, 4), "health");
+        assert_ne!(idle, target_bits(true, 2, 10, 80, 4), "another mob");
+        assert_ne!(idle, target_bits(true, 1, 11, 80, 4), "the same name in another slot");
+        assert_ne!(idle, target_bits(true, 1, 10, 80, 5), "a new drop");
+        assert_eq!(target_bits(false, 1, 10, 80, 4), 0);
     }
 }

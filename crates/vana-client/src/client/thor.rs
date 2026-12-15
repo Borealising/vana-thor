@@ -380,8 +380,14 @@ pub(super) fn after_frame(
     }
     // One read of the pool for this frame's hash. The tick and the paint reuse it until a pass.
     match phase {
-        Phase::World(w) => g.model.begin_loot_frame(Some(w.as_ref())),
-        _ => g.model.begin_loot_frame(None),
+        Phase::World(w) => {
+            g.model.begin_loot_frame(Some(w.as_ref()));
+            g.model.note_target(cfg.thor_target_card, Some(w.as_ref()), now);
+        }
+        _ => {
+            g.model.begin_loot_frame(None);
+            g.model.note_target(cfg.thor_target_card, None, now);
+        }
     }
     let hash = state_hash(phase, &g.model, span_now, region, screen, g.density) ^ view_key(g.view.as_ref());
     let dirty = pending || hot || finger || held_changed || g.view.as_ref().is_none_or(|v| v.hash != Some(hash));

@@ -425,6 +425,11 @@ fn default_on() -> bool {
     true
 }
 
+/// serde skip: the target card stays on, so a save writes the key only after it is turned off.
+fn is_on(v: &bool) -> bool {
+    *v
+}
+
 /// How many items still waiting open Treasure. An older config has no key, so it gets 3.
 fn default_treasure_at() -> u8 {
     3
@@ -734,6 +739,10 @@ pub struct Config {
     /// before this field existed. Off leaves it out of the row.
     #[serde(default = "default_on")]
     pub thor_bestiary_tab: bool,
+    /// A card on the companion while a monster is targeted. On by default, including a config
+    /// saved before this field existed. Off hides the card. Written only when it is turned off.
+    #[serde(default = "default_on", skip_serializing_if = "is_on")]
+    pub thor_target_card: bool,
     /// Draw Hotbars' crossbar on the game screen. Off by default: the held layer is drawn on the companion.
     /// On asks the mod to show that window as well. LT and RT still run the slots either way.
     #[serde(default)]
@@ -1318,6 +1327,7 @@ impl Default for Config {
             thor_loot_bubbles: true,
             thor_battle_in_all: false,
             thor_bestiary_tab: true,
+            thor_target_card: true,
             thor_crossbar_top: false,
             thor_crossbar_top_migrated: true,
             thor_fps_migrated: true,
@@ -2367,6 +2377,25 @@ mod tests {
         assert!(old.thor_bestiary_tab);
         let off: Config = serde_json::from_str(r#"{"thor_bestiary_tab": false}"#).unwrap();
         assert!(!off.thor_bestiary_tab);
+    }
+
+    /// The target card is on unless the setting says off. A config that never touched it does not gain the key.
+    #[test]
+    fn target_card_defaults_on_and_is_written_only_when_changed() {
+        assert!(Config::default().thor_target_card);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(old.thor_target_card);
+        let untouched = serde_json::to_string(&Config::default()).unwrap();
+        assert!(!untouched.contains("thor_target_card"), "the default is not written");
+        let mut off = Config::default();
+        off.thor_target_card = false;
+        let saved = serde_json::to_string(&off).unwrap();
+        assert!(saved.contains("\"thor_target_card\":false"));
+        let mut back: Config = serde_json::from_str(&saved).unwrap();
+        assert!(!back.thor_target_card);
+        back.thor_target_card = true;
+        let restored = serde_json::to_string(&back).unwrap();
+        assert!(!restored.contains("thor_target_card"), "turning it back on drops the key");
     }
 
     /// The game-screen crossbar is off. A saved true is turned off once; a choice after that stays.

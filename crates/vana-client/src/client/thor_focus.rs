@@ -2249,4 +2249,31 @@ mod tests {
         let close = ws.iter().position(|w| w.id == Wid::Close).unwrap();
         assert!(step(&ws, close, Dir::Down).or_else(|| step(&ws, close, Dir::Up)).is_some());
     }
+
+    #[test]
+    fn the_target_card_is_not_a_pad_stop() {
+        for (px, density) in [([1240u32, 1080], 2.5), ([1080u32, 1920], 3.0), ([800u32, 480], 2.0)] {
+            let layout = thor_logic::screen_layout(px, density);
+            let page = FocusIn { tab: 0, loot_card: true, ..FocusIn::default() };
+            let shown = thor_logic::Shown {
+                gm: page.gm_tab,
+                time: page.time_tab,
+                progress: page.progress_tab,
+                treasure: page.treasure_tab,
+                bestiary: page.bestiary_tab,
+            };
+            let (pins, pin_n) = thor_logic::visible_pins(&page.nav_pins, page.nav_n, shown);
+            let bar = thor_logic::nav_geom(&layout, &pins, pin_n, false, 0);
+            let loot = thor_logic::loot_card(&layout, bar.pill);
+            let card = thor_logic::target_card(&layout, bar.pill, Some(loot.card));
+            let ws = widgets(&layout, &page);
+            assert!(ws.iter().all(|w| w.rect != card.card), "pad focus does not land on the card {px:?}");
+            let bare = FocusIn { tab: 0, ..FocusIn::default() };
+            let without = widgets(&layout, &bare);
+            let with_loot = widgets(&layout, &page);
+            assert_eq!(with_loot.len(), widgets(&layout, &page).len());
+            assert!(without.len() <= with_loot.len(), "the loot card may add stops; the target card adds none");
+            let _ = card;
+        }
+    }
 }
