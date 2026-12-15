@@ -1025,6 +1025,32 @@ pub fn first_row(s: &Follow, total: usize, visible: usize) -> usize {
     total.saturating_sub(vis).saturating_sub(s.back)
 }
 
+/// Shorten the log and the emote grid so they end at `stop`. Find and Reply stay where they are.
+/// The scroll range grows by the height the grid lost, so a row the strip covers can still be reached.
+pub fn lift_chrome(chrome: &mut Chrome, stop: f32) {
+    let old = chrome.emote_clip[3];
+    chrome.log = clip_end(chrome.log, stop);
+    chrome.emote_clip = clip_end(chrome.emote_clip, stop);
+    chrome.motion = clip_end(chrome.motion, stop);
+    chrome.under = chrome.under.min(chrome.log[3].max(0.0));
+    let lost = (old - chrome.emote_clip[3]).max(0.0);
+    if lost > 0.0 {
+        chrome.emote_max = (chrome.emote_max + lost).max(0.0);
+    }
+}
+
+/// Shorten `rect` so its bottom sits on `stop`. A rect that starts at the stop loses its height.
+fn clip_end(rect: [f32; 4], stop: f32) -> [f32; 4] {
+    if rect[2] <= 1.0 || rect[3] <= 1.0 {
+        return rect;
+    }
+    if rect[1] >= stop {
+        return [rect[0], stop, rect[2], 0.0];
+    }
+    let bottom = rect[1] + rect[3];
+    if bottom > stop { [rect[0], rect[1], rect[2], stop - rect[1]] } else { rect }
+}
+
 /// One sideways pill at the top. The log fills the page and runs under the pill; Find sits in the footer
 /// so it is not covered. On Emote, the button grid takes the band under the pill and the log stays below it.
 pub fn chat_layout(layout: &ScreenLayout, area: [f32; 4], reply: bool, jump: bool, emotes: bool) -> Chrome {

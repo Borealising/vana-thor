@@ -285,10 +285,14 @@ pub struct FocusIn {
     pub map_tools: bool,
     /// Freehand drawing is on, so the tools spot is the Done plate.
     pub draw_on: bool,
-    /// The floating Lot / Pass card is drawn above the bar.
+    /// The loot slot is held above the bar, including while a press hides the drawing.
     pub loot_card: bool,
+    /// Lot and Pass take a hit. False while a press hides the card.
+    pub loot_drawn: bool,
     /// Extra bottom inset while the target strip is drawn, on top of the bar and the loot card.
     pub target_pad: f32,
+    /// Chat's log and emote grid end at this y when it is zero or more. Negative means they are not lifted.
+    pub chat_stop: f32,
 }
 
 impl Default for FocusIn {
@@ -348,7 +352,9 @@ impl Default for FocusIn {
             map_tools: false,
             draw_on: false,
             loot_card: false,
+            loot_drawn: true,
             target_pad: 0.0,
+            chat_stop: -1.0,
         }
     }
 }
@@ -1034,7 +1040,7 @@ pub fn push_pool_row(out: &mut Vec<Widget>, slot: u8, body: [f32; 4], lot: [f32;
     push(out, Wid::RowBubble(slot, 1), pass);
 }
 
-/// Where the page stops for the pad: the loot card's top while that card is up, otherwise the nav pill,
+/// Where the page stops for the pad: the loot card's top while that slot is held, otherwise the nav pill,
 /// raised by `target_pad` so a row under the target strip is not a stop.
 /// A button drawn under this line is clipped so it cannot sit inside the bar or the strip.
 pub(super) fn page_stop(layout: &ScreenLayout, page: &FocusIn) -> f32 {
@@ -1125,8 +1131,8 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         push_nav(&mut out, &help_layout, page, &pins, pin_n);
         return out;
     }
-    // The same rectangle `draw` uses. While the loot card is up the page stops at the card,
-    // not at the pill, so a fixed footer is not a focus stop under the card.
+    // The same rectangle `draw` uses. While the loot slot is held the page stops at the card,
+    // not at the pill, so a fixed footer is not a focus stop under the card. A press keeps the slot.
     let loot =
         (page.loot_card && page.tab != thor_logic::TREASURE_TAB).then(|| thor_logic::loot_card(layout, bar.pill));
     let page_layout = thor_logic::page_for(
@@ -1203,8 +1209,11 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
     }
     out.retain(|w| w.rect[2] > 1.0 && w.rect[3] > 1.0);
     // Above the clip, so the line that stops page rows at the card does not eat the bubbles.
+    // A press keeps the slot and hides the drawing, so Lot and Pass are not stops then.
     // Treasure keeps its own Lot and Pass row.
-    if let Some(card) = loot {
+    if page.loot_drawn
+        && let Some(card) = loot
+    {
         push(&mut out, Wid::Bubble(0), card.lot);
         push(&mut out, Wid::Bubble(1), card.pass);
     }
@@ -1402,7 +1411,10 @@ fn chat_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
         layout.body
     };
     let emotes = page.chat_channel == super::thor_chat::EMOTE;
-    let chrome = super::thor_chat::chat_layout(layout, area, page.chat_reply, page.chat_jump, emotes);
+    let mut chrome = super::thor_chat::chat_layout(layout, area, page.chat_reply, page.chat_jump, emotes);
+    if page.chat_stop >= 0.0 {
+        super::thor_chat::lift_chrome(&mut chrome, page.chat_stop);
+    }
     // The log starts under the pill, the same way the Time list starts under its chips.
     // Channel tabs are pushed after the log so a stale hit on the pill is a tab, not a line.
     let clear_top = chrome.log[1] + chrome.under;

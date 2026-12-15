@@ -5321,8 +5321,10 @@ impl Model {
             progress_tab: self.progress_tab,
             treasure_tab: self.treasure_tab,
             rules_open: self.rules_open,
-            loot_card: self.loot_show,
+            loot_card: self.loot_reserve,
+            loot_drawn: self.loot_show,
             target_pad: 0.0,
+            chat_stop: -1.0,
             bestiary_tab: self.bestiary_tab,
             beast_card: self.beast_card.is_some(),
             beast_lines: self.beast_lines.max(1),
@@ -7539,12 +7541,22 @@ impl Model {
     ) -> Vec<super::thor_focus::Widget> {
         let mut page = *page;
         self.note_focus_pad(layout, &mut page);
+        let strip_top = self.drawn_strip(layout).map(|g| g.card[1]);
+        if page.tab == super::thor_logic::CHAT_TAB
+            && let Some(stop) = strip_top
+        {
+            page.chat_stop = stop;
+        }
         let mut ws = super::thor_focus::widgets_at(layout, &page, spots);
         // A server prompt, the help card, or the collapsed Menu returns before the page's list.
         // Buttons from the page underneath would take the tap and the pad.
         let page_open = ws.iter().any(|w| w.id == super::thor_focus::Wid::List);
         if page.tab == super::thor_logic::TIME_TAB && page_open {
             for &(id, rect) in &self.time_chips {
+                let rect = match strip_top {
+                    Some(stop) => super::thor_focus::clip_above(rect, stop),
+                    None => rect,
+                };
                 if rect[2] > 1.0 && rect[3] > 1.0 {
                     ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Time(id), rect });
                 }
@@ -7613,18 +7625,25 @@ impl Model {
             }
         }
         if page.tab == super::thor_logic::CROSSBAR_TAB && page_open {
+            let keep = |rect: [f32; 4]| {
+                let rect = match strip_top {
+                    Some(stop) => super::thor_focus::clip_above(rect, stop),
+                    None => rect,
+                };
+                (rect[2] > 1.0 && rect[3] > 1.0).then_some(rect)
+            };
             for &(index, rect) in &self.cross_cells {
-                if rect[2] > 1.0 && rect[3] > 1.0 {
+                if let Some(rect) = keep(rect) {
                     ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Cross(index), rect });
                 }
             }
             for &(index, rect) in &self.cross_rows {
-                if rect[2] > 1.0 && rect[3] > 1.0 {
+                if let Some(rect) = keep(rect) {
                     ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::CrossRow(index), rect });
                 }
             }
             for &(id, rect) in &self.cross_bars {
-                if rect[2] > 1.0 && rect[3] > 1.0 {
+                if let Some(rect) = keep(rect) {
                     ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::CrossBar(id), rect });
                 }
             }
@@ -10231,16 +10250,13 @@ impl Model {
     }
 
     /// The log and the emote grid stop at the strip. Find and Reply stay below it.
+    /// The emote scroll range grows with the rows the strip covers.
     fn lift_chat(&self, layout: &thor_logic::ScreenLayout, chrome: &mut super::thor_chat::Chrome) {
         if !self.strip_lifts_footer() {
             return;
         }
         let Some(g) = self.drawn_strip(layout) else { return };
-        let stop = g.card[1];
-        chrome.log = end_at(chrome.log, stop);
-        chrome.emote_clip = end_at(chrome.emote_clip, stop);
-        chrome.motion = end_at(chrome.motion, stop);
-        chrome.under = chrome.under.min(chrome.log[3].max(0.0));
+        super::thor_chat::lift_chrome(chrome, g.card[1]);
     }
 
     fn chat_chrome(&self, layout: &thor_logic::ScreenLayout, body: [f32; 4]) -> super::thor_chat::Chrome {
@@ -13671,7 +13687,8 @@ mod tests {
         m.press = Some(Kind::List);
         m.note_loot_card(true, None);
         assert!(!m.loot_show && m.loot_reserve, "a press hides the drawing and keeps the slot");
-        assert!(!m.focus_in().loot_card, "focus follows what is painted");
+        assert!(m.focus_in().loot_card, "the slot stays in the layout");
+        assert!(!m.focus_in().loot_drawn, "a hidden card is not a focus stop");
         m.hits_stale = true;
         let hit = m.fresh_hit(centre(card.lot), screen, None);
         assert!(!matches!(hit, Some(Kind::Bubble(0) | Kind::Bubble(1))), "a hidden Lot is not a hit");
@@ -13699,6 +13716,211 @@ mod tests {
         assert!(m.loot_reserve, "the slot stays");
         let y1 = m.target_geom(&sl).card[1];
         assert!((y0 - y1).abs() < 0.5, "the strip stays {y0} vs {y1}");
+    }
+
+    fn seed_lines(m: &mut Model, n: usize) {
+        let mut log = super::super::combat::ChatLog::default();
+        for i in 0..n {
+            log.push_mode(format!("Line {i}"), [0x80, 0x80, 0x80, 0x80], false, 1, false, None);
+        }
+        m.chat.sync(&log, (0, false), 240.0, n, &mut |s| s.len() as f32 * 7.0);
+    }
+
+    /// Bottom-aligned against the log the paint uses, so a line is not a hit inside the strip.
+    #[test]
+    fn chat_hits_use_the_lifted_log() {
+        for (screen, density) in [([1240u32, 1080], 2.5), ([1080u32, 1920], 3.0)] {
+            let mut m = Model::new();
+            m.note_density(density);
+            m.tab = thor_logic::CHAT_TAB;
+            m.target_show = true;
+            m.target_hide = false;
+            seed_lines(&mut m, 3);
+            let sl = thor_logic::screen_for(screen, m.density, m.shown());
+            let page = m.view_for(&sl);
+            let lifted = m.chat_chrome_in(&page);
+            let bare = m.chat_chrome(&page, m.chat_body(&page));
+            let g = m.target_geom(&sl);
+            assert!(!g.hidden, "the strip is up {screen:?}");
+            let (first, n) = m.chat.window();
+            assert_eq!(n, 3, "three lines {screen:?}");
+            let shift = m.chat.clear_rows() as f32 * super::super::thor_chat::LINE;
+            let line = |chrome: &super::super::thor_chat::Chrome, i: usize| {
+                let mut y = chrome.log[1] + chrome.log[3] - n as f32 * super::super::thor_chat::LINE + shift;
+                if y < chrome.log[1] {
+                    y = chrome.log[1];
+                }
+                y += i as f32 * super::super::thor_chat::LINE;
+                [chrome.log[0] + 4.0, y, (chrome.log[2] - 8.0).max(1.0), super::super::thor_chat::LINE - 1.0]
+            };
+            let low = line(&bare, n - 1);
+            assert!(
+                rects_overlap(low, g.card),
+                "the unlifted bottom line sits in the strip {screen:?} {low:?} {:?}",
+                g.card
+            );
+            let buried = m.fresh_hit(centre(low), screen, None);
+            assert!(!matches!(buried, Some(Kind::ChatLine(_))), "a point in the strip is not a line {screen:?}");
+            let shown = line(&lifted, n - 1);
+            assert!(shown[1] + shown[3] <= g.card[1] + 0.6, "the lifted line is above the strip {screen:?}");
+            let got = m.fresh_hit(centre(shown), screen, None);
+            let id = u16::try_from(first + n - 1).unwrap();
+            assert!(got == Some(Kind::ChatLine(id)), "the lifted line {screen:?} is not line {id}");
+            let ws = m.page_widgets(&sl, &m.focus_in(), &[]);
+            for w in &ws {
+                if matches!(w.id, Wid::ChatLine(_)) {
+                    assert!(w.rect[1] + w.rect[3] <= g.card[1] + 0.6, "focus {:?} is in the strip {screen:?}", w.id);
+                }
+            }
+            let find = ws.iter().find(|w| w.id == Wid::Search).expect("Find");
+            assert!(find.rect[1] + 0.6 >= g.card[1] + g.card[3], "Find stays under the strip {screen:?}");
+        }
+    }
+
+    /// No strip: the log, the hits and the pad stops stay on the unlifted chrome.
+    #[test]
+    fn chat_without_a_target_keeps_the_unlifted_lines() {
+        let mut m = Model::new();
+        m.note_density(2.5);
+        m.tab = thor_logic::CHAT_TAB;
+        seed_lines(&mut m, 3);
+        let sl = thor_logic::screen_for([1240, 1080], 2.5, m.shown());
+        let ws = m.page_widgets(&sl, &m.focus_in(), &[]);
+        let bare = thor_focus::widgets(&sl, &m.focus_in());
+        let lines = |rows: &[Widget]| {
+            rows.iter().filter(|w| matches!(w.id, Wid::ChatLine(_))).map(|w| (w.id, w.rect)).collect::<Vec<_>>()
+        };
+        assert_eq!(lines(&ws), lines(&bare));
+    }
+
+    /// The grid's scroll range grows by the rows the strip covers.
+    #[test]
+    fn lift_chat_keeps_the_emote_scroll_with_the_clip() {
+        let mut covered = 0;
+        let mut notes = String::new();
+        for (screen, density) in companion_screens() {
+            let mut m = Model::new();
+            m.note_density(density);
+            m.tab = thor_logic::CHAT_TAB;
+            m.chat.tab = super::super::thor_chat::EMOTE;
+            m.target_show = true;
+            m.target_hide = false;
+            let sl = thor_logic::screen_for(screen, m.density, m.shown());
+            let page = m.view_for(&sl);
+            let bare = m.chat_chrome(&page, m.chat_body(&page));
+            let lifted = m.chat_chrome_in(&page);
+            let g = m.target_geom(&sl);
+            let lost = bare.emote_clip[3] - lifted.emote_clip[3];
+            notes.push_str(&format!(
+                "{screen:?} hidden {} lost {lost:.1} clip {:?} strip {:?}\n",
+                g.hidden, bare.emote_clip, g.card
+            ));
+            if g.hidden || bare.emote_clip[3] <= 1.0 || lost <= 1.0 {
+                continue;
+            }
+            covered += 1;
+            assert!(
+                (lifted.emote_max - (bare.emote_max + lost)).abs() < 0.51,
+                "scroll range {screen:?} lifted {} bare {} lost {lost}",
+                lifted.emote_max,
+                bare.emote_max
+            );
+            let ws = m.page_widgets(&sl, &m.focus_in(), &[]);
+            for w in &ws {
+                if matches!(w.id, Wid::Emote(_) | Wid::EmoteMotion) {
+                    assert!(
+                        w.rect[1] + w.rect[3] <= g.card[1] + 0.6,
+                        "emote {:?} is behind the strip {screen:?}",
+                        w.id
+                    );
+                }
+            }
+        }
+        assert!(covered > 0, "the strip never covered the emote grid\n{notes}");
+    }
+
+    /// Cells painted under the strip are not pad stops. With no target the same cells stay.
+    #[test]
+    fn cross_focus_stops_above_the_strip() {
+        let mut m = Model::new();
+        m.note_density(2.5);
+        m.tab = thor_logic::CROSSBAR_TAB;
+        m.target_show = true;
+        m.target_hide = false;
+        let sl = thor_logic::screen_for([1240, 1080], 2.5, m.shown());
+        let g = m.target_geom(&sl);
+        assert!(!g.hidden, "the strip is up");
+        let above = [20.0, g.card[1] - 48.0, 40.0, 36.0];
+        let over = [70.0, g.card[1] - 10.0, 40.0, 36.0];
+        let under = [120.0, g.card[1] + 4.0, 40.0, 36.0];
+        m.cross_cells = vec![(0, above), (1, over), (2, under)];
+        m.cross_rows = vec![(0, under)];
+        m.cross_bars = vec![(1, under)];
+        let ws = m.page_widgets(&sl, &m.focus_in(), &[]);
+        let cell = |rows: &[Widget], id| rows.iter().find(|w| w.id == Wid::Cross(id)).map(|w| w.rect);
+        assert_eq!(cell(&ws, 0), Some(above), "a cell above the strip stays");
+        let mid = cell(&ws, 1).expect("the visible part of an overlapping cell");
+        assert!(mid[1] + mid[3] <= g.card[1] + 0.6, "the overlap is cut {mid:?}");
+        assert!(cell(&ws, 2).is_none(), "a cell behind the strip is not a stop");
+        assert!(ws.iter().all(|w| !matches!(w.id, Wid::CrossRow(_) | Wid::CrossBar(_))));
+        m.target_show = false;
+        m.cross_cells = vec![(2, under)];
+        m.cross_rows.clear();
+        m.cross_bars.clear();
+        let open = m.page_widgets(&sl, &m.focus_in(), &[]);
+        assert!(open.iter().any(|w| w.id == Wid::Cross(2) && w.rect == under), "no target keeps the low cell");
+    }
+
+    /// Group chips painted under the strip are not pad stops. With no target they stay.
+    #[test]
+    fn time_chips_stop_above_the_strip() {
+        let mut m = Model::new();
+        m.note_density(2.5);
+        m.tab = thor_logic::TIME_TAB;
+        m.target_show = true;
+        m.target_hide = false;
+        let sl = thor_logic::screen_for([1240, 1080], 2.5, m.shown());
+        let g = m.target_geom(&sl);
+        assert!(!g.hidden, "the strip is up");
+        let above = [8.0, 8.0, 80.0, 28.0];
+        let under = [8.0, g.card[1] + 4.0, 80.0, 28.0];
+        m.time_chips = vec![(0, above), (1, under)];
+        let ws = m.page_widgets(&sl, &m.focus_in(), &[]);
+        assert!(ws.iter().any(|w| w.id == Wid::Time(0) && w.rect == above), "a chip above the strip stays");
+        assert!(ws.iter().all(|w| w.id != Wid::Time(1)), "a chip behind the strip is not a stop");
+        m.target_show = false;
+        let open = m.page_widgets(&sl, &m.focus_in(), &[]);
+        assert!(open.iter().any(|w| w.id == Wid::Time(1) && w.rect == under), "no target keeps the low chip");
+    }
+
+    /// A press hides Lot and Pass and keeps the slot the page was painted in.
+    #[test]
+    fn a_press_keeps_the_loot_inset_and_hides_the_bubbles() {
+        for target in [false, true] {
+            let mut m = Model::new();
+            m.note_density(2.5);
+            m.tab = 1;
+            m.loot_snap_ok = true;
+            m.card_pick = Some(PoolPick { slot: 0, item: 1, start: 1 });
+            m.press = Some(Kind::List);
+            m.note_loot_card(true, None);
+            assert!(!m.loot_show && m.loot_reserve, "a press hides the drawing and keeps the slot");
+            if target {
+                m.target_show = true;
+                m.target_hide = false;
+            }
+            let sl = thor_logic::screen_for([1240, 1080], m.density, m.shown());
+            let painted = m.view_for(&sl);
+            let gear = thor_logic::gear_layout(&painted);
+            let ws = m.page_widgets(&sl, &m.focus_in(), &[]);
+            let status = ws.iter().find(|w| w.id == Wid::Status).expect("status").rect;
+            assert_eq!(status, gear.status, "focus matches the painted status, target {target}");
+            assert!(ws.iter().all(|w| !matches!(w.id, Wid::Bubble(_))), "hidden Lot and Pass are not stops");
+            let bar = m.current_nav(&sl);
+            let card = thor_logic::loot_card(&sl, bar.pill);
+            let hit = m.fresh_hit(centre(card.lot), [1240, 1080], None);
+            assert!(!matches!(hit, Some(Kind::Bubble(_))), "a hidden Lot is not a hit, target {target}");
+        }
     }
 
     /// The wheel on the strip scrolls the list under it. The map has no list, so this stays off the device.
