@@ -2366,7 +2366,7 @@ mod tests {
         let mob = hare(1, 10, 80);
         let shown = watch.follow(t0, 100, Some(&mob), true, None, true).unwrap();
         assert_eq!((shown.id, shown.index, shown.hpp), (1, 10, 80));
-        let player = MobSnap { mob: false, name: "Tylenol".into(), ..hare(2, 11, 100) };
+        let player = MobSnap { mob: false, name: "Ayame".into(), ..hare(2, 11, 100) };
         assert!(watch.follow(t0, 100, Some(&player), true, None, true).is_none(), "a player");
         let npc = MobSnap { mob: false, name: "A.M.A.N.".into(), ..hare(3, 12, 100) };
         assert!(watch.follow(t0, 100, Some(&npc), true, None, true).is_none(), "an NPC");
