@@ -6577,7 +6577,7 @@ impl Model {
         self.beast_lines = geom.lines.len().max(1);
         self.beast_max = geom.max_scroll;
         self.beast_scroll = self.beast_scroll.clamp(0.0, self.beast_max);
-        let [x, y, fw, fh] = geom.plate;
+        let [_, y, _, fh] = geom.plate;
         // The same window and square X as an item card. A tap outside the plate still closes it.
         let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
         draw_popup_scrim(gu, lw, lh);
