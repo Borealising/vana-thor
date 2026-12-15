@@ -5078,6 +5078,8 @@ impl Model {
             self.draw_hand(gu, layout);
         }
         self.draw_cross_live(gu, w, layout, bar.occlude);
+        // The list just painted is this frame. A cover noted above must not throw it away.
+        self.hits_stale = false;
     }
 
     /// The held layer, over every tab except Crossbar (that tab already highlights it). A tap on the
@@ -5435,7 +5437,8 @@ impl Model {
                 self.refresh_facts(zone, &snap.name);
                 let generation =
                     super::thor_bestiary::card_generation(book_gen, known, zone, &snap.name, catalog, items);
-                if !self.target_show {
+                // A covered card is not drawn, so the page's hits stay as they are.
+                if !self.target_show && !self.target_hide {
                     self.hits_stale = true;
                 }
                 self.target_bits = super::thor_logic::target_bits(true, snap.id, snap.index, snap.hpp, generation);
@@ -5447,7 +5450,7 @@ impl Model {
                 self.target_known = known;
             }
             None => {
-                if self.target_show {
+                if self.target_show && !self.target_hide {
                     self.hits_stale = true;
                 }
                 self.target_show = false;
@@ -5475,7 +5478,7 @@ impl Model {
 
     fn clear_target(&mut self) {
         self.target_watch.clear_hold();
-        if self.target_show {
+        if self.target_show && !self.target_hide {
             self.hits_stale = true;
         }
         self.target_show = false;
@@ -5488,8 +5491,15 @@ impl Model {
     /// A finger on the page does not. Treasure does not: the card stays beside that list.
     fn note_cover(&mut self, w: Option<&super::World>) {
         let hide = self.target_covered(w);
-        if hide != self.target_hide {
-            self.target_hide = hide;
+        if hide == self.target_hide {
+            return;
+        }
+        // The strip is an overlay. A gate (Keyboard, map tools, a sheet) only drops hits when it
+        // covers or uncovers a card that is actually drawn. With no card, the page stays put.
+        let was_drawn = self.target_show && !self.target_hide;
+        self.target_hide = hide;
+        let now_drawn = self.target_show && !hide;
+        if was_drawn != now_drawn {
             self.hits_stale = true;
         }
     }
