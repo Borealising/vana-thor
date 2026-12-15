@@ -17,6 +17,9 @@ const PIN_FULL: &str = "16 pins: unpin one first";
 const WHITE: [u8; 4] = [0x80, 0x80, 0x80, 0x80];
 const YELLOW: [u8; 4] = [0x30, 0x78, 0x80, 0x80];
 const GREY: [u8; 4] = [0x60, 0x60, 0x60, 0x80];
+/// Job-menu gold and support blue (0x80e09620 / 0x804070a0), as companion [B, G, R, A].
+const JOB_MAIN: [u8; 4] = [0x20, 0x96, 0xe0, 0x80];
+const JOB_SUB: [u8; 4] = [0xa0, 0x70, 0x40, 0x80];
 #[cfg(feature = "dev-tools")]
 const CAMP_TAB_LABEL: &str = "Camps";
 #[cfg(not(feature = "dev-tools"))]
@@ -198,6 +201,8 @@ enum Kind {
     /// A straight line from you to this pin or tracked target.
     MapGuide,
     Status,
+    /// The job and craft list. A drag scrolls it. A tap does nothing.
+    Levels,
     /// One of the three swipe suggestions.
     Swipe(u8),
     ChatTab(u8),
@@ -454,6 +459,9 @@ pub struct Model {
     gear_max: f32,
     status_scroll: f32,
     status_max: f32,
+    /// Scroll of the job and craft list, in layout pixels.
+    levels_scroll: f32,
+    levels_max: f32,
     bag_scroll: f32,
     bag_max: f32,
     bag_rail: bool,
@@ -973,6 +981,8 @@ impl Model {
             gear_max: 0.0,
             status_scroll: 0.0,
             status_max: 0.0,
+            levels_scroll: 0.0,
+            levels_max: 0.0,
             bag_scroll: 0.0,
             bag_max: 0.0,
             bag_rail: false,
@@ -1311,6 +1321,7 @@ impl Model {
         h ^= self.filters as u64 ^ (self.auto_scan as u64) << 32;
         h ^= (self.gear_scroll as u32) as u64 ^ ((self.bag_scroll as u32) as u64) << 8;
         h ^= (self.status_scroll as u32) as u64;
+        h ^= (self.levels_scroll as u32 as u64).wrapping_mul(0x9E37_79B9);
         h ^= (self.menu_scroll as u32) as u64 ^ (self.key_scroll as u32 as u64) << 8;
         h ^= (self.web_focus as u64) << 22;
         h ^= (self.android_kb as u64) << 25;
@@ -2724,6 +2735,7 @@ impl Model {
             }
             Some(Kind::Gear(_)) => self.gear_scroll = (self.gear_scroll - dy).clamp(0.0, self.gear_max),
             Some(Kind::Status) => self.status_scroll = (self.status_scroll - dy).clamp(0.0, self.status_max),
+            Some(Kind::Levels) => self.levels_scroll = (self.levels_scroll - dy).clamp(0.0, self.levels_max),
             Some(Kind::Bag(_)) if self.bag_rail => {
                 self.bag_scroll = (self.bag_scroll - dy).clamp(0.0, self.bag_max);
             }
@@ -2811,6 +2823,9 @@ impl Model {
             1 => match self.focus {
                 Some(super::thor_focus::Wid::Status) => {
                     self.status_scroll = (self.status_scroll + dy).clamp(0.0, self.status_max);
+                }
+                Some(super::thor_focus::Wid::Levels) => {
+                    self.levels_scroll = (self.levels_scroll + dy).clamp(0.0, self.levels_max);
                 }
                 _ => self.gear_scroll = (self.gear_scroll + dy).clamp(0.0, self.gear_max),
             },
@@ -3439,6 +3454,7 @@ impl Model {
         self.key_scroll = 0.0;
         self.gear_scroll = 0.0;
         self.status_scroll = 0.0;
+        self.levels_scroll = 0.0;
         self.bag_scroll = 0.0;
         self.menu_scroll = 0.0;
         self.search_on = false;
@@ -3874,7 +3890,7 @@ impl Model {
                     self.hits_stale = true;
                 }
             }
-            Kind::List | Kind::Zoom(_) | Kind::Status | Kind::MapPinDone => {}
+            Kind::List | Kind::Zoom(_) | Kind::Status | Kind::Levels | Kind::MapPinDone => {}
         }
     }
 
@@ -8396,6 +8412,7 @@ impl Model {
             self.hits.push((r, Kind::Gear(slot as u8)));
         }
         self.status(gu, world, placed.status, placed.stat_cols);
+        self.draw_levels(gu, world, placed.levels);
         if let Some(slot) = self.gear {
             self.help = worn(world, slot as usize).and_then(|id| {
                 let (c, i) = world.inv.equip.get(slot as usize).copied().flatten()?;
@@ -8501,6 +8518,56 @@ impl Model {
         }
         gu.parts().0.set_clip(None);
         self.hits.push((area, Kind::Status));
+    }
+
+    /// Job levels and crafts in `area`. Rows that do not fit scroll; a row that is not fully inside is not drawn.
+    fn draw_levels(&mut self, gu: &mut GameUi, w: &super::World, area: [f32; 4]) {
+        if area[2] < 8.0 || area[3] < thor_logic::STATUS_LINE * 0.5 {
+            self.levels_max = 0.0;
+            self.levels_scroll = 0.0;
+            return;
+        }
+        let view = gear_level_view(w);
+        let rows = thor_logic::level_rows(&view, area[2]);
+        self.levels_max = thor_logic::levels_max_scroll(rows.len(), area[3]);
+        self.levels_scroll = self.levels_scroll.clamp(0.0, self.levels_max);
+        let scroll = self.levels_scroll;
+        let room = (area[2] - 8.0).max(1.0);
+        gu.parts().0.set_clip(Some(area));
+        for (i, row) in rows.iter().enumerate() {
+            if !thor_logic::level_row_inside(i, scroll, area[3]) {
+                continue;
+            }
+            let y = area[1] + i as f32 * thor_logic::STATUS_LINE - scroll;
+            match row {
+                thor_logic::LevelRow::Head(text) => {
+                    let shown = fit_label(gu, text, room);
+                    if !shown.is_empty() {
+                        gu.companion_text(&shown, area[0] + 4.0, y, 0, GREY);
+                    }
+                }
+                thor_logic::LevelRow::Dash => {
+                    gu.companion_text("-", area[0] + 4.0, y, 0, GREY);
+                }
+                thor_logic::LevelRow::Jobs(left, right) => {
+                    let cols = if right.is_some() { 2.0 } else { 1.0 };
+                    let col_w = area[2] / cols;
+                    paint_job(gu, left, area[0] + 4.0, y, (col_w - 8.0).max(1.0));
+                    if let Some(right) = right {
+                        paint_job(gu, right, area[0] + col_w + 4.0, y, (col_w - 8.0).max(1.0));
+                    }
+                }
+                thor_logic::LevelRow::Craft(cell) => {
+                    let text = thor_logic::craft_label(cell, room, |s| gu.text_width(s));
+                    let shown = fit_label(gu, &text, room);
+                    if !shown.is_empty() {
+                        gu.companion_text(&shown, area[0] + 4.0, y, 0, WHITE);
+                    }
+                }
+            }
+        }
+        gu.parts().0.set_clip(None);
+        self.hits.push((area, Kind::Levels));
     }
 
     fn party_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, body: [f32; 4]) {
@@ -11568,6 +11635,7 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Map => 4 << 16,
         Wid::Gear(s) => 5 << 16 | s as u64,
         Wid::Status => 6 << 16,
+        Wid::Levels => 69 << 16,
         Wid::Bag(i) => 7 << 16 | i as u64,
         Wid::Sort => 8 << 16,
         Wid::Pack => 31 << 16,
@@ -11650,6 +11718,7 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Wiki(_) => Kind::WikiGo,
         Wid::Quest(i) => Kind::Quest(i),
         Wid::Status => Kind::Status,
+        Wid::Levels => Kind::Levels,
         Wid::List => Kind::List,
         Wid::Party(_) => Kind::List,
         Wid::Swipe(i) => Kind::Swipe(i),
@@ -11793,6 +11862,35 @@ fn ellipsize(s: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
         return cut;
     }
     format!("{kept}{DOTS}")
+}
+
+/// s2c 0x01B unlock bits and stored levels, with the live main and sub from s2c 0x061.
+fn gear_level_view(w: &super::World) -> thor_logic::GearLevels {
+    let jobs = w.job_info.map(|j| {
+        let (main, main_level, sub) = match w.stats.as_ref() {
+            Some(st) if st.main.0 != 0 => (st.main.0, st.main.1, st.sub.0),
+            _ => {
+                let lv = j.levels.get(j.main as usize).copied().unwrap_or(0);
+                (j.main, lv, j.sub)
+            }
+        };
+        thor_logic::JobSnap { flags: j.flags & !1, levels: j.levels, main, main_level, sub }
+    });
+    thor_logic::gear_levels(jobs, w.skill_base.as_ref().map(|s| s.as_slice()))
+}
+
+fn paint_job(gu: &mut GameUi, cell: &thor_logic::JobCell, x: f32, y: f32, max_w: f32) {
+    let text = format!("{} {}", cell.abbr, cell.level);
+    let shown = fit_label(gu, &text, max_w);
+    if shown.is_empty() {
+        return;
+    }
+    let ink = match cell.mark {
+        thor_logic::JobMark::Main => JOB_MAIN,
+        thor_logic::JobMark::Sub => JOB_SUB,
+        thor_logic::JobMark::Plain => WHITE,
+    };
+    gu.companion_text(&shown, x, y, 0, ink);
 }
 
 fn fit_label(gu: &GameUi, s: &str, max_w: f32) -> String {
