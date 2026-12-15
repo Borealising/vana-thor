@@ -234,9 +234,9 @@ pub struct PoolRowGeom {
 }
 
 /// `row` is the full row. `lead` is the icon and the gap before the name.
-/// Waiting rows keep two round bubbles at thumb size (`target`) on the right. The name uses what
-/// is left, and the caller runs `fit_label` on that width. Bubbles shrink only when a one-glyph
-/// name still will not fit beside them.
+/// Waiting rows keep Lot and Pass as wide command-menu bars on the right, at least the touch
+/// target tall (`target`). The name uses what is left, and the caller runs `fit_label` on that
+/// width. The bars shrink only when a one-glyph name still will not fit beside them.
 pub fn pool_row(row: [f32; 4], target: f32, gap: f32, lead: f32, waiting: bool) -> PoolRowGeom {
     let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
     let lead = if lead.is_finite() { lead.max(0.0) } else { 0.0 };
@@ -253,23 +253,22 @@ pub fn pool_row(row: [f32; 4], target: f32, gap: f32, lead: f32, waiting: bool) 
         };
     }
     let min_name = super::thor_logic::GLYPH;
-    let mut side = target.max(4.0).min(h);
-    // lead, one glyph, a gap, then the two bubbles with a gap between them.
+    let pref_h = target.max(4.0).min(h);
+    // lead, one glyph, a gap, then the two bars with a gap between them.
     let overhead = lead + min_name + gap * 2.0;
-    if overhead + side * 2.0 > w {
-        side = ((w - overhead) / 2.0).max(4.0).min(side);
-    }
-    let pass_x = x + w - side;
-    let lot_x = pass_x - gap - side;
+    let max_each = ((w - overhead) / 2.0).max(1.0);
+    let (bw, bh) = super::thor_logic::menu_bar_size(pref_h, max_each);
+    let pass_x = x + w - bw;
+    let lot_x = pass_x - gap - bw;
     let name_x = x + lead;
     let name_w = (lot_x - gap - name_x).max(1.0);
-    let by = y + ((h - side) * 0.5).max(0.0);
+    let by = y + ((h - bh) * 0.5).max(0.0);
     let body_w = (lot_x - gap - x).max(1.0).min(w);
     PoolRowGeom {
         body: [x, y, body_w, h],
         name: [name_x, y, name_w, h],
-        lot: [lot_x, by, side, side],
-        pass: [pass_x, by, side, side],
+        lot: [lot_x, by, bw, bh],
+        pass: [pass_x, by, bw, bh],
     }
 }
 
@@ -884,16 +883,18 @@ mod tests {
         let h = 46.0;
         let wide = [0.0, 0.0, 320.0, h];
         let roomy = pool_row(wide, target, gap, lead, true);
-        assert!((roomy.lot[2] - target).abs() < 0.6, "a wide row keeps thumb bubbles {:?}", roomy.lot);
+        assert!(roomy.lot[2] > roomy.lot[3] + 0.5, "a wide row uses a bar {:?}", roomy.lot);
+        assert!((roomy.lot[3] - target).abs() < 0.6, "height stays the touch target {:?}", roomy.lot);
         assert!(roomy.name[2] > thor_logic::GLYPH * 4.0, "the name keeps the spare width");
-        let tight_w = lead + thor_logic::GLYPH + gap * 2.0 + target * 2.0;
+        let (bw, _bh) = (roomy.lot[2], roomy.lot[3]);
+        let tight_w = lead + thor_logic::GLYPH + gap * 2.0 + bw * 2.0;
         let tight = pool_row([0.0, 10.0, tight_w, h], target, gap, lead, true);
-        assert!((tight.lot[2] - target).abs() < 0.6, "one glyph still leaves the bubbles {:?}", tight.lot);
+        assert!((tight.lot[2] - bw).abs() < 0.6, "one glyph still leaves the bars {:?}", tight.lot);
         assert!((tight.name[2] - thor_logic::GLYPH).abs() < 1.5, "name {:?}", tight.name);
         let narrow = pool_row([0.0, 20.0, tight_w - 24.0, h], target, gap, lead, true);
-        assert!(narrow.lot[2] + 0.6 < target, "the bubbles give way once the name cannot {:?}", narrow.lot);
+        assert!(narrow.lot[2] + 0.6 < bw, "the bars give way once the name cannot {:?}", narrow.lot);
+        assert!(narrow.lot[2] > narrow.lot[3] + 0.5, "a shrunk bar stays wide {:?}", narrow.lot);
         assert!(narrow.name[2] + 0.6 >= thor_logic::GLYPH, "the name stays one glyph {:?}", narrow.name);
-        assert!((narrow.lot[2] - narrow.lot[3]).abs() < 0.6, "Lot stays round");
         for (geom, row) in [(roomy, wide), (tight, [0.0, 10.0, tight_w, h]), (narrow, [0.0, 20.0, tight_w - 24.0, h])] {
             assert!(inside_row(geom.lot, row) && inside_row(geom.pass, row), "{geom:?}");
             assert!(!row_overlaps(geom.body, geom.lot));
@@ -922,7 +923,7 @@ mod tests {
             assert!(inside_row(geom.body, row), "body leaves the row on {px:?} {:?}", geom.body);
             assert!(inside_row(geom.lot, row) && inside_row(geom.pass, row), "bubbles leave the row on {px:?}");
             assert!(inside_row(geom.lot, list) && inside_row(geom.pass, list), "bubbles leave the list on {px:?}");
-            assert!((geom.lot[2] - geom.lot[3]).abs() < 0.6, "Lot is round on {px:?}");
+            assert!(geom.lot[2] > geom.lot[3] + 0.5, "Lot is a wide bar on {px:?} {:?}", geom.lot);
             assert!(!row_overlaps(geom.body, geom.lot), "body covers Lot on {px:?}");
             assert!(!row_overlaps(geom.lot, geom.pass), "bubbles overlap on {px:?}");
             assert!(!row_overlaps(geom.name, geom.lot), "the name covers Lot on {px:?}");
@@ -940,6 +941,52 @@ mod tests {
                 assert!(!row_overlaps(geom.lot, *button), "Lot meets the bar on {px:?}");
                 assert!(!row_overlaps(geom.pass, *button), "Pass meets the bar on {px:?}");
             }
+        }
+    }
+
+    /// Lot and Pass stay a 7 mm target on the card and on a treasure row, clear of the icon and the name.
+    #[test]
+    fn menu_buttons_fit_three_screens() {
+        let screens = [([1240u32, 1080], 2.5), ([1080u32, 1920], 3.0), ([800u32, 480], 2.0)];
+        for (px, density) in screens {
+            let layout = thor_logic::screen_layout(px, density);
+            let need = thor_logic::mm_to_px(7.0, density);
+            let bar = thor_logic::nav_geom(&layout, &thor_logic::DEFAULT_NAV_PINS, 5, false, 0);
+            let card = thor_logic::loot_card(&layout, bar.pill);
+            let page = thor_logic::page_for(&layout, thor_logic::TREASURE_TAB, bar.occlude);
+            let chrome = pool_chrome(page.body, page.target, page.gap);
+            let list = chrome.list;
+            let row_h = (layout.target * 1.15).max(28.0).min(list[3].max(1.0));
+            let icon = (row_h * 0.72).min(layout.target);
+            let row = [list[0] + 2.0, list[1] + 4.0, (list[2] - 4.0).max(1.0), row_h];
+            let geom = pool_row(row, layout.target, layout.gap, icon + 8.0, true);
+            for (what, r) in
+                [("card Lot", card.lot), ("card Pass", card.pass), ("row Lot", geom.lot), ("row Pass", geom.pass)]
+            {
+                let (dw, dh) = (r[2] * layout.scale, r[3] * layout.scale);
+                assert!(dw + 0.6 >= need && dh + 0.6 >= need, "{what} under 7 mm on {px:?} @{density} {r:?}");
+                let stamp = super::super::game_ui::menu_button_stamp(r, false);
+                let down = super::super::game_ui::menu_button_stamp(r, true);
+                assert!(r[2] > r[3] + 0.5, "{what} is not a wide bar {r:?}");
+                assert_ne!(stamp.tint, down.tint, "pressed tint");
+                assert!(stamp.highlight.is_none() && down.highlight.is_some(), "pressed highlight");
+                assert_eq!(stamp.slices, down.slices, "pressed does not move the bar");
+                let mut covered = 0.0;
+                for slice in stamp.slices {
+                    assert!(inside_row(slice, r), "{what} slice leaves the button {slice:?} {r:?}");
+                    covered += slice[2];
+                }
+                assert!((covered - r[2]).abs() < 0.6, "{what} slices do not fill the button");
+                assert!((stamp.slices[0][2] - stamp.slices[2][2]).abs() < 0.6, "{what} caps differ");
+                assert!(stamp.slices[1][2] > 0.0, "{what} middle slice is empty");
+                let lit = down.highlight.expect("pressed highlight");
+                assert!(inside_row(lit, r), "{what} highlight leaves the button {lit:?}");
+            }
+            assert!(!overlaps(card.lot, card.name) && !overlaps(card.pass, card.name), "card name {px:?}");
+            assert!(!overlaps(card.lot, card.icon) && !overlaps(card.pass, card.icon), "card icon {px:?}");
+            assert!(!overlaps(card.lot, card.pass), "card buttons {px:?}");
+            assert!(!row_overlaps(geom.name, geom.lot) && !row_overlaps(geom.lot, geom.pass), "row {px:?}");
+            assert!(geom.name[2] + 0.6 >= thor_logic::GLYPH, "row name {px:?}");
         }
     }
 }
