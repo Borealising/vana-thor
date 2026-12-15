@@ -22,7 +22,7 @@ The bottom screen has these tabs:
 | Tab | Shows |
 |---|---|
 | **Map** | The zone map from the game's files (including map packs installed through Settings → Mods), north up and centred on you, with your facing, party members, your target and nearby mobs and NPCs. Notable monsters (NMs) are labelled by name. Pinch to zoom. A tools button in the corner opens a sheet with +/−, filters for players, NPCs, mobs and NMs, Wide Scan, names, pins and drawing. The zoom factor shows in a corner when it is not ×1. Wide Scan results are drawn too, with an optional **Auto Wide Scan** (off by default, see below). |
-| **Gear** | Equipped slots as icons in the retail 4×4 grid; tap a slot for the item's description. Beside it, the status panel: jobs, HP/MP, attributes, attack, defence and elemental resistances, and the matching equipment set's name. |
+| **Gear** | Equipped slots as icons in the retail 4×4 grid; tap a slot for the item's description. Beside it, the status panel: jobs, HP/MP, attributes, attack, defence and elemental resistances, and the matching equipment set's name. Under the grid, the jobs you have unlocked (the current main highlighted, the subjob in a second colour) and your crafting and fishing levels. On a narrow or portrait panel where the grid fills the width, those levels sit below the stats. |
 | **Party** | Your target, and every party member's HP, MP and TP on retail gauges. Members in another zone are dimmed. |
 | **Items** | Each unlocked bag (inventory, mog safe, storage, locker, satchel, sack, case, wardrobes) with used/max, a gil total and the item list; tap an item for its description. A Sort button uses the client's own sort. |
 | **Keyboard** | An on-screen keyboard that types into the chat line on the top screen: say, party, linkshell, shout and tell channels, swipe typing with word guesses, quick-command chips (`/sea all`, `/pcmd leave`, …) you can edit and pin, and recent commands. It can also show a text box for Android's own keyboard (Gboard etc.). |
@@ -50,7 +50,7 @@ The **GM** tab is off until Companion settings → GM tab is turned on, includin
 <table>
 <tr>
 <td align="center" width="33%"><img src="docs/screenshots/thor/map.png" alt="Map tab: zone map centred on you" width="100%"><br><sub><b>Map</b>: the zone map, centred on you. This picture predates the tools button</sub></td>
-<td align="center" width="33%"><img src="docs/screenshots/thor/gear.png" alt="Gear tab: equipment grid beside jobs, HP, MP, attributes and resistances" width="100%"><br><sub><b>Gear</b>: equipped slots and the status panel</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/gear.png" alt="Gear tab: equipment grid beside jobs, HP, MP, attributes and resistances" width="100%"><br><sub><b>Gear</b>: equipped slots, the status panel, and job and craft levels under the grid. This picture predates the levels</sub></td>
 <td align="center" width="33%"><img src="docs/screenshots/thor/gear-detail.png" alt="Gear tab with an item description open for the main weapon" width="100%"><br><sub><b>Gear</b>: tap a slot for the item's description</sub></td>
 </tr>
 <tr>

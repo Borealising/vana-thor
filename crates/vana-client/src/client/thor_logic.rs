@@ -1096,6 +1096,8 @@ pub fn status_layout(area: [f32; 4], cols: u32) -> StatusLayout {
 /// Gear: the set name on its own row, a 4×4 of thumb-sized cells, stats beside or below.
 /// A stacked page gives the stats the height the lines need and scrolls the grid. The status
 /// block scrolls when the lines still do not fit, including beside the grid.
+/// Job and craft levels use the space under the grid. When the grid fills the width they sit
+/// under the stats instead. That band scrolls on its own and does not move the grid.
 pub struct GearLayout {
     pub name: [f32; 4],
     /// Slot rects at scroll 0. A short page scrolls; every cell stays `target` on a side.
@@ -1105,6 +1107,10 @@ pub struct GearLayout {
     pub status: [f32; 4],
     /// 2 when the status panel is wide enough for two attribute columns.
     pub stat_cols: u32,
+    /// Job levels and crafts. Empty height when the page has no room left for them.
+    pub levels: [f32; 4],
+    /// True when `levels` is the column under the grid. False when it is under the stats.
+    pub levels_under_grid: bool,
 }
 
 impl GearLayout {
@@ -1159,8 +1165,263 @@ pub fn gear_layout(layout: &ScreenLayout) -> GearLayout {
         cells[slot] = [clip[0] + col as f32 * cell, clip[1] + row as f32 * cell, cell, cell];
     }
     let max_scroll = (grid_h - clip[3]).max(0.0);
+    let (status, levels, levels_under_grid) = gear_levels_area(clip, grid_h, status);
     let stat_cols = if status[2] >= t * 5.0 { 2 } else { 1 };
-    GearLayout { name, cells, clip, max_scroll, status, stat_cols }
+    GearLayout { name, cells, clip, max_scroll, status, stat_cols, levels, levels_under_grid }
+}
+
+/// Under the grid when the stats sit beside it. Under the stats when the grid fills the width.
+/// The grid's cells and the stats' top edge stay where they were.
+fn gear_levels_area(clip: [f32; 4], grid_h: f32, mut status: [f32; 4]) -> ([f32; 4], [f32; 4], bool) {
+    let beside = status[0] > clip[0] + 1.0;
+    if beside {
+        let top = clip[1] + grid_h;
+        let bottom = clip[1] + clip[3];
+        let h = (bottom - top).max(0.0);
+        let levels = [clip[0], top.min(bottom), clip[2], h];
+        return (status, levels, true);
+    }
+    let line = STATUS_LINE;
+    let min_status = line * 4.0;
+    let min_levels = line * 2.0;
+    let take = if status[3] >= min_status + min_levels {
+        (status[3] * 0.4).max(line * 4.0).min(status[3] - min_status)
+    } else {
+        let keep = (line * 2.0).min(status[3]);
+        (status[3] - keep).max(0.0)
+    };
+    // A sliver is not a list. Leave the stats pane as it was.
+    if take < line {
+        let levels = [status[0], status[1] + status[3], status[2], 0.0];
+        return (status, levels, false);
+    }
+    status[3] -= take;
+    let levels = [status[0], status[1] + status[3], status[2], take];
+    (status, levels, false)
+}
+
+/// How the job menu marks the current jobs. Main is the highlight, sub the second colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobMark {
+    Main,
+    Sub,
+    Plain,
+}
+
+/// One unlocked job. `level` is "-" when the job is unlocked at 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobCell {
+    pub abbr: &'static str,
+    pub level: String,
+    pub mark: JobMark,
+}
+
+/// One craft or fishing skill. `whole` is None until s2c 0x062 has a real slot.
+/// `tenth` is Some only when a source actually carries a tenth. The skills packet does not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CraftCell {
+    pub name: &'static str,
+    pub whole: Option<u16>,
+    pub tenth: Option<u8>,
+    pub rank: Option<&'static str>,
+}
+
+/// Jobs from s2c 0x01B, with the live main level from s2c 0x061 when the caller has it.
+#[derive(Clone, Copy, Debug)]
+pub struct JobSnap {
+    pub flags: u32,
+    pub levels: [u8; 24],
+    pub main: u8,
+    pub main_level: u8,
+    pub sub: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GearLevels {
+    pub jobs: Vec<JobCell>,
+    pub crafts: Vec<CraftCell>,
+}
+
+/// One row of the levels band. Jobs share a row when two abbreviations fit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LevelRow {
+    Head(&'static str),
+    Dash,
+    Jobs(JobCell, Option<JobCell>),
+    Craft(CraftCell),
+}
+
+/// Retail craft ranks, keytops3 193 + rank (Amateur at 0).
+const CRAFT_RANKS: [&str; 11] = [
+    "Amateur",
+    "Recruit",
+    "Initiate",
+    "Novice",
+    "Apprentice",
+    "Journeyman",
+    "Craftsman",
+    "Artisan",
+    "Adept",
+    "Veteran",
+    "Expert",
+];
+
+/// Fishing through Synergy. A name the client does not have is left out.
+fn craft_names() -> Vec<(usize, &'static str)> {
+    (48..=57usize)
+        .filter_map(|id| {
+            let name = super::thor_lists::skill_label(id);
+            (name != "Skill").then_some((id, name))
+        })
+        .collect()
+}
+
+/// "12", "12.4" when a tenth was supplied, or "-" when the slot is unknown.
+pub fn skill_level_text(whole: Option<u16>, tenth: Option<u8>) -> String {
+    let Some(whole) = whole else { return "-".into() };
+    match tenth {
+        Some(t) => format!("{whole}.{}", t.min(9)),
+        None => whole.to_string(),
+    }
+}
+
+/// An unlocked job at level 0 is "-", the same as an unknown level.
+pub fn job_level_text(level: u8) -> String {
+    if level == 0 { "-".into() } else { level.to_string() }
+}
+
+fn job_unlocked(flags: u32, job: u8) -> bool {
+    (1..23).contains(&job) && flags >> job & 1 != 0
+}
+
+/// Unlocked jobs in job-id order. The current main's level is `snap.main_level` (s2c 0x061, as the
+/// job menu draws it). Every other job uses the level stored in s2c 0x01B.
+pub fn gear_levels(jobs: Option<JobSnap>, skills: Option<&[u16]>) -> GearLevels {
+    let mut out = Vec::new();
+    if let Some(snap) = jobs {
+        for n in 1..=22u8 {
+            if !job_unlocked(snap.flags, n) {
+                continue;
+            }
+            let abbr = super::items::JOBS.get(n as usize).copied().filter(|s| !s.is_empty()).unwrap_or("-");
+            let stored = snap.levels.get(n as usize).copied().unwrap_or(0);
+            let level = if n == snap.main { snap.main_level } else { stored };
+            let mark = if n == snap.main {
+                JobMark::Main
+            } else if n == snap.sub && snap.sub != snap.main {
+                JobMark::Sub
+            } else {
+                JobMark::Plain
+            };
+            out.push(JobCell { abbr, level: job_level_text(level), mark });
+        }
+    }
+    let crafts = craft_names()
+        .into_iter()
+        .map(|(id, name)| {
+            let raw = skills.and_then(|s| s.get(id).copied()).filter(|v| *v != 0xffff);
+            let Some(raw) = raw else {
+                return CraftCell { name, whole: None, tenth: None, rank: None };
+            };
+            // s2c 0x062: rank in bits 0..4, the whole level in bits 5..14, cap in bit 15.
+            // The level is the number the craft menu prints. A tenth does not fit in those
+            // bits once a craft reaches its cap, so this packet never carries one.
+            let whole = (raw >> 5) & 0x3ff;
+            let rank = CRAFT_RANKS.get((raw & 0x1f) as usize).copied();
+            CraftCell { name, whole: Some(whole), tenth: None, rank }
+        })
+        .collect();
+    GearLevels { jobs: out, crafts }
+}
+
+fn job_columns(width: f32) -> usize {
+    let cell = label_width("RUN 99") + 8.0;
+    if width + 0.5 >= cell * 2.0 { 2 } else { 1 }
+}
+
+/// The two blocks, top to bottom. A short band scrolls them; this is the unscrolled list.
+pub fn level_rows(view: &GearLevels, width: f32) -> Vec<LevelRow> {
+    let mut rows = Vec::new();
+    rows.push(LevelRow::Head("Jobs"));
+    if view.jobs.is_empty() {
+        rows.push(LevelRow::Dash);
+    } else {
+        let cols = job_columns(width);
+        let mut i = 0;
+        while i < view.jobs.len() {
+            let left = view.jobs[i].clone();
+            let right = (cols >= 2).then(|| view.jobs.get(i + 1).cloned()).flatten();
+            i += if right.is_some() { 2 } else { 1 };
+            rows.push(LevelRow::Jobs(left, right));
+        }
+    }
+    rows.push(LevelRow::Head("Crafts"));
+    if view.crafts.is_empty() {
+        rows.push(LevelRow::Dash);
+    } else {
+        for cell in &view.crafts {
+            rows.push(LevelRow::Craft(cell.clone()));
+        }
+    }
+    rows
+}
+
+/// Rank name only when the whole line fits in `max_w`. The caller still runs fit_label on the result.
+pub fn craft_label(cell: &CraftCell, max_w: f32, width: impl Fn(&str) -> f32) -> String {
+    let level = skill_level_text(cell.whole, cell.tenth);
+    if let Some(rank) = cell.rank {
+        let full = format!("{} {rank} {level}", cell.name);
+        if width(&full) <= max_w + 0.1 {
+            return full;
+        }
+    }
+    format!("{} {level}", cell.name)
+}
+
+/// How far the levels band scrolls so the last row can sit on the bottom edge.
+pub fn levels_max_scroll(rows: usize, area_h: f32) -> f32 {
+    (rows as f32 * STATUS_LINE - area_h.max(0.0)).max(0.0)
+}
+
+/// True when row `index` is fully inside a band of height `area_h` at `scroll`.
+pub fn level_row_inside(index: usize, scroll: f32, area_h: f32) -> bool {
+    let y = index as f32 * STATUS_LINE - scroll;
+    y >= -0.4 && y + STATUS_LINE <= area_h + 0.4
+}
+
+/// Mixed into the Gear frame hash. A job level, the main or sub, or a craft slot changes it.
+pub fn gear_levels_stamp(
+    jobs: Option<(u32, [u8; 24])>,
+    main_sub: Option<((u8, u8), (u8, u8))>,
+    skills: Option<&[u16]>,
+) -> u64 {
+    let mut h = 0x6c65_7665u64;
+    let mix = |h: u64, v: u64| h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(v);
+    match jobs {
+        Some((flags, levels)) => {
+            h = mix(h, flags as u64);
+            for (i, lv) in levels.iter().enumerate() {
+                h = mix(h, (*lv as u64) << 8 ^ i as u64);
+            }
+        }
+        None => h = mix(h, 1),
+    }
+    match main_sub {
+        Some((main, sub)) => {
+            h = mix(h, main.0 as u64 ^ (main.1 as u64) << 8);
+            h = mix(h, 0x100 ^ sub.0 as u64 ^ (sub.1 as u64) << 8);
+        }
+        None => h = mix(h, 2),
+    }
+    match skills {
+        Some(skills) => {
+            for i in 48..58 {
+                h = mix(h, skills.get(i).copied().unwrap_or(0xffff) as u64 ^ (i as u64) << 16);
+            }
+        }
+        None => h = mix(h, 3),
+    }
+    h
 }
 
 pub struct ItemsLayout {
@@ -4829,5 +5090,202 @@ mod tests {
         let note = [map.map[0], pill[1] - 2.0 - MAP_NOTE_H, map.map[2], MAP_NOTE_H];
         assert!(strict_overlap(card.card, note), "the note runs through the card");
         assert!(strict_overlap(card.card, map.level), "the zoom readout runs through the card");
+    }
+
+    fn sample_jobs() -> JobSnap {
+        let mut levels = [0u8; 24];
+        levels[1] = 75;
+        levels[2] = 1;
+        levels[3] = 37;
+        levels[5] = 0;
+        // WAR, MNK, WHM, RDM. BLM (4) stays locked.
+        let flags = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5);
+        JobSnap { flags, levels, main: 1, main_level: 18, sub: 2 }
+    }
+
+    fn sample_skills() -> [u16; 64] {
+        let mut skills = [0xffffu16; 64];
+        // Whole level 12, rank Amateur. The field is not tenths: 12.4 is not stored here.
+        skills[48] = 12 << 5;
+        skills[49] = (8 << 5) | 3; // Woodworking, Novice, 8
+        skills
+    }
+
+    #[test]
+    fn gear_levels_format_order_marks_and_decimals() {
+        let view = gear_levels(Some(sample_jobs()), Some(&sample_skills()));
+        let abbrs: Vec<_> = view.jobs.iter().map(|c| c.abbr).collect();
+        assert_eq!(abbrs, ["WAR", "MNK", "WHM", "RDM"]);
+        assert_eq!(view.jobs[0].level, "18", "the live main level, not the stored 75");
+        assert_eq!(view.jobs[0].mark, JobMark::Main);
+        assert_eq!(view.jobs[1].level, "1");
+        assert_eq!(view.jobs[1].mark, JobMark::Sub);
+        assert_eq!(view.jobs[3].level, "-", "an unlocked job at 0");
+        assert_eq!(view.jobs[3].mark, JobMark::Plain);
+        let rows = level_rows(&view, 200.0);
+        let paired: Vec<_> = rows
+            .iter()
+            .filter_map(|r| match r {
+                LevelRow::Jobs(a, b) => Some((a.abbr, b.as_ref().map(|c| c.abbr))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paired, [("WAR", Some("MNK")), ("WHM", Some("RDM"))]);
+        let one = level_rows(&view, 40.0);
+        let singles: Vec<_> = one
+            .iter()
+            .filter_map(|r| match r {
+                LevelRow::Jobs(a, b) => Some((a.abbr, b.is_none())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(singles, [("WAR", true), ("MNK", true), ("WHM", true), ("RDM", true)]);
+
+        let names: Vec<_> = view.crafts.iter().map(|c| c.name).collect();
+        assert_eq!(
+            names,
+            [
+                "Fishing",
+                "Woodworking",
+                "Smithing",
+                "Goldsmithing",
+                "Clothcraft",
+                "Leathercraft",
+                "Bonecraft",
+                "Alchemy",
+                "Cooking",
+                "Synergy",
+            ]
+        );
+        assert_eq!(view.crafts[0].whole, Some(12));
+        assert_eq!(view.crafts[0].tenth, None, "s2c 0x062 stores the whole level");
+        assert_eq!(view.crafts[0].rank, Some("Amateur"));
+        assert_eq!(skill_level_text(Some(12), None), "12");
+        assert_eq!(skill_level_text(Some(12), Some(4)), "12.4");
+        assert_eq!(skill_level_text(None, None), "-");
+        let fishing = CraftCell { name: "Fishing", whole: Some(12), tenth: Some(4), rank: Some("Amateur") };
+        assert_eq!(craft_label(&fishing, 400.0, label_width), "Fishing Amateur 12.4");
+        assert_eq!(craft_label(&fishing, label_width("Fishing 12.4") + 1.0, label_width), "Fishing 12.4");
+        let wood = &view.crafts[1];
+        assert_eq!(craft_label(wood, 400.0, label_width), "Woodworking Novice 8");
+        assert_eq!(skill_level_text(view.crafts[2].whole, view.crafts[2].tenth), "-");
+
+        let empty = gear_levels(None, None);
+        assert!(empty.jobs.is_empty());
+        assert!(empty.crafts.iter().all(|c| c.whole.is_none() && c.rank.is_none()));
+        let dashes = level_rows(&empty, 200.0);
+        assert_eq!(dashes.iter().filter(|r| matches!(r, LevelRow::Dash)).count(), 1);
+        assert!(empty.crafts.iter().all(|c| skill_level_text(c.whole, c.tenth) == "-"));
+        // A short skills slice and a rank this table does not name must not panic.
+        let _ = gear_levels(None, Some(&[0u16; 4]));
+        let odd = 12 << 5 | 31;
+        let mut raw = [0xffffu16; 64];
+        raw[48] = odd;
+        let named = gear_levels(None, Some(&raw));
+        assert_eq!(named.crafts[0].rank, None);
+        assert_eq!(skill_level_text(named.crafts[0].whole, named.crafts[0].tenth), "12");
+    }
+
+    #[test]
+    fn gear_levels_stamp_changes_when_a_level_changes() {
+        let jobs = sample_jobs();
+        let skills = sample_skills();
+        let base = gear_levels_stamp(
+            Some((jobs.flags, jobs.levels)),
+            Some(((jobs.main, jobs.main_level), (jobs.sub, 1))),
+            Some(&skills),
+        );
+        let again = gear_levels_stamp(
+            Some((jobs.flags, jobs.levels)),
+            Some(((jobs.main, jobs.main_level), (jobs.sub, 1))),
+            Some(&skills),
+        );
+        assert_eq!(base, again);
+        let mut levels = jobs.levels;
+        levels[3] = 38;
+        let moved = gear_levels_stamp(
+            Some((jobs.flags, levels)),
+            Some(((jobs.main, jobs.main_level), (jobs.sub, 1))),
+            Some(&skills),
+        );
+        assert_ne!(base, moved, "a job level redraws");
+        let synced =
+            gear_levels_stamp(Some((jobs.flags, jobs.levels)), Some(((jobs.main, 19), (jobs.sub, 1))), Some(&skills));
+        assert_ne!(base, synced, "the live main level redraws");
+        let mut fish = skills;
+        fish[48] = 13 << 5;
+        let skilled = gear_levels_stamp(
+            Some((jobs.flags, jobs.levels)),
+            Some(((jobs.main, jobs.main_level), (jobs.sub, 1))),
+            Some(&fish),
+        );
+        assert_ne!(base, skilled, "a craft level redraws");
+        assert_ne!(gear_levels_stamp(None, None, None), base);
+    }
+
+    #[test]
+    fn gear_levels_fit_landscape_portrait_and_narrow() {
+        // Landscape (levels under the grid), a portrait panel whose grid fills the width,
+        // and a short narrow panel. A wide portrait keeps the levels under the grid.
+        let shapes = [
+            ([1240u32, 1080], 2.0_f32, true),
+            ([1080, 1240], 2.0, true),
+            ([720, 1280], 2.5, false),
+            ([800, 480], 3.0, false),
+        ];
+        let view = gear_levels(Some(sample_jobs()), Some(&sample_skills()));
+        for (px, density, under) in shapes {
+            let layout = screen_layout(px, density);
+            let bar = nav_geom(&layout, &DEFAULT_NAV_PINS, 5, false, 1);
+            let page = page_for(&layout, 1, bar.occlude);
+            let g = gear_layout(&page);
+            assert_eq!(g.levels_under_grid, under, "{px:?} d={density}");
+            assert!(super::fully_inside(g.name, page.body), "name {px:?}");
+            assert!(super::fully_inside(g.status, page.body), "stats {px:?}");
+            if g.levels[3] > 1.0 {
+                assert!(
+                    super::fully_inside(g.levels, page.body),
+                    "levels {:?} outside {:?} {px:?}",
+                    g.levels,
+                    page.body
+                );
+                assert!(g.levels[1] + g.levels[3] <= bar.pill[1] + 0.6, "levels meet the pill {px:?}");
+                assert!(!overlaps(g.levels, g.status), "levels cover the stats {px:?}");
+            }
+            if under {
+                assert!((g.status[0] - (g.clip[0] + g.clip[2] + 6.0)).abs() < 0.6, "stats column stays put {px:?}");
+                let grid_bottom = g.clip[1] + layout.target * 4.0;
+                assert!((g.levels[1] - grid_bottom).abs() < 0.6, "levels start under the grid {px:?}");
+            } else if g.levels[3] > 1.0 {
+                assert!((g.levels[1] - (g.status[1] + g.status[3])).abs() < 0.6, "levels start under the stats {px:?}");
+                assert!(g.status[3] > STATUS_LINE, "stats keep a line {px:?}");
+            }
+            for (_, cell) in g.visible(0.0) {
+                assert!(super::fully_inside(cell, g.clip), "cell leaves the grid {cell:?}");
+                if g.levels[3] > 1.0 {
+                    assert!(!overlaps(cell, g.levels), "cell covers levels {cell:?} {px:?}");
+                }
+            }
+            if g.levels[2] > 1.0 && g.levels[3] > 1.0 {
+                let rows = level_rows(&view, g.levels[2]);
+                let max = levels_max_scroll(rows.len(), g.levels[3]);
+                for index in 0..rows.len() {
+                    let on_top = level_row_inside(index, 0.0, g.levels[3]);
+                    let on_end = level_row_inside(index, max, g.levels[3]);
+                    if !on_top && !on_end {
+                        continue;
+                    }
+                    let scroll = if on_top { 0.0 } else { max };
+                    let y = g.levels[1] + index as f32 * STATUS_LINE - scroll;
+                    let row = [g.levels[0], y, g.levels[2], STATUS_LINE];
+                    assert!(super::fully_inside(row, g.levels), "row {index} leaves the band {row:?} {px:?}");
+                }
+                if rows.len() as f32 * STATUS_LINE > g.levels[3] + 1.0 {
+                    assert!(max > 0.5, "a long list scrolls {px:?}");
+                    let last = rows.len() - 1;
+                    assert!(level_row_inside(last, max, g.levels[3]), "the last row clears the band {px:?}");
+                }
+            }
+        }
     }
 }

@@ -62,6 +62,8 @@ pub enum Wid {
     Map,
     Gear(u8),
     Status,
+    /// Job levels and crafts, under the grid or under the stats.
+    Levels,
     Bag(u8),
     Sort,
     /// The game's sort of the open bag (c2s 0x03A).
@@ -1263,6 +1265,9 @@ fn gear_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
         push(out, Wid::Gear(slot as u8), r);
     }
     push(out, Wid::Status, g.status);
+    if g.levels[3] > 4.0 {
+        push(out, Wid::Levels, g.levels);
+    }
 }
 
 fn party_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
