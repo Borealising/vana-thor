@@ -8520,9 +8520,10 @@ impl Model {
         self.hits.push((area, Kind::Status));
     }
 
-    /// Job levels and crafts in `area`. Rows that do not fit scroll; a row that is not fully inside is not drawn.
+    /// Job levels and crafts in `area`. Rows that do not fit scroll. A row that overlaps the
+    /// band is drawn; the clip cuts whatever hangs out, so a short band does not go blank mid-scroll.
     fn draw_levels(&mut self, gu: &mut GameUi, w: &super::World, area: [f32; 4]) {
-        if area[2] < 8.0 || area[3] < thor_logic::STATUS_LINE * 0.5 {
+        if area[2] < 8.0 || area[3] < thor_logic::STATUS_LINE {
             self.levels_max = 0.0;
             self.levels_scroll = 0.0;
             return;
@@ -8535,7 +8536,7 @@ impl Model {
         let room = (area[2] - 8.0).max(1.0);
         gu.parts().0.set_clip(Some(area));
         for (i, row) in rows.iter().enumerate() {
-            if !thor_logic::level_row_inside(i, scroll, area[3]) {
+            if !thor_logic::level_row_overlaps(i, scroll, area[3]) {
                 continue;
             }
             let y = area[1] + i as f32 * thor_logic::STATUS_LINE - scroll;
@@ -11867,13 +11868,13 @@ fn ellipsize(s: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
 /// s2c 0x01B unlock bits and stored levels, with the live main and sub from s2c 0x061.
 fn gear_level_view(w: &super::World) -> thor_logic::GearLevels {
     let jobs = w.job_info.map(|j| {
-        let (main, main_level, sub) = match w.stats.as_ref() {
-            Some(st) if st.main.0 != 0 => (st.main.0, st.main.1, st.sub.0),
-            _ => {
-                let lv = j.levels.get(j.main as usize).copied().unwrap_or(0);
-                (j.main, lv, j.sub)
-            }
-        };
+        let ((main, main_level), (sub, _)) = thor_logic::gear_job_marks(
+            j.main,
+            j.sub,
+            &j.levels,
+            w.stats.as_ref().map(|st| st.main),
+            w.stats.as_ref().map(|st| st.sub),
+        );
         thor_logic::JobSnap { flags: j.flags & !1, levels: j.levels, main, main_level, sub }
     });
     thor_logic::gear_levels(jobs, w.skill_base.as_ref().map(|s| s.as_slice()))

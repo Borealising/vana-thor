@@ -1070,8 +1070,9 @@ pub fn status_layout(area: [f32; 4], cols: u32) -> StatusLayout {
 /// Gear: the set name on its own row, a 4×4 of thumb-sized cells, stats beside or below.
 /// A stacked page gives the stats the height the lines need and scrolls the grid. The status
 /// block scrolls when the lines still do not fit, including beside the grid.
-/// Job and craft levels use the space under the grid. When the grid fills the width they sit
-/// under the stats instead. That band scrolls on its own and does not move the grid.
+/// Job and craft levels use the space under the grid when that band is at least one line tall.
+/// Otherwise, and when the grid fills the width, they sit under the stats. That band scrolls
+/// on its own and does not move the grid.
 pub struct GearLayout {
     pub name: [f32; 4],
     /// Slot rects at scroll 0. A short page scrolls; every cell stays `target` on a side.
@@ -1144,16 +1145,19 @@ pub fn gear_layout(layout: &ScreenLayout) -> GearLayout {
     GearLayout { name, cells, clip, max_scroll, status, stat_cols, levels, levels_under_grid }
 }
 
-/// Under the grid when the stats sit beside it. Under the stats when the grid fills the width.
-/// The grid's cells and the stats' top edge stay where they were.
+/// Under the grid when that spare band is at least one line tall. Otherwise the levels take a
+/// slice under the stats. The grid's cells and the stats' top edge stay where they were.
+/// Anything shorter than one line is an empty band, so focus never stops on a blank strip.
 fn gear_levels_area(clip: [f32; 4], grid_h: f32, mut status: [f32; 4]) -> ([f32; 4], [f32; 4], bool) {
     let beside = status[0] > clip[0] + 1.0;
     if beside {
         let top = clip[1] + grid_h;
         let bottom = clip[1] + clip[3];
         let h = (bottom - top).max(0.0);
-        let levels = [clip[0], top.min(bottom), clip[2], h];
-        return (status, levels, true);
+        if h >= STATUS_LINE {
+            let levels = [clip[0], top.min(bottom), clip[2], h];
+            return (status, levels, true);
+        }
     }
     let line = STATUS_LINE;
     let min_status = line * 4.0;
@@ -1162,7 +1166,9 @@ fn gear_levels_area(clip: [f32; 4], grid_h: f32, mut status: [f32; 4]) -> ([f32;
         (status[3] * 0.4).max(line * 4.0).min(status[3] - min_status)
     } else {
         let keep = (line * 2.0).min(status[3]);
-        (status[3] - keep).max(0.0)
+        let spare = (status[3] - keep).max(0.0);
+        // Two lines at most, and about 40% of the column, so HP/MP/TP stay on screen.
+        spare.min(min_levels).min(status[3] * 0.4)
     };
     // A sliver is not a list. Leave the stats pane as it was.
     if take < line {
@@ -1361,6 +1367,32 @@ pub fn levels_max_scroll(rows: usize, area_h: f32) -> f32 {
 pub fn level_row_inside(index: usize, scroll: f32, area_h: f32) -> bool {
     let y = index as f32 * STATUS_LINE - scroll;
     y >= -0.4 && y + STATUS_LINE <= area_h + 0.4
+}
+
+/// True when row `index` overlaps the band. The clip cuts a row that is only partly inside,
+/// so a short band still draws while it scrolls.
+pub fn level_row_overlaps(index: usize, scroll: f32, area_h: f32) -> bool {
+    let y = index as f32 * STATUS_LINE - scroll;
+    y + STATUS_LINE > 0.0 && y < area_h
+}
+
+/// Main and sub the levels list highlights. Live stats (s2c 0x061) win once they name a main
+/// job. Until then the jobs packet (s2c 0x01B) supplies both, so the highlight can update first.
+pub fn gear_job_marks(
+    job_main: u8,
+    job_sub: u8,
+    levels: &[u8],
+    stats_main: Option<(u8, u8)>,
+    stats_sub: Option<(u8, u8)>,
+) -> ((u8, u8), (u8, u8)) {
+    match (stats_main, stats_sub) {
+        (Some(main), Some(sub)) if main.0 != 0 => (main, sub),
+        _ => {
+            let lv = levels.get(job_main as usize).copied().unwrap_or(0);
+            let sub_lv = levels.get(job_sub as usize).copied().unwrap_or(0);
+            ((job_main, lv), (job_sub, sub_lv))
+        }
+    }
 }
 
 /// Mixed into the Gear frame hash. A job level, the main or sub, or a craft slot changes it.
@@ -5022,13 +5054,18 @@ mod tests {
 
     #[test]
     fn gear_levels_fit_landscape_portrait_and_narrow() {
-        // Landscape (levels under the grid), a portrait panel whose grid fills the width,
-        // and a short narrow panel. A wide portrait keeps the levels under the grid.
+        // Landscape and a wide portrait keep the levels under the grid. A narrow page, and a
+        // landscape whose spare under the grid is shorter than one line, puts them under the stats.
+        // Every screen here has room for a line. 800×480 at density 3 does not: the stacked page
+        // cannot hold a gear row, two stat lines and a levels line, so that band stays empty.
         let shapes = [
             ([1240u32, 1080], 2.0_f32, true),
+            ([1240, 1080], 2.5, true),
             ([1080, 1240], 2.0, true),
+            ([1080, 1920], 3.0, true),
             ([720, 1280], 2.5, false),
-            ([800, 480], 3.0, false),
+            ([800, 480], 2.0, false),
+            ([800, 480], 2.5, false),
         ];
         let view = gear_levels(Some(sample_jobs()), Some(&sample_skills()));
         for (px, density, under) in shapes {
@@ -5037,52 +5074,105 @@ mod tests {
             let page = page_for(&layout, 1, bar.occlude);
             let g = gear_layout(&page);
             assert_eq!(g.levels_under_grid, under, "{px:?} d={density}");
+            assert!(g.levels[3] >= STATUS_LINE, "levels hold a line {:?} {px:?} d={density}", g.levels);
             assert!(super::fully_inside(g.name, page.body), "name {px:?}");
             assert!(super::fully_inside(g.status, page.body), "stats {px:?}");
-            if g.levels[3] > 1.0 {
-                assert!(
-                    super::fully_inside(g.levels, page.body),
-                    "levels {:?} outside {:?} {px:?}",
-                    g.levels,
-                    page.body
-                );
-                assert!(g.levels[1] + g.levels[3] <= bar.pill[1] + 0.6, "levels meet the pill {px:?}");
-                assert!(!overlaps(g.levels, g.status), "levels cover the stats {px:?}");
-            }
+            assert!(super::fully_inside(g.levels, page.body), "levels {:?} outside {:?} {px:?}", g.levels, page.body);
+            assert!(g.levels[1] + g.levels[3] <= bar.pill[1] + 0.6, "levels meet the pill {px:?}");
+            assert!(!overlaps(g.levels, g.status), "levels cover the stats {px:?}");
             if under {
                 assert!((g.status[0] - (g.clip[0] + g.clip[2] + 6.0)).abs() < 0.6, "stats column stays put {px:?}");
                 let grid_bottom = g.clip[1] + layout.target * 4.0;
                 assert!((g.levels[1] - grid_bottom).abs() < 0.6, "levels start under the grid {px:?}");
-            } else if g.levels[3] > 1.0 {
+            } else {
                 assert!((g.levels[1] - (g.status[1] + g.status[3])).abs() < 0.6, "levels start under the stats {px:?}");
-                assert!(g.status[3] > STATUS_LINE, "stats keep a line {px:?}");
+                assert!(g.status[3] + 0.6 >= STATUS_LINE * 2.0, "stats keep two lines {px:?}");
+                assert!(g.levels[3] <= g.status[3] + 0.6, "levels do not swallow the stats {px:?}");
             }
             for (_, cell) in g.visible(0.0) {
                 assert!(super::fully_inside(cell, g.clip), "cell leaves the grid {cell:?}");
-                if g.levels[3] > 1.0 {
-                    assert!(!overlaps(cell, g.levels), "cell covers levels {cell:?} {px:?}");
-                }
+                assert!(!overlaps(cell, g.levels), "cell covers levels {cell:?} {px:?}");
             }
-            if g.levels[2] > 1.0 && g.levels[3] > 1.0 {
-                let rows = level_rows(&view, g.levels[2]);
-                let max = levels_max_scroll(rows.len(), g.levels[3]);
-                for index in 0..rows.len() {
-                    let on_top = level_row_inside(index, 0.0, g.levels[3]);
-                    let on_end = level_row_inside(index, max, g.levels[3]);
-                    if !on_top && !on_end {
-                        continue;
-                    }
-                    let scroll = if on_top { 0.0 } else { max };
-                    let y = g.levels[1] + index as f32 * STATUS_LINE - scroll;
-                    let row = [g.levels[0], y, g.levels[2], STATUS_LINE];
-                    assert!(super::fully_inside(row, g.levels), "row {index} leaves the band {row:?} {px:?}");
+            let rows = level_rows(&view, g.levels[2]);
+            let max = levels_max_scroll(rows.len(), g.levels[3]);
+            for index in 0..rows.len() {
+                let on_top = level_row_inside(index, 0.0, g.levels[3]);
+                let on_end = level_row_inside(index, max, g.levels[3]);
+                if !on_top && !on_end {
+                    continue;
                 }
-                if rows.len() as f32 * STATUS_LINE > g.levels[3] + 1.0 {
-                    assert!(max > 0.5, "a long list scrolls {px:?}");
-                    let last = rows.len() - 1;
-                    assert!(level_row_inside(last, max, g.levels[3]), "the last row clears the band {px:?}");
-                }
+                let scroll = if on_top { 0.0 } else { max };
+                let y = g.levels[1] + index as f32 * STATUS_LINE - scroll;
+                let row = [g.levels[0], y, g.levels[2], STATUS_LINE];
+                assert!(super::fully_inside(row, g.levels), "row {index} leaves the band {row:?} {px:?}");
+            }
+            if rows.len() as f32 * STATUS_LINE > g.levels[3] + 1.0 {
+                assert!(max > 0.5, "a long list scrolls {px:?}");
+                let last = rows.len() - 1;
+                assert!(level_row_inside(last, max, g.levels[3]), "the last row clears the band {px:?}");
             }
         }
+    }
+
+    #[test]
+    fn gear_levels_short_column_keeps_the_bars() {
+        // Just under four stat lines plus two level lines, the old split gave the levels most of
+        // the column. The stats keep the taller share, and the levels stay within two lines and
+        // about 40% of the column.
+        let clip = [0.0, 0.0, 80.0, 40.0];
+        let (status, levels, under) = gear_levels_area(clip, 40.0, [0.0, 100.0, 200.0, 95.0]);
+        assert!(!under);
+        assert!(levels[3] <= STATUS_LINE * 2.0 + 0.01, "levels stay within two lines {}", levels[3]);
+        assert!(levels[3] <= 95.0 * 0.4 + 0.01, "levels stay within about 40% {}", levels[3]);
+        assert!(status[3] > levels[3], "the stats pane stays taller {} vs {}", status[3], levels[3]);
+        assert!((status[3] + levels[3] - 95.0).abs() < 0.01, "the split uses the column");
+        let (wide, band, _) = gear_levels_area(clip, 40.0, [0.0, 100.0, 200.0, 96.0]);
+        assert!((wide[3] - STATUS_LINE * 4.0).abs() < 0.6, "four stat lines at the boundary {wide:?}");
+        assert!((band[3] - STATUS_LINE * 2.0).abs() < 0.6, "two level lines at the boundary {band:?}");
+        let (kept, none, _) = gear_levels_area(clip, 40.0, [0.0, 100.0, 200.0, 40.0]);
+        assert_eq!(none[3], 0.0, "a sliver is not a band");
+        assert!((kept[3] - 40.0).abs() < 0.01, "the stats pane is left whole");
+
+        // Beside the grid, with nothing under it: the levels come out of the stats column.
+        let beside_clip = [0.0, 16.0, 140.0, 137.2];
+        let (stats, band, under_grid) = gear_levels_area(beside_clip, 140.0, [146.0, 16.0, 172.0, 137.2]);
+        assert!(!under_grid, "no room under the grid");
+        assert!(band[3] >= STATUS_LINE, "the stats column still yields a line {}", band[3]);
+        assert!(stats[3] + 0.6 >= STATUS_LINE * 4.0, "four stat lines stay {stats:?}");
+        assert!((band[1] - (stats[1] + stats[3])).abs() < 0.6, "levels sit under the stats");
+        // A spare under the grid that is shorter than one line is not a focus stop.
+        let sliver = [0.0, 16.0, 140.0, 146.0];
+        let (_, thin, under_sliver) = gear_levels_area(sliver, 140.0, [146.0, 16.0, 172.0, 146.0]);
+        assert!(!under_sliver);
+        assert!(thin[3] >= STATUS_LINE, "the sliver is not the band {}", thin[3]);
+    }
+
+    #[test]
+    fn gear_levels_short_band_draws_through_a_one_pixel_scroll() {
+        for h in [STATUS_LINE, 20.2, 31.0] {
+            assert!(level_row_overlaps(0, 0.0, h), "{h}");
+            assert!((0..4).any(|i| level_row_overlaps(i, 1.0, h)), "scroll 1 still draws a row at {h}");
+        }
+        // Fully inside is empty here. Overlap is not, which is what the clip draws.
+        assert!(!level_row_inside(0, 0.0, 12.2) && !level_row_inside(1, 0.0, 12.2));
+        assert!(level_row_overlaps(0, 0.0, 12.2));
+        assert!(!level_row_inside(0, 1.0, 20.2) && !level_row_inside(1, 1.0, 20.2));
+        assert!(level_row_overlaps(0, 1.0, 20.2));
+    }
+
+    #[test]
+    fn gear_levels_job_marks_follow_the_jobs_packet_before_stats() {
+        let jobs = sample_jobs();
+        let skills = sample_skills();
+        let stored = gear_job_marks(jobs.main, jobs.sub, &jobs.levels, None, None);
+        assert_eq!(stored, ((1, 75), (2, 1)), "the stored main level until 0x061");
+        let base = gear_levels_stamp(Some((jobs.flags, jobs.levels)), Some(stored), Some(&skills));
+        let other = gear_job_marks(3, 5, &jobs.levels, None, None);
+        let moved = gear_levels_stamp(Some((jobs.flags, jobs.levels)), Some(other), Some(&skills));
+        assert_ne!(base, moved, "main and sub from 0x01B redraw before 0x061");
+        let unnamed = gear_job_marks(jobs.main, jobs.sub, &jobs.levels, Some((0, 9)), Some((5, 1)));
+        assert_eq!(unnamed.0.0, jobs.main, "a zero main job is not live yet");
+        let live = gear_job_marks(3, 5, &jobs.levels, Some((1, 18)), Some((2, 1)));
+        assert_eq!(live, ((1, 18), (2, 1)), "s2c 0x061 wins once it names a main job");
     }
 }

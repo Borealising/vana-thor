@@ -909,12 +909,23 @@ fn hash_gear(mut h: u64, w: &super::World) -> u64 {
             h = mix(h, *v as u64 ^ i as u64);
         }
     }
-    // Job levels (s2c 0x01B and the live main/sub from s2c 0x061) and craft slots 48..57 (s2c 0x062).
+    // Job levels (s2c 0x01B), the highlight (live main/sub, or the jobs packet until 0x061 names
+    // one) and craft slots 48..57 (s2c 0x062). The same choice as gear_level_view.
+    let main_sub = match w.job_info {
+        Some(j) => Some(super::thor_logic::gear_job_marks(
+            j.main,
+            j.sub,
+            &j.levels,
+            w.stats.as_ref().map(|s| s.main),
+            w.stats.as_ref().map(|s| s.sub),
+        )),
+        None => w.stats.as_ref().map(|s| (s.main, s.sub)),
+    };
     h = mix(
         h,
         super::thor_logic::gear_levels_stamp(
             w.job_info.map(|j| (j.flags, j.levels)),
-            w.stats.as_ref().map(|s| (s.main, s.sub)),
+            main_sub,
             w.skill_base.as_ref().map(|b| b.as_slice()),
         ),
     );

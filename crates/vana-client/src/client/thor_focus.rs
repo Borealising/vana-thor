@@ -1197,7 +1197,7 @@ fn gear_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
         push(out, Wid::Gear(slot as u8), r);
     }
     push(out, Wid::Status, g.status);
-    if g.levels[3] > 4.0 {
+    if g.levels[3] >= thor_logic::STATUS_LINE {
         push(out, Wid::Levels, g.levels);
     }
 }
