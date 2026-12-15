@@ -4935,7 +4935,8 @@ impl Model {
         }
     }
 
-    /// Config `thor_bestiary_tab`. Turning it off while that page is showing goes back to the map.
+    /// Config `thor_bestiary_tab`. Turning it off while that page is showing goes back to the map
+    /// and closes a detail card, so the card cannot block Treasure or swallow Back from the map.
     fn note_bestiary_tab(&mut self, on: bool) {
         if self.bestiary_tab == on {
             return;
@@ -4945,6 +4946,8 @@ impl Model {
         if !on && self.tab == super::thor_logic::BESTIARY_TAB {
             self.tab = 0;
             self.scroll = 0.0;
+            self.beast_card = None;
+            self.beast_scroll = 0.0;
         }
     }
 
@@ -6279,11 +6282,21 @@ impl Model {
         self.hits.push((layout.body, Kind::Close));
         self.hits.push((geom.plate, Kind::List));
         gu.plain_frame(x, y, fw, fh);
+        // The title stays in the top band with the close control. The body scrolls under both.
         gu.parts().0.set_clip(Some(geom.plate));
+        for line in geom.lines.iter().take(geom.title_n) {
+            if line.y + 16.0 < y || line.y > y + fh {
+                continue;
+            }
+            gu.companion_text(&line.text, line.x, line.y, 0, WHITE);
+        }
+        gu.parts().0.set_clip(Some(geom.body_clip));
         let scroll = self.beast_scroll;
-        for line in &geom.lines {
+        let clip_top = geom.body_clip[1];
+        let clip_bot = geom.body_clip[1] + geom.body_clip[3];
+        for line in geom.lines.iter().skip(geom.title_n) {
             let ly = line.y - scroll;
-            if ly + 16.0 < y || ly > y + fh {
+            if ly + 16.0 < clip_top || ly > clip_bot {
                 continue;
             }
             gu.companion_text(&line.text, line.x, ly, 0, WHITE);
@@ -14962,6 +14975,25 @@ mod tests {
         m.beast_card = Some(super::BeastPick { zone: 101, name: "Hare".into() });
         assert!(!m.pad_back(), "pad Back stays on the companion");
         assert!(m.beast_card.is_none());
+    }
+
+    #[test]
+    fn hiding_the_bestiary_tab_drops_the_open_card() {
+        let mut m = Model::new();
+        m.tab = thor_logic::BESTIARY_TAB;
+        m.beast_card = Some(super::BeastPick { zone: 100, name: "Funguar".into() });
+        m.beast_scroll = 18.0;
+        assert!(m.pool_blocked(None), "an open card holds treasure auto-open");
+        assert!(m.loot_gate(None).item_card, "an open card hides the loot card");
+        m.note_bestiary_tab(false);
+        assert_eq!(m.tab, 0, "the page returns to the map");
+        assert!(m.beast_card.is_none(), "the card does not stay open on the map");
+        assert_eq!(m.beast_scroll, 0.0);
+        assert!(!m.bestiary_tab);
+        assert!(!m.pool_blocked(None), "treasure auto-open is free once the card is gone");
+        assert!(!m.loot_gate(None).item_card, "the loot card is not blocked by a hidden bestiary card");
+        assert!(!m.system_back(None), "Android Back reaches the game");
+        assert!(m.pad_back(), "pad B reaches the game");
     }
 
     #[test]

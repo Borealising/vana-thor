@@ -126,7 +126,8 @@ impl Book {
         self.note_seen(zone, name, "");
     }
 
-    /// Like [`Self::see`], and keeps `when` as the first-seen date when that date is still empty.
+    /// Like [`Self::see`], and keeps `when` as the first-seen date when that date is still empty
+    /// and this kind has not already been defeated.
     fn note_seen(&mut self, zone: u16, name: &str, when: &str) {
         let when = clean_date(when);
         let name = name.trim();
@@ -138,8 +139,10 @@ impl Book {
             if when.is_empty() {
                 return;
             }
+            // An older line already has a defeat and a blank seen date. Filling it now would
+            // put First seen after First defeated. The card shows "-" instead.
             if let Some(kind) = self.kinds.get_mut(at)
-                && kind.seen.is_empty()
+                && seen_is_open(kind)
             {
                 kind.seen = when;
                 self.dirty = true;
@@ -175,6 +178,9 @@ impl Book {
         }
         let Some(kind) = self.find_mut(zone, name) else { return };
         let date = clean_date(date);
+        // Read this before the count moves. A new kind takes the defeat date as first seen.
+        // An older line that already has defeats keeps a blank seen date.
+        let open = seen_is_open(kind);
         kind.defeats = kind.defeats.saturating_add(1);
         if kind.first.is_empty() {
             kind.first = date.clone();
@@ -182,7 +188,7 @@ impl Book {
         if !date.is_empty() {
             kind.last = date.clone();
         }
-        if kind.seen.is_empty() {
+        if open {
             kind.seen = date;
         }
         self.dirty = true;
@@ -217,6 +223,11 @@ fn name_ok(name: &str) -> bool {
 
 fn clean_date(date: &str) -> String {
     date.chars().filter(|c| c.is_ascii_digit() || *c == '-').take(10).collect()
+}
+
+/// A first-seen date may be written only while the kind has none, and no defeat yet.
+fn seen_is_open(kind: &Kind) -> bool {
+    kind.seen.is_empty() && kind.first.is_empty() && kind.defeats == 0
 }
 
 /// `who` is `clean(world)-clean(name)`. Compared without building a new string.
@@ -782,11 +793,17 @@ pub struct CardLine {
 }
 
 /// The plate, in the same shape as the treasure item card. `drops` is an empty band under the
-/// text for a later job. `y` on a line and on `drops` is the unscrolled position.
+/// text for a later job. `y` on a line and on `drops` is the unscrolled position. The first
+/// `title_n` lines stay put, beside the close control. The rest, and `drops`, scroll inside
+/// `body_clip`.
 #[derive(Clone, Debug)]
 pub struct CardLayout {
     pub plate: [f32; 4],
     pub close: [f32; 4],
+    /// Leading `lines` that are the title. They do not scroll.
+    pub title_n: usize,
+    /// Scrolling body and drops. Its top is under the title and under the close control.
+    pub body_clip: [f32; 4],
     pub lines: Vec<CardLine>,
     pub drops: [f32; 4],
     pub content_h: f32,
@@ -832,14 +849,18 @@ pub fn card_layout(
     let n = wrapped_title.len() + wrapped_body.len();
     let plate = card_plate(body, target, n);
     let close = close_at(plate, target);
+    let title_n = wrapped_title.len();
     let mut out = Vec::new();
     let mut y = 4.0_f32;
     for text in &wrapped_title {
         out.push(CardLine { text: text.clone(), x: plate[0] + 8.0, y: plate[1] + y, width: title_w });
         y += TEXT_LINE;
     }
-    // Body text starts under the close control, and under a title that wrapped past it.
+    // The title and the close control stay in a fixed band. Body text starts under both.
     y = y.max(2.0 + close[3] + 4.0);
+    let body_top = plate[1] + y;
+    let body_h = (plate[1] + plate[3] - body_top).max(0.0);
+    let body_clip = [plate[0], body_top, plate[2], body_h];
     for text in &wrapped_body {
         out.push(CardLine { text: text.clone(), x: plate[0] + 8.0, y: plate[1] + y, width: body_w });
         y += TEXT_LINE;
@@ -848,7 +869,7 @@ pub fn card_layout(
     y += TEXT_LINE + 4.0;
     let content_h = y;
     let max_scroll = (content_h - plate[3]).max(0.0);
-    CardLayout { plate, close, lines: out, drops, content_h, max_scroll }
+    CardLayout { plate, close, title_n, body_clip, lines: out, drops, content_h, max_scroll }
 }
 
 #[cfg(test)]
@@ -907,6 +928,7 @@ mod tests {
         assert_eq!(loaded.defeats(100, "Wild Rabbit"), 1);
         assert!(loaded.seen(100, "Forest Hare"));
         assert_eq!(loaded.defeated_count(), 1);
+        assert_eq!(detail(&loaded, None, 100, "Wild Rabbit").unwrap().seen, "2026-01-02");
         assert!(!loaded.dirty);
         std::fs::write(&path, b"nope\nS\t100\tWild Rabbit\t1\t2026-01-02\n").unwrap();
         let bad = load_at(&path);
@@ -1032,6 +1054,7 @@ mod tests {
         assert!(hare.seen.is_empty());
         let mut book = old;
         book.defeat(100, "Wild Rabbit", "2026-03-01");
+        book.note_seen(100, "Wild Rabbit", "2026-12-14");
         book.note_seen(100, "Forest Hare", "2026-02-11");
         assert!(save_at(&path, &book));
         let loaded = load_at(&path);
@@ -1039,6 +1062,8 @@ mod tests {
         assert_eq!(rabbit.defeats, 3);
         assert_eq!(rabbit.first, "2026-02-01");
         assert_eq!(rabbit.last, "2026-03-01");
+        assert!(rabbit.seen.is_empty(), "an older defeat does not gain a later first-seen date");
+        assert!(card_copy(&rabbit).lines.iter().any(|l| l == "First seen  -"));
         let hare = detail(&loaded, None, 100, "Forest Hare").unwrap();
         assert_eq!(hare.seen, "2026-02-11");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1102,5 +1127,69 @@ mod tests {
         }
         assert!(counts[2] >= counts[0], "narrow {} landscape {}", counts[2], counts[0]);
         assert!(counts[1] >= counts[0], "portrait {} landscape {}", counts[1], counts[0]);
+    }
+
+    #[test]
+    fn scrolled_body_stays_under_the_close_control() {
+        let title = "Forest Funguar of the Very Long Notorious Name";
+        let lines = vec![
+            format!("Family  {}", "Funguar ".repeat(12)),
+            format!("Zone  {}", "West Ronfaure ".repeat(24)),
+            "Level  4-6, 8-10, 12-14, 20-22".into(),
+            "NM".into(),
+            "Defeated  12".into(),
+            "First defeated  2026-01-02".into(),
+            "Last defeated  2026-12-14".into(),
+            "First seen  2026-01-01".into(),
+        ];
+        let screens = [([1920u32, 1080], "landscape"), ([1080, 1920], "portrait"), ([800, 480], "narrow")];
+        for (px, name) in screens {
+            let layout = super::super::thor_logic::screen_layout(px, 2.5);
+            let body =
+                [layout.body[0], layout.body[1], layout.body[2], (layout.body[3] - layout.target).max(layout.target)];
+            let mut measure = |s: &str| s.chars().count() as f32 * 8.0;
+            let geom = card_layout(body, layout.target, title, &lines, &mut measure);
+            let plate = geom.plate;
+            let close = geom.close;
+            let clip = geom.body_clip;
+            assert!(clip[1] + 0.6 >= close[1] + close[3], "{name} body covers the close control");
+            assert!(clip[0] + 0.6 >= plate[0] && clip[1] + 0.6 >= plate[1], "{name} clip origin");
+            assert!(clip[0] + clip[2] <= plate[0] + plate[2] + 0.6, "{name} clip right");
+            assert!(clip[1] + clip[3] <= plate[1] + plate[3] + 0.6, "{name} clip bottom");
+            assert!(geom.drops[1] + 0.6 >= clip[1], "{name} drops sit in the scrolling band");
+            if let Some(last) = geom.lines.iter().take(geom.title_n).map(|line| line.y + 16.0).reduce(f32::max) {
+                assert!(clip[1] + 0.6 >= last, "{name} body covers the title");
+            }
+            let meets = |a: [f32; 4], b: [f32; 4]| {
+                a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+            };
+            for line in geom.lines.iter().take(geom.title_n) {
+                let box_ = [line.x, line.y, line.width, 16.0];
+                assert!(!meets(box_, close), "{name} title covers the close control: {}", line.text);
+            }
+            let mut bare_hit = false;
+            for line in geom.lines.iter().skip(geom.title_n) {
+                assert!(line.y + 0.6 >= clip[1], "{name} body line starts above the clip: {}", line.text);
+                // A scroll that sets this line one unit into the close control, when the card can scroll that far.
+                let into = (line.y - (close[1] + close[3] - 1.0)).clamp(0.0, geom.max_scroll);
+                for scroll in [0.0, into, geom.max_scroll] {
+                    let ly = line.y - scroll;
+                    let bare = [line.x, ly, line.width, 16.0];
+                    if meets(bare, close) {
+                        bare_hit = true;
+                    }
+                    let top = ly.max(clip[1]);
+                    let bot = (ly + 16.0).min(clip[1] + clip[3]);
+                    if bot > top + 0.5 {
+                        let drawn = [line.x, top, line.width, bot - top];
+                        assert!(!meets(drawn, close), "{name} scroll {scroll} {:?}", line.text);
+                    }
+                }
+            }
+            if name == "narrow" {
+                assert!(geom.max_scroll > 4.0, "narrow card scrolls: {}", geom.max_scroll);
+                assert!(bare_hit, "narrow scroll never reaches the close control");
+            }
+        }
     }
 }
