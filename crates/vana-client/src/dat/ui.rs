@@ -130,6 +130,9 @@ impl BakedCell {
 pub struct BakedSprite {
     /// The cells' bounds, in sprite pixels.
     pub size: [f32; 2],
+    /// The bounds' top-left from the sprite's origin, the point the game draws it from: FUN_1011ff00 (30261204_0)
+    /// puts each corner at origin + corner x scale. `BakedCell::corners` count from the bounds' top-left instead.
+    pub origin: [f32; 2],
     pub cells: Vec<BakedCell>,
 }
 
@@ -152,7 +155,11 @@ impl Sprite {
         let ys = self.cells.iter().flat_map(|c| c.corners.iter().map(|p| p[1]));
         let (x0, x1, y0, y1) = (xs.clone().min()?, xs.max()?, ys.clone().min()?, ys.max()?);
         let cells = self.cells.iter().filter_map(|c| bake_cell(c, images.get(&c.texture)?, [x0, y0])).collect();
-        Some(BakedSprite { size: [(x1 - x0).max(1) as f32, (y1 - y0).max(1) as f32], cells })
+        Some(BakedSprite {
+            size: [(x1 - x0).max(1) as f32, (y1 - y0).max(1) as f32],
+            origin: [x0 as f32, y0 as f32],
+            cells,
+        })
     }
 }
 
@@ -613,6 +620,7 @@ mod tests {
         let img = UiImage { width: 2, height: 1, rgba: vec![255; 8] };
         let s = Sprite { cells: vec![c] }.bake(&HashMap::from([("t".to_string(), img)])).unwrap();
         assert_eq!(s.size, [16.0, 16.0]);
+        assert_eq!(s.origin, [0.0, -2.0]);
         assert_eq!(s.cells[0].corners, [[0.0, 7.0], [9.0, 0.0], [7.0, 16.0], [16.0, 9.0]]);
     }
 
@@ -623,8 +631,8 @@ mod tests {
         assert_eq!(c.darken_rgba(), [0, 0, 0, 255, 0, 0, 0, 38]);
     }
 
-    /// keytops3 516, the map's home point marker: one turned cell, drawn whole (not a strip). Needs the installed
-    /// game; skipped without it.
+    /// keytops3 516, the map's home point marker: one turned cell, drawn whole (not a strip), and its bounds from its
+    /// origin; 525 (the up arrow) is not square. Needs the installed game; skipped without it.
     #[test]
     fn home_point_marker_bakes_whole() {
         let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };
@@ -633,11 +641,15 @@ mod tests {
         for &c in companions(LOBBY_US) {
             ui.absorb(UiFile::parse(&index.read(c).unwrap()).unwrap(), true);
         }
-        let s = ui.lib("menu    keytops3").unwrap().sprites[516].bake(&ui.images).unwrap();
-        assert_eq!(s.size, [16.0, 16.0]);
+        let lib = ui.lib("menu    keytops3").unwrap();
+        let s = lib.sprites[516].bake(&ui.images).unwrap();
+        assert_eq!((s.size, s.origin), ([16.0, 16.0], [0.0, -2.0]));
         assert_eq!(s.cells.len(), 1);
+        // The map's up arrow: two turned cells over one 8 x 14 rectangle, 4 right of the origin and 1 above it.
+        let up = lib.sprites[525].bake(&ui.images).unwrap();
+        assert_eq!((up.size, up.origin, up.cells.len()), ([8.0, 14.0], [4.0, -1.0], 2));
         let c = &s.cells[0];
-        let shown = c.rgba.chunks_exact(4).filter(|p| p[3] > 0).count();
+        let shown = c.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
         assert!(shown * 4 > (c.size[0] * c.size[1]) as usize, "{shown} of {:?}", c.size);
     }
 

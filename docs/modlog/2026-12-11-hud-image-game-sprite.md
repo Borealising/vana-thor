@@ -30,3 +30,12 @@ Nothing of retail's is claimed: the game has no mods.
 - `index` without `game` raises ("index needs game"), in `hud.image` and in `hud.set` on any element: `hud.set` with
   `index` alone would otherwise change nothing and say nothing. `game` without `index` raises too.
 - The errors are tested (`hud_image_names_its_picture_one_way`), and the bake (`bake_*`).
+- `hud.sprite_info(game, index)` gives a game sprite's size and its bounds' top-left from its origin
+  (`BakedSprite::origin`), the point the game draws it from (FUN_1011ff00 in 30261204_0 puts each corner at origin +
+  corner x scale). The bake counts corners from the bounds' top-left, so without it a mod could neither keep a
+  sprite's shape when scaling it (keytops3 525 and 526, the map's up and down arrows, are 8 x 14) nor draw it with its
+  origin on a point, as the game draws it: 516 reaches 2 pixels above its origin, 523 3, 525 and 526 1. Not checked
+  against `map::draw_mark`, which centres a marker by cell 0's first and last corners (`GameUi::cell_bounds`): for a
+  turned cell (516, 525, 526) that pair is a diagonal, so its placement of those differs; whether retail's does was not
+  read (its FUN_101ee7b0 citation is from a build before 30261102_0). Tested with the game's files
+  (`hud_sprite_info_reads_the_game`, which also runs hud.md's example; skipped where the game is not installed).

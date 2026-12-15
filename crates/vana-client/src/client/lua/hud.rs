@@ -947,6 +947,21 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
             }
         })?,
     )?;
+    // Ours (not retail): a game sprite's size and where its bounds sit from its origin, for drawing it with its origin
+    // on a point as the game does (FUN_1011ff00) and keeping its shape when scaled.
+    t.set(
+        "sprite_info",
+        lua.create_function(|lua, (lib, index): (String, i64)| {
+            let gu = super::api::gu(lua)?;
+            let Some(s) = usize::try_from(index).ok().and_then(|i| gu.hud_sprite(&lib, i)) else { return Ok(None) };
+            let out = lua.create_table()?;
+            out.set("w", s.baked.size[0])?;
+            out.set("h", s.baked.size[1])?;
+            out.set("x", s.baked.origin[0])?;
+            out.set("y", s.baked.origin[1])?;
+            Ok(Some(out))
+        })?,
+    )?;
     g.set("hud", t)?;
     Ok(())
 }

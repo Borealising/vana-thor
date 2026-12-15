@@ -541,6 +541,12 @@ function hud.screen() end
 ---@return {x: number, y: number, w: number, h: number}?
 function hud.bounds(id) end
 
+--- A game sprite's size in sprite pixels (w, h; the current window style's for 'menu    win00') and its top-left from its origin, the point the game draws it from (x, y); nil when the library has no such sprite. Only in the mod phase, as hud.image's game.
+---@param game string a sprite library's name, as hud.image takes it
+---@param index integer 
+---@return {w: number, h: number, x: number, y: number}?
+function hud.sprite_info(game, index) end
+
 --- The game's windows open now, by name (menu, items, magic, ability, map, config, status, shop, trade, event, choice...).
 ---@return string[]
 function ui.native.windows() end

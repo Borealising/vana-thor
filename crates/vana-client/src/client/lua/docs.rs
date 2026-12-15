@@ -375,6 +375,13 @@ pub const FUNCS: &[Func] = &[
         ret: "{x: number, y: number, w: number, h: number}?",
     },
     Func {
+        ns: "hud",
+        name: "sprite_info",
+        doc: "A game sprite's size in sprite pixels (w, h; the current window style's for 'menu    win00') and its top-left from its origin, the point the game draws it from (x, y); nil when the library has no such sprite. Only in the mod phase, as hud.image's game.",
+        params: &[("game", "string", "a sprite library's name, as hud.image takes it"), ("index", "integer", "")],
+        ret: "{w: number, h: number, x: number, y: number}?",
+    },
+    Func {
         ns: "ui.native",
         name: "windows",
         doc: "The game's windows open now, by name (menu, items, magic, ability, map, config, status, shop, trade, event, choice...).",

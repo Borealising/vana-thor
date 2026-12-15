@@ -38,6 +38,7 @@ end)
 | [`hud.opacity(window, opacity)`](#hudopacity) | Sets the opacity of one of your HUD windows. |
 | [`hud.screen()`](#hudscreen) | The game window's size in pixels, and the UI's scale. |
 | [`hud.bounds(id)`](#hudbounds) | Where an element was drawn last frame. |
+| [`hud.sprite_info(game, index)`](#hudsprite_info) | A game sprite's size, and where it sits from the point the game draws it from. |
 
 ## Places, sizes and layers
 
@@ -392,7 +393,7 @@ up front and switch `visible`. A `path` works anywhere.
 | `path` | `string` | (this or `game`) | The PNG's path inside the mod's folder, with `/` between folders, e.g. `"img/frame.png"`. It cannot leave the folder: no `..`, no leading `/`, no `:`. |
 | `game` | `string` | (this or `path`) | A sprite library of the game's menus by its name, the spaces inside it included, e.g. `"menu    keytops3"`. Trailing spaces (the game's files pad a name to 16 characters, `"menu    frames  "`) and letter case make no difference. Needs `index`. |
 | `index` | `integer` | (required with `game`) | The sprite's number in the library, from 0. |
-| `w` | `number` | the image's width | Its drawn width in window pixels. A game sprite left without one takes its width in the current window style. |
+| `w` | `number` | the image's width | Its drawn width in window pixels. A game sprite left without one takes its width in the current window style. To scale a game sprite and keep its shape, take its size from [`hud.sprite_info`](#hudsprite_info). |
 | `h` | `number` | the image's height | Its drawn height in window pixels, as `w`. |
 | `colour` | `{r, g, b, a}` | white | A tint the image's colours are multiplied by; `a` fades it. |
 
@@ -781,4 +782,44 @@ commands.register("measure", function()
   local b = hud.bounds("title")
   if b then hud.rect("underline", {x = b.x, y = b.y + b.h, w = b.w, h = 2, colour = {255, 255, 255}}) end
 end)
+```
+
+## `hud.sprite_info`
+
+```lua
+hud.sprite_info(game, index) -> table?
+```
+
+A game sprite's size, and where its top-left sits from its origin: the point the game draws the sprite from. Use it
+to scale a sprite and keep its shape, and to draw it as the game would with its origin on a given point. Many sprites
+are not centred on their origin: the home point crystal (`"menu    keytops3"` 516) reaches 2 pixels above its origin
+and 14 below it.
+
+The sprite is the one [`hud.image`](#hudimage) draws for the same `game` and `index`, so the sizes match. Like
+`hud.image`'s `game`, it can only be read in the mod phase, and it raises elsewhere.
+
+**Parameters**
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `game` | `string` | yes | A sprite library of the game's menus by its name, as `hud.image` takes it. |
+| `index` | `integer` | yes | The sprite's number in the library, from 0. |
+
+**Returns** `table` or `nil`: `w` and `h`, the sprite's size in its own pixels (for `"menu    win00"`, in the window
+style the windows use now), and `x` and `y`, its top-left from its origin in the same pixels (negative: above or left
+of the origin). `nil` when the library has no such sprite (a negative `index` included).
+
+**Errors**
+- Outside the mod phase: `the game's UI data is not available here (only in the mod phase)`.
+
+**Example**
+
+```lua
+-- The map's up arrow (8 x 14) at 1.5 times the game's size, drawn as the game draws it with its origin at (100, 80).
+local s = hud.sprite_info("menu    keytops3", 525)
+local k = 1.5
+hud.image("up", {
+  game = "menu    keytops3", index = 525,
+  x = 100 + s.x * k, y = 80 + s.y * k, w = s.w * k, h = s.h * k,
+})
 ```
