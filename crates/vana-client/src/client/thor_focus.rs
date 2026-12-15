@@ -86,6 +86,10 @@ pub enum Wid {
     ChatLine(u16),
     ChatReply,
     ChatJump,
+    /// One emote button. The index is into `thor_chat::EMOTES`.
+    Emote(u8),
+    /// The motion-only chip on the Emote channel.
+    EmoteMotion,
     /// One GM command button. The id matches `thor_page::press_gm`.
     Gm(u8),
     /// One Camps header button.
@@ -226,6 +230,11 @@ pub struct FocusIn {
     pub chat_jump: bool,
     pub chat_find: bool,
     pub chat_tab_scroll: f32,
+    /// The open channel. Emote is the one with the button grid.
+    pub chat_channel: u8,
+    pub chat_emote_scroll: f32,
+    /// Rows the log is shifted down so the oldest line clears the pill.
+    pub chat_clear: u16,
     /// The Camps page's lsb-bots note has a row of its own (it did not fit beside the level band).
     pub camp_note_row: bool,
     /// The GM tab is in the row. Tests that build a page with `..default()` keep it on.
@@ -295,6 +304,9 @@ impl Default for FocusIn {
             chat_jump: false,
             chat_find: false,
             chat_tab_scroll: 0.0,
+            chat_channel: 0,
+            chat_emote_scroll: 0.0,
+            chat_clear: 0,
             camp_note_row: false,
             gm_tab: true,
             time_tab: true,
@@ -1306,9 +1318,16 @@ fn chat_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
     } else {
         layout.body
     };
-    let chrome = super::thor_chat::chat_layout(layout, area, page.chat_reply, page.chat_jump);
+    let emotes = page.chat_channel == super::thor_chat::EMOTE;
+    let chrome = super::thor_chat::chat_layout(layout, area, page.chat_reply, page.chat_jump, emotes);
     for (id, r) in super::thor_chat::visible_tabs(&chrome, page.chat_tab_scroll) {
         push(out, Wid::ChatTab(id), r);
+    }
+    if chrome.motion[3] > 1.0 {
+        push(out, Wid::EmoteMotion, chrome.motion);
+    }
+    for (id, r) in super::thor_chat::visible_emotes(&chrome, page.chat_emote_scroll) {
+        push(out, Wid::Emote(id), r);
     }
     if chrome.find[3] > 1.0 {
         push(out, Wid::Search, chrome.find);
@@ -1318,7 +1337,8 @@ fn chat_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
     if n == 0 || chrome.log[3] < super::thor_chat::LINE {
         push(out, Wid::List, chrome.log);
     } else {
-        let mut y = chrome.log[1] + chrome.log[3] - n as f32 * super::thor_chat::LINE;
+        let shift = page.chat_clear as f32 * super::thor_chat::LINE;
+        let mut y = chrome.log[1] + chrome.log[3] - n as f32 * super::thor_chat::LINE + shift;
         if y < chrome.log[1] {
             y = chrome.log[1];
         }

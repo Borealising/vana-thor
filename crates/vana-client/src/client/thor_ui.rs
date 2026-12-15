@@ -201,9 +201,17 @@ enum Kind {
     /// One of the three swipe suggestions.
     Swipe(u8),
     ChatTab(u8),
+    /// The pill, off a label. A drag scrolls the labels.
+    ChatPill,
     ChatLine(u16),
     ChatReply,
     ChatJump,
+    /// One emote button. The index is into [`super::thor_chat::EMOTES`].
+    Emote(u8),
+    /// The "motion only" chip.
+    EmoteMotion,
+    /// The emote grid, off a button. A drag scrolls it.
+    EmoteGrid,
     /// Action row under a long-pressed chip.
     ChipEdit,
     ChipPinToggle,
@@ -1571,6 +1579,7 @@ impl Model {
         self.note_progress_tab(cfg.thor_progress_tab);
         self.note_treasure_tab(cfg.thor_treasure_tab);
         self.note_bestiary_tab(cfg.thor_bestiary_tab);
+        self.chat.set_battle_in_all(cfg.thor_battle_in_all);
         self.note_loot(cfg, w.as_deref());
         self.take_loot(cfg, w.as_deref_mut());
         self.note_server_menu(w.as_deref());
@@ -2160,7 +2169,10 @@ impl Model {
         if !moved && !self.long_sent {
             self.type_unmoved(pos, now, w, span, layout, screen, cfg);
         } else {
-            // A drag release is not a tap. The key must not stay highlighted.
+            // A drag on the channel pill stops on a label. A tap (not moved) leaves the scroll where it is.
+            if matches!(self.press, Some(Kind::ChatTab(_) | Kind::ChatPill)) {
+                self.chat.snap_tabs();
+            }
             self.press = None;
         }
     }
@@ -2731,7 +2743,8 @@ impl Model {
             Some(Kind::Tab(_)) if self.menu_open => {
                 self.menu_scroll = (self.menu_scroll - dy).clamp(0.0, self.menu_max);
             }
-            Some(Kind::ChatTab(_)) => self.chat.scroll_rail(dx, dy),
+            Some(Kind::ChatTab(_) | Kind::ChatPill) => self.chat.scroll_rail(dx, dy),
+            Some(Kind::Emote(_) | Kind::EmoteMotion | Kind::EmoteGrid) => self.chat.scroll_emotes(dy),
             Some(Kind::ChatLine(_) | Kind::List) if self.tab == super::thor_logic::CHAT_TAB => self.chat.drag(dy),
             _ => {}
         }
@@ -3651,6 +3664,20 @@ impl Model {
                 self.chat.jump();
                 self.hits_stale = true;
             }
+            Kind::ChatPill => {}
+            Kind::Emote(i) => {
+                let Some(world) = w.as_deref_mut() else { return };
+                let target = target_name(world);
+                let Some(line) = super::thor_chat::emote_command(i, target.as_deref(), self.chat.motion) else {
+                    return;
+                };
+                self.send_lines(Some(world), &[line], false);
+            }
+            Kind::EmoteMotion => {
+                self.chat.toggle_motion();
+                self.hits_stale = true;
+            }
+            Kind::EmoteGrid => {}
             Kind::Filter(i) => self.filters ^= 1 << i,
             Kind::MapTools => {
                 self.hits_stale = true;
@@ -4759,6 +4786,9 @@ impl Model {
             chat_jump: self.chat.follow.fresh > 0,
             chat_find: self.chat.find,
             chat_tab_scroll: self.chat.tab_scroll,
+            chat_channel: self.chat.tab,
+            chat_emote_scroll: self.chat.emote_scroll,
+            chat_clear: self.chat.clear_rows().min(u16::MAX as usize) as u16,
             camp_note_row: self.camp_note_row,
             gm_tab: self.gm_tab,
             time_tab: self.time_tab,
@@ -8803,8 +8833,10 @@ impl Model {
         };
         let mut chrome = self.chat_chrome(layout, body);
         self.chat.reveal_tab(&chrome);
-        self.chat.note_rail(chrome.rail, chrome.tab_max);
+        self.chat.note_chrome(&chrome);
         let Some(world) = w else {
+            self.paint_chat_rows(gu, &chrome);
+            self.paint_chat_emotes(gu, &chrome);
             self.paint_chat_chrome(gu, &chrome, &[0; super::thor_chat::N]);
             gu.companion_text("Chat is here once you are in game.", chrome.log[0] + 4.0, chrome.log[1] + 4.0, 0, WHITE);
             if self.chat.find {
@@ -8822,11 +8854,12 @@ impl Model {
         }
         chrome = self.chat_chrome(layout, body);
         self.chat.reveal_tab(&chrome);
-        self.chat.note_rail(chrome.rail, chrome.tab_max);
+        self.chat.note_chrome(&chrome);
         self.chat.set_visible(super::thor_chat::visible_rows(chrome.log[3]));
         let badges = self.chat.badges(world.chat.modes(), world.chat.start(), world.chat.len());
-        self.paint_chat_chrome(gu, &chrome, &badges);
         self.paint_chat_rows(gu, &chrome);
+        self.paint_chat_emotes(gu, &chrome);
+        self.paint_chat_chrome(gu, &chrome, &badges);
         if self.chat.find {
             self.keys_page(gu, Some(world), layout, super::thor_chat::find_keys(full, layout.target), true);
         }
@@ -8835,7 +8868,8 @@ impl Model {
     fn chat_chrome(&self, layout: &thor_logic::ScreenLayout, body: [f32; 4]) -> super::thor_chat::Chrome {
         let offer = self.chat.offer && self.chat.selected().is_some_and(|r| r.reply.is_some());
         let jump = self.chat.follow.fresh > 0;
-        super::thor_chat::chat_layout(layout, body, offer, jump)
+        let emotes = self.chat.tab == super::thor_chat::EMOTE;
+        super::thor_chat::chat_layout(layout, body, offer, jump, emotes)
     }
 
     fn paint_chat_chrome(
@@ -8844,11 +8878,34 @@ impl Model {
         chrome: &super::thor_chat::Chrome,
         badges: &[u32; super::thor_chat::N],
     ) {
+        paint_nav_shell(gu, chrome.pill);
+        self.hits.push((chrome.pill, Kind::ChatPill));
+        gu.parts().0.set_clip(Some(chrome.tab_clip));
         for (id, r) in super::thor_chat::visible_tabs(chrome, self.chat.tab_scroll) {
-            let ink = if self.chat.tab == id { YELLOW } else { WHITE };
-            let label = self.chat.label(id as usize, badges);
-            self.key_face(gu, r, &label, Kind::ChatTab(id), ink);
+            let on = self.chat.tab == id;
+            if on {
+                let inset = 3.0;
+                gu.rect(
+                    r[0] + inset,
+                    r[1] + inset,
+                    (r[2] - inset * 2.0).max(1.0),
+                    (r[3] - inset * 2.0).max(1.0),
+                    [GOLD[0], GOLD[1], GOLD[2], 0.38],
+                );
+            }
+            let ink = if on { YELLOW } else { WHITE };
+            let label = self.chat.label(id as usize);
+            let y = r[1] + (r[3] - 16.0) * 0.5;
+            let room = (r[2] - 10.0).max(1.0);
+            let tw = gu.text_width(&label);
+            let scale = if tw > room && tw > 1.0 { (room / tw).clamp(0.55, 1.0) } else { 1.0 };
+            gu.companion_text_scaled(&label, r[0] + r[2] * 0.5, y, 1, ink, scale);
+            self.hits.push((r, Kind::ChatTab(id)));
+            if let Some(n) = badges.get(id as usize).copied().and_then(super::thor_chat::badge_text) {
+                paint_chat_badge(gu, r, &n);
+            }
         }
+        gu.parts().0.set_clip(None);
         let find = if self.chat.query.is_empty() { "Find".to_string() } else { format!("Find: {}", self.chat.query) };
         let ink = if self.chat.find { YELLOW } else { WHITE };
         self.key_face(gu, chrome.find, &find, Kind::Search, ink);
@@ -8874,10 +8931,12 @@ impl Model {
             gu.parts().0.set_clip(None);
             return;
         }
-        let mut y = chrome.log[1] + chrome.log[3] - n as f32 * super::thor_chat::LINE;
+        let shift = self.chat.clear_rows() as f32 * super::thor_chat::LINE;
+        let mut y = chrome.log[1] + chrome.log[3] - n as f32 * super::thor_chat::LINE + shift;
         if y < chrome.log[1] {
             y = chrome.log[1];
         }
+        let clear_top = chrome.log[1] + chrome.under;
         for i in 0..n {
             let idx = first + i;
             let Some((text, colour)) = self.chat.row(idx).map(|row| (row.text.clone(), row.colour)) else {
@@ -8889,10 +8948,43 @@ impl Model {
                 gu.rect(rect[0], rect[1], rect[2], rect[3], [1.0, 0.92, 0.55, 0.22]);
             }
             gu.companion_text(&text, rect[0] + 4.0, rect[1], 0, colour);
-            if let Ok(id) = u16::try_from(idx) {
+            if let Ok(id) = u16::try_from(idx)
+                && rect[1] + rect[3] > clear_top
+                && rect[1] < chrome.log[1] + chrome.log[3]
+            {
                 self.hits.push((rect, Kind::ChatLine(id)));
             }
             y += super::thor_chat::LINE;
+        }
+        gu.parts().0.set_clip(None);
+    }
+
+    fn paint_chat_emotes(&mut self, gu: &mut GameUi, chrome: &super::thor_chat::Chrome) {
+        if chrome.motion[3] > 1.0 {
+            let on = self.chat.motion;
+            let ink = if on { YELLOW } else { WHITE };
+            self.key_face(gu, chrome.motion, "Motion only", Kind::EmoteMotion, ink);
+        }
+        if chrome.emote_clip[3] <= 1.0 {
+            return;
+        }
+        self.hits.push((chrome.emote_clip, Kind::EmoteGrid));
+        gu.parts().0.set_clip(Some(chrome.emote_clip));
+        for (id, r) in super::thor_chat::visible_emotes(chrome, self.chat.emote_scroll) {
+            let label = super::thor_chat::EMOTES.get(id as usize).map(|e| e.0).unwrap_or("");
+            let c = [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
+            let rad = r[2].min(r[3]) * 0.5;
+            disc(gu, c, rad, [0.10, 0.12, 0.18, 0.94]);
+            ring(gu, c, rad - 1.0, 1.4, GOLD);
+            if self.press == Some(Kind::Emote(id)) {
+                disc(gu, c, rad - 3.0, [1.0, 0.92, 0.55, 0.28]);
+            }
+            let room = (r[2] - 8.0).max(1.0);
+            let tw = gu.text_width(label);
+            let scale = if tw > room && tw > 1.0 { (room / tw).clamp(0.45, 1.0) } else { 1.0 };
+            let y = r[1] + (r[3] - 16.0 * scale) * 0.5;
+            gu.companion_text_scaled(label, c[0], y, 1, WHITE, scale);
+            self.hits.push((r, Kind::Emote(id)));
         }
         gu.parts().0.set_clip(None);
     }
@@ -11359,6 +11451,15 @@ fn paint_pill(gu: &mut GameUi, r: [f32; 4], rgba: [f32; 4]) {
 const NAVY: [f32; 4] = [22.0 / 255.0, 26.0 / 255.0, 44.0 / 255.0, 0.92];
 const GOLD: [f32; 4] = [0.78, 0.66, 0.38, 1.0];
 
+fn paint_chat_badge(gu: &mut GameUi, label: [f32; 4], text: &str) {
+    let d = 14.0_f32.min(label[3] * 0.62).max(10.0);
+    let cx = (label[0] + label[2] - d * 0.45).min(label[0] + label[2] - 1.0);
+    let cy = label[1] + d * 0.42;
+    disc(gu, [cx, cy], d * 0.5, [0.72, 0.22, 0.18, 1.0]);
+    let scale = if text.len() > 2 { 0.55 } else { 0.65 };
+    gu.companion_text_scaled(text, cx, cy - 7.0 * scale, 1, WHITE, scale);
+}
+
 fn paint_nav_shell(gu: &mut GameUi, r: [f32; 4]) {
     paint_pill(gu, [r[0] + 1.5, r[1] + 3.0, r[2], r[3]], [0.0, 0.0, 0.0, 0.35]);
     paint_pill(gu, r, NAVY);
@@ -11588,6 +11689,8 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::ChatLine(i) => 28 << 16 | i as u64,
         Wid::ChatReply => 29 << 16,
         Wid::ChatJump => 30 << 16,
+        Wid::Emote(i) => 69 << 16 | i as u64,
+        Wid::EmoteMotion => 70 << 16,
         Wid::Gm(i) => 36 << 16 | i as u64,
         Wid::Camp(i) => 37 << 16 | i as u64,
         Wid::Spot(i, a) => 38 << 16 | (i as u64) << 8 | a as u64,
@@ -11663,6 +11766,8 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::ChatLine(i) => Kind::ChatLine(i),
         Wid::ChatReply => Kind::ChatReply,
         Wid::ChatJump => Kind::ChatJump,
+        Wid::Emote(i) => Kind::Emote(i),
+        Wid::EmoteMotion => Kind::EmoteMotion,
         Wid::Prompt(i) => Kind::MenuPick(i),
         Wid::PromptBack => Kind::MenuBack,
         Wid::GmRow(i) => Kind::GmRow(i),
@@ -15087,7 +15192,7 @@ mod tests {
         let mut log_body = layout.body;
         let bar = thor_logic::nav_geom(&layout, &thor_logic::DEFAULT_NAV_PINS, 5, false, 4);
         log_body[3] = (bar.pill[1] - log_body[1]).max(layout.target).min(log_body[3]);
-        let chrome = crate::client::thor_chat::chat_layout(&layout, log_body, false, false);
+        let chrome = crate::client::thor_chat::chat_layout(&layout, log_body, false, false, false);
         let vis = crate::client::thor_chat::visible_rows(chrome.log[3]);
         let (mut log, _) = chat_log(vis + 10);
         let mut measure = |s: &str| s.chars().count() as f32 * 8.0;
@@ -15370,7 +15475,7 @@ mod tests {
         let mut m = Model::new();
         m.tab = thor_logic::CHAT_TAB;
         let layout = thor_logic::screen_layout([1920, 1080], 2.0);
-        let chrome = crate::client::thor_chat::chat_layout(&layout, layout.body, false, false);
+        let chrome = crate::client::thor_chat::chat_layout(&layout, layout.body, false, false, false);
         let vis = crate::client::thor_chat::visible_rows(chrome.log[3]);
         assert!(vis >= 4, "vis {vis}");
         let mut log = crate::client::combat::ChatLog::default();

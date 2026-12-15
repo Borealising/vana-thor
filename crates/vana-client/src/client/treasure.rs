@@ -156,9 +156,7 @@ fn line(w: &mut World, id: u16, actor: Option<u32>, target: u32, para0: i32, str
     match bt.system(id, &ctx) {
         Some(l) => {
             let colour = bt.colour_in(l.mode.unwrap_or(0), &w.game);
-            for t in l.lines.into_iter().filter(|t| !t.is_empty()) {
-                w.chat.push_colour(t, colour);
-            }
+            super::combat::push_system_lines(&mut w.chat, id, l.lines, colour, l.mode);
         }
         None => log::info!("treasure line {id:#x} has no text"),
     }

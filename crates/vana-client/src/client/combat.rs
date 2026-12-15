@@ -79,12 +79,44 @@ pub fn is_battle(mode: u16) -> bool {
     mode == BATTLE_MODE || mode & 0xff00 == BATTLE
 }
 
+/// Item and loot lines on the companion's Battle & Loot tab. The low byte is the 1f chat-mode byte.
+pub const LOOT: u16 = 0x200;
+
+/// A companion loot line. The game view still treats it as a line with no mode: these ids were printed that way.
+pub fn is_loot(mode: u16) -> bool {
+    mode & 0xff00 == LOOT
+}
+
+/// File 7031 (language slot 0x65) item and loot lines, with the 1f byte in that entry.
+/// A line is loot only when the id and that byte both match, so a different use of the id stays put.
+pub const LOOT_LINES: &[(u16, u8)] = &[
+    (0x0f, 0x7b), // refused: the item was lost
+    (0x10, 0x79), // You find X on Y
+    (0x11, 0x79), // X's lot for the Y
+    (0x12, 0x7f), // X obtains Y
+    (0x13, 0x7f), // gil found
+    (0x1f, 0x79), // requirements not met: the item was lost
+    (0x82, 0x79), // You cast lots
+    (0x83, 0x7f), // You obtain
+    (0xa4, 0x79), // X was lost
+    (0xa9, 0x79), // You obtained
+    (0xb3, 0x00), // Obtained key item (the entry has no 1f)
+    (0xcc, 0x79), // X lost Y
+    (0xcd, 0x79), // X obtained Y
+    (0xda, 0x79), // You find X in the Y
+];
+
+pub fn is_loot_message(id: u16, mode: u8) -> bool {
+    LOOT_LINES.contains(&(id, mode))
+}
+
 /// The mode a line was printed with (the log windows' masks test it); none for NO_MODE. An old save's battle line
-/// counts as a Battle Message (mode 80).
+/// counts as a Battle Message (mode 80). A loot line stays none here, so the game's own windows do not gain it.
 pub fn log_mode(mode: u16) -> Option<u8> {
     match mode {
         NO_MODE => None,
         BATTLE_MODE => Some(80),
+        m if is_loot(m) => None,
         m => Some(m as u8),
     }
 }
@@ -101,6 +133,11 @@ impl ChatLog {
     /// A battle message's line and its mode.
     pub fn push_battle(&mut self, s: String, colour: [u8; 4], mode: u8) {
         self.push_line(s, colour, false, false, BATTLE | mode as u16);
+    }
+
+    /// An item or loot line. `mode` is its 1f byte. The companion's Battle & Loot tab reads the high byte.
+    pub fn push_loot(&mut self, s: String, colour: [u8; 4], mode: u8) {
+        self.push_line(s, colour, false, false, LOOT | mode as u16);
     }
 
     /// A line printed with a mode but no timestamp (event text).
@@ -1171,6 +1208,26 @@ pub fn action_messages(a: &Action) -> Vec<(u16, u32, [i32; 5])> {
     out
 }
 
+/// A file 7031 line. Loot ids (see [`LOOT_LINES`]) are tagged so the companion can move them; every other
+/// line stays unmoded, which is how these prints were stored.
+pub(super) fn push_system_lines(
+    chat: &mut ChatLog,
+    id: u16,
+    lines: impl IntoIterator<Item = String>,
+    colour: [u8; 4],
+    mode: Option<u8>,
+) {
+    let byte = mode.unwrap_or(0);
+    let loot = is_loot_message(id, byte);
+    for l in lines.into_iter().filter(|l| !l.is_empty()) {
+        if loot {
+            chat.push_loot(l, colour, byte);
+        } else {
+            chat.push_colour(l, colour);
+        }
+    }
+}
+
 /// s2c 0x053 (LAB_100a06a0 -> FUN_100a0150): file 7031 text about ourselves, work[0..2] = para, para2; the
 /// mode comes from its 1f code (e.g. #7 the logout countdown, mode 0x88).
 pub(super) fn on_system_message(w: &mut World, id: u16, work: [i32; 2]) {
@@ -1180,9 +1237,7 @@ pub(super) fn on_system_message(w: &mut World, id: u16, work: [i32; 2]) {
     match bt.system(id, &ctx) {
         Some(line) => {
             let colour = bt.colour_in(line.mode.unwrap_or(0), &w.game);
-            for l in line.lines.into_iter().filter(|l| !l.is_empty()) {
-                w.chat.push_colour(l, colour);
-            }
+            push_system_lines(&mut w.chat, id, line.lines, colour, line.mode);
         }
         None => log::info!("system message {id} has no text"),
     }
@@ -1214,9 +1269,7 @@ pub(super) fn on_message_std(w: &mut World, id: u16, cas: u32, para: [i32; 4], s
     match bt.system(id, &ctx) {
         Some(line) => {
             let colour = bt.colour_in(line.mode.unwrap_or(0), &w.game);
-            for l in line.lines.into_iter().filter(|l| !l.is_empty()) {
-                w.chat.push_colour(l, colour);
-            }
+            push_system_lines(&mut w.chat, id, line.lines, colour, line.mode);
         }
         None => log::info!("standard message {id} has no text"),
     }
