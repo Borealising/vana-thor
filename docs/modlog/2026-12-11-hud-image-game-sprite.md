@@ -1,19 +1,32 @@
 ## hud.image: game sprites (ours, 2026-12-11)
 Nothing of retail's is claimed: the game has no mods.
 - `hud.image` (and `hud.set` on an image) takes a game sprite in place of a PNG: `game` (a sprite library of the
-  in-game menus by name, e.g. "menu    keytops3") with `index` (`hud::load_game`, `GameUi::sprite_rgba`). The pixels
+  in-game menus by name, e.g. "menu    keytops3") with `index` (`hud::load_game`, `GameUi::hud_sprite`). The cells
   come from the menu file the client has loaded from the player's game files, so a mod can draw the game's own art
-  (the map's point markers, say) without carrying a copy.
+  (the map's point markers, say) without carrying a copy. The window style's library ("menu    win00") is the style
+  file's (`GameUiData::style`), not the lobby's.
+- Drawn cell by cell in both UIs (`GameUi::hud_sprite_draw`, `modern::hudmods::game_sprite`), not as one picture:
+  `Sprite::bake` puts each cell's corner colours (0x80 = 1.0, alpha up to 1.5, clamped as the UI shader clamps) and
+  its blend into its texels: blend off and the opaque blend (0, 2, 2) as alpha 1 where the alpha test (GREATER 0)
+  passes. A tint and `hud.opacity` are then a plain multiply in both UIs, so a faded sprite fades the same in both.
+  Classic draws added and subtracted cells with the UI's own blend states; the modern UI adds with zero alpha under
+  egui's premultiplied blend (exact) and draws a subtracted cell as black at its luminance (`BakedCell::darken_rgba`:
+  egui has no reverse subtract; close over light backdrops, lighter over dark ones). In the 3789 sprites of the lobby
+  file and its companions, 1369 have a subtracted cell (202 in keytops3), 1792 an added one, 70 a turned one; no cell
+  colour is above 0x80 in RGB. keytops3 516 (the home point crystal) is one turned blend-off cell
+  (`home_point_marker_bakes_whole`).
+- Seen live in both UIs (keytops3 500..549, 516 at 1x / 4x / tinted, win00 0..9, a window at opacity 0.5): the two
+  match but for the subtracted cells' backdrop.
 - The name is taken with or without the trailing blanks the game's files pad it with to 16 bytes
   ("menu    frames  "), and in any case: `UiFile::lib` trims and lowercases it as `UiFile::menu` does, and the stored
   names are kept that way (`norm_name`; `lib_name_padded_to_16_bytes_is_found`).
-- The texture is keyed by library (trimmed, lower case), index and the pixels' hash (`hud::game_key`), shared by
-  every mod and every spelling of the name: a sprite whose cells use a window style's texture is other pixels after
-  `GameUi::set_style`, and the older texture goes stale as a changed PNG's does (`GameUi::image`;
-  `hud_game_sprite_key_has_its_pixels`).
+- Each cell's texture is keyed by library (trimmed, lower case, `lang_lib`'s renames), index, cell and the texels'
+  hash (`game_ui::hud_sprite_key`), shared by every mod and every spelling of the name. The baked sprite is cached
+  per window style (`GameUi::hud_sprite`); after `GameUi::set_style` it is baked again and the older textures go
+  stale as a changed PNG's do (`GameUi::image`; `hud_sprite_key_has_its_texels`). A sprite left without `w` / `h`
+  takes the current style's size on that axis.
 - It needs the game's UI data, which mods have from load on but only in the mod phase (`api::GuRef`, lent in
   `lua::frame`): in a filter, a packet hook or an input filter it raises, as `res.status_info` and `game.map` do.
 - `index` without `game` raises ("index needs game"), in `hud.image` and in `hud.set` on any element: `hud.set` with
   `index` alone would otherwise change nothing and say nothing. `game` without `index` raises too.
-- The errors are tested (`hud_image_names_its_picture_one_way`); a sprite drawn this way has not been seen in game
-  yet.
+- The errors are tested (`hud_image_names_its_picture_one_way`), and the bake (`bake_*`).

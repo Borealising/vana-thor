@@ -4,8 +4,8 @@
 //! the game UI's (lua/hud.rs), as the classic UI draws every element.
 
 use super::super::World;
-use super::super::game_ui::{GameUi, HudFace};
-use super::super::lua::hud::{Elem, Kind};
+use super::super::game_ui::{GameUi, HudFace, HudSprite};
+use super::super::lua::hud::{Elem, Kind, Picture};
 use super::{Modern, paint};
 use egui::{Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 
@@ -182,13 +182,20 @@ fn element(
             }
             r
         }
-        Kind::Image { key, img, w: iw, h: ih, tint } => {
-            let r = Rect::from_min_size(at, vec2(pt(*iw), pt(*ih)));
-            let t = m.texture(ctx, key, || {
-                Some(egui::ColorImage::from_rgba_unmultiplied([img.0 as usize, img.1 as usize], &img.2))
-            });
-            if let Some(t) = t {
-                painter.image(t, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), rgba(*tint));
+        Kind::Image { pic, w: iw, h: ih, sized, tint } => {
+            let (iw, ih, sprite) = super::super::lua::hud::image_size(pic, *iw, *ih, *sized, gu);
+            let r = Rect::from_min_size(at, vec2(pt(iw), pt(ih)));
+            match (pic, sprite) {
+                (Picture::Png { key, img }, _) => {
+                    let t = m.texture(ctx, key, || {
+                        Some(egui::ColorImage::from_rgba_unmultiplied([img.0 as usize, img.1 as usize], &img.2))
+                    });
+                    if let Some(t) = t {
+                        painter.image(t, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), rgba(*tint));
+                    }
+                }
+                (Picture::Game { .. }, Some(s)) => game_sprite(m, ctx, painter, &s, r, *tint),
+                (Picture::Game { .. }, None) => {}
             }
             r
         }
@@ -252,4 +259,36 @@ fn element(
             r
         }
     })
+}
+
+/// A game sprite over `r`, cell by cell as the game UI draws it (GameUi::hud_sprite_draw), in the order of its cells:
+/// added cells with no alpha under egui's premultiplied blend; subtracted ones as a black overlay of their luminance
+/// (egui has no reverse subtract).
+fn game_sprite(m: &Modern, ctx: &egui::Context, painter: &egui::Painter, s: &HudSprite, r: Rect, tint: [u8; 4]) {
+    use crate::dat::ui::CellBlend;
+    let (kx, ky) = (r.width() / s.baked.size[0], r.height() / s.baked.size[1]);
+    let a = tint[3] as f32 / 255.0;
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let [tr, tg, tb] = [0, 1, 2].map(|i| q(tint[i] as f32 / 255.0 * a));
+    for (c, key) in s.baked.cells.iter().zip(&s.keys) {
+        let (key, colour) = match c.blend {
+            CellBlend::Over => (key.clone(), Color32::from_rgba_premultiplied(tr, tg, tb, q(a))),
+            CellBlend::Add => (key.clone(), Color32::from_rgba_premultiplied(tr, tg, tb, 0)),
+            CellBlend::Subtract => (format!("{key} darken"), Color32::from_white_alpha(q(a))),
+        };
+        let Some(t) = m.texture(ctx, &key, || {
+            let px = if c.blend == CellBlend::Subtract { c.darken_rgba() } else { c.rgba.clone() };
+            Some(egui::ColorImage::from_rgba_unmultiplied([c.size[0] as usize, c.size[1] as usize], &px))
+        }) else {
+            continue;
+        };
+        let mut mesh = egui::Mesh::with_texture(t);
+        for (p, uv) in c.corners.iter().zip(c.uv) {
+            let pos = pos2(r.min.x + p[0] * kx, r.min.y + p[1] * ky);
+            mesh.vertices.push(egui::epaint::Vertex { pos, uv: pos2(uv[0], uv[1]), color: colour });
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(1, 3, 2);
+        painter.add(egui::Shape::mesh(mesh));
+    }
 }

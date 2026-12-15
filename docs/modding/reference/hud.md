@@ -365,7 +365,11 @@ art (`game` and `index`). Either is read when you call this, so a missing or bro
 not have, is an error at once.
 
 A game sprite is read from the player's own game files as the client has them loaded (the in-game menus' sprite
-libraries), so a mod can draw the game's art without carrying a copy of it.
+libraries), so a mod can draw the game's art without carrying a copy of it. It is drawn piece by piece as the game
+draws it, in both interfaces: turned pieces, added and subtracted pieces, and the window style's pieces (library
+`"menu    win00"`) in the style the windows use now. `colour` and [`hud.opacity`](#hudopacity) fade every piece
+evenly. One difference remains: the modern interface cannot subtract colours, so a subtracted piece darkens what is
+under it there instead (close over light backgrounds, lighter over dark ones).
 
 A game sprite can only be set in the mod phase: while the mod loads, in an event handler, a command handler or a
 coroutine. Code the client runs inline has no UI data to read it from (a chat, battle or typed-line filter, a packet
@@ -388,8 +392,8 @@ up front and switch `visible`. A `path` works anywhere.
 | `path` | `string` | (this or `game`) | The PNG's path inside the mod's folder, with `/` between folders, e.g. `"img/frame.png"`. It cannot leave the folder: no `..`, no leading `/`, no `:`. |
 | `game` | `string` | (this or `path`) | A sprite library of the game's menus by its name, the spaces inside it included, e.g. `"menu    keytops3"`. Trailing spaces (the game's files pad a name to 16 characters, `"menu    frames  "`) and letter case make no difference. Needs `index`. |
 | `index` | `integer` | (required with `game`) | The sprite's number in the library, from 0. |
-| `w` | `number` | the image's width | Its drawn width in window pixels. |
-| `h` | `number` | the image's height | Its drawn height in window pixels. |
+| `w` | `number` | the image's width | Its drawn width in window pixels. A game sprite left without one takes its width in the current window style. |
+| `h` | `number` | the image's height | Its drawn height in window pixels, as `w`. |
 | `colour` | `{r, g, b, a}` | white | A tint the image's colours are multiplied by; `a` fades it. |
 
 **Returns** nothing.
