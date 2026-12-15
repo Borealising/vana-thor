@@ -6,7 +6,8 @@
 //! target the mob; 20 is "<target> falls to the ground" with the actor the dying entity itself
 //! (no last attacker, which is how a damage-over-time tick kills); 97 is "<target> was defeated
 //! by <actor>" and the target is the player. A drop is one new treasure-pool add (s2c 0x0D2)
-//! from a mob this client counted a defeat for. The record sits beside the config, one file per character.
+//! from a mob this client counted a defeat for, within about ten seconds of that defeat. The
+//! record sits beside the config, one file per character.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -33,6 +34,9 @@ const OBSERVE_GAP: Duration = Duration::from_secs(1);
 const FALLEN_CAP: usize = 64;
 const PENDING_CAP: usize = 128;
 const GOLD_CAP: usize = 64;
+/// How long a defeat and its 0x0D2 may arrive apart. Past this the entity id is a respawn, and a
+/// gil packet is a later kill rather than a resend. LandSandBoat emits both from `CMobEntity::Die`.
+const DROP_WINDOW: Duration = Duration::from_secs(10);
 
 /// Whether this message is a defeat we record.
 ///
@@ -93,13 +97,34 @@ pub struct Book {
     bad: bool,
     /// Do not write: a read failed and the old file is still at `path`.
     hold: bool,
-    /// Entity id, zone and name of a mob this client just counted a defeat for. Not saved.
-    /// The pool packet often arrives after the defeat line, and sometimes before it.
-    fallen: Vec<(u32, u16, String)>,
-    /// Pool adds seen before that mob's defeat line. Not saved.
+    /// A mob this client just counted a defeat for. Not saved. The pool packet often arrives after
+    /// the defeat line, and sometimes before it. Older than [`DROP_WINDOW`] it is ignored.
+    fallen: Vec<Fallen>,
+    /// Pool adds seen before that mob's defeat line. Not saved. Same window as `fallen`.
     pending: Vec<Pending>,
-    /// `(slot, start)` of a gil Gold field already counted, so a resend does not add it twice.
-    gold_seen: Vec<(u8, u32)>,
+    /// A gil-only Gold field already counted for one dropper. A resend of that packet does not
+    /// add it twice. Another kill, or another mob in the same second, does.
+    gold_seen: Vec<GoldSeen>,
+    /// Zone the waiting defeats belong to. A change drops them: entity ids start again.
+    live_zone: u16,
+    /// Next death id for gil dedup. A counter, not a clock, so two notes in one instant differ.
+    episode: u64,
+    /// When set, drop timing uses this instead of [`Instant::now`]. Tests move it.
+    clock: Option<Instant>,
+}
+
+#[derive(Clone, Debug)]
+struct Fallen {
+    id: u32,
+    zone: u16,
+    name: String,
+    /// Last time this id was noted. A repeat note refreshes the window.
+    at: Instant,
+    /// Which death the gil key belongs to. A further kill replaces it; a repeat note does not,
+    /// until that death has already taken a drop.
+    born: u64,
+    /// A pool add was stored for this death, so the next note is another kill.
+    credited: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +132,18 @@ struct Pending {
     id: u32,
     zone: u16,
     item: u16,
+    at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct GoldSeen {
+    dropper: u32,
+    slot: u8,
+    start: u32,
+    gold: u16,
+    at: Instant,
+    /// [`Fallen::born`] this amount was counted for. None until the defeat line arrives.
+    episode: Option<u64>,
 }
 
 impl Book {
@@ -244,25 +281,46 @@ impl Book {
     }
 
     /// The mob `id` just died in `zone`. A pool add that arrived first is counted now.
+    /// A repeat for the same id refreshes the window. Once that death has taken a drop, the
+    /// repeat is another kill, so a gil packet with the same slot and amount counts again.
     fn note_fallen(&mut self, id: u32, zone: u16, name: &str) {
         let name = name.trim();
         if id == 0 || zone == 0 || !name_ok(name) {
             return;
         }
-        if let Some(row) = self.fallen.iter_mut().find(|row| row.0 == id) {
-            row.1 = zone;
-            row.2 = name.to_string();
+        let now = self.now();
+        self.prune(now);
+        let renew = self.fallen.iter().find(|row| row.id == id).is_some_and(|row| row.credited);
+        let renewed = renew.then(|| self.bump_episode());
+        if let Some(row) = self.fallen.iter_mut().find(|row| row.id == id) {
+            if let Some(born) = renewed {
+                row.born = born;
+                row.credited = false;
+            }
+            row.at = now;
+            row.zone = zone;
+            row.name = name.to_string();
         } else {
             if self.fallen.len() >= FALLEN_CAP {
                 self.fallen.remove(0);
             }
-            self.fallen.push((id, zone, name.to_string()));
+            let born = self.bump_episode();
+            self.fallen.push(Fallen { id, zone, name: name.to_string(), at: now, born, credited: false });
         }
-        self.take_pending(id, zone, name);
+        let born = self.fallen.iter().find(|row| row.id == id).map(|row| row.born);
+        if let Some(born) = born {
+            for row in &mut self.gold_seen {
+                if row.dropper == id && row.episode.is_none() {
+                    row.episode = Some(born);
+                }
+            }
+        }
+        self.take_pending(id, zone, name, now);
     }
 
     /// One new pool add, or a gil amount in the Gold field. A chest, or a dropper this client
     /// did not see die, is not counted. A drop that arrives before the defeat line is held.
+    /// Past [`DROP_WINDOW`] neither the death nor the held add still counts.
     fn offer_drop(
         &mut self,
         zone_now: u16,
@@ -277,48 +335,94 @@ impl Book {
         if container || dropper == 0 || zone_now == 0 {
             return false;
         }
+        let now = self.now();
+        self.prune(now);
+        // Resolve the dropper before any gil key is stored. A packet we reject never takes one,
+        // and another mob's packet cannot match this dropper's key.
+        let fallen = self.fallen_name(dropper, zone_now, now);
         let mut add = Vec::new();
         if new_slot && item != 0 {
             add.push(item);
         }
+        let gil_only = item == 0 && gold > 0;
         if gold > 0 && item != GIL {
-            let fresh = if item == 0 { self.gold_fresh(slot, start) } else { new_slot };
+            let fresh = if gil_only { self.gold_fresh(dropper, slot, start, gold, zone_now, now) } else { new_slot };
             if fresh {
-                self.remember_gold(slot, start);
                 add.push(GIL);
             }
         }
         if add.is_empty() {
             return false;
         }
-        if let Some(name) = self.fallen_name(dropper, zone_now) {
-            let mut credited = false;
+        if gil_only {
+            self.remember_gold(dropper, slot, start, gold, zone_now, now);
+        }
+        if let Some(name) = fallen {
+            let mut stored = false;
             for item in add {
-                credited |= self.add_drop(zone_now, &name, item);
+                stored |= self.add_drop(zone_now, &name, item);
             }
-            return credited;
+            if stored {
+                self.mark_credited(dropper);
+            }
+            return stored;
         }
         for item in add {
-            self.hold_drop(dropper, zone_now, item);
+            self.hold_drop(dropper, zone_now, item, now);
         }
         false
     }
 
-    fn fallen_name(&self, id: u32, zone: u16) -> Option<String> {
-        self.fallen.iter().find(|row| row.0 == id && row.1 == zone).map(|row| row.2.clone())
+    /// The zone the player is in now. Leaving one drops defeats and pool adds that were waiting.
+    fn entered(&mut self, zone: u16) {
+        if zone == 0 {
+            return;
+        }
+        self.prune(self.now());
+        if self.live_zone != 0 && self.live_zone != zone {
+            self.fallen.clear();
+            self.pending.clear();
+            self.gold_seen.clear();
+        }
+        self.live_zone = zone;
     }
 
-    fn hold_drop(&mut self, id: u32, zone: u16, item: u16) {
+    fn now(&self) -> Instant {
+        self.clock.unwrap_or_else(Instant::now)
+    }
+
+    #[cfg(test)]
+    fn set_clock(&mut self, now: Instant) {
+        self.clock = Some(now);
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.fallen.retain(|row| within_window(row.at, now));
+        self.pending.retain(|row| within_window(row.at, now));
+        self.gold_seen.retain(|row| within_window(row.at, now));
+    }
+
+    fn fallen_name(&self, id: u32, zone: u16, now: Instant) -> Option<String> {
+        self.fallen
+            .iter()
+            .find(|row| row.id == id && row.zone == zone && within_window(row.at, now))
+            .map(|row| row.name.clone())
+    }
+
+    fn hold_drop(&mut self, id: u32, zone: u16, item: u16, now: Instant) {
         if self.pending.len() >= PENDING_CAP {
             self.pending.remove(0);
         }
-        self.pending.push(Pending { id, zone, item });
+        self.pending.push(Pending { id, zone, item, at: now });
     }
 
-    fn take_pending(&mut self, id: u32, zone: u16, name: &str) {
+    fn take_pending(&mut self, id: u32, zone: u16, name: &str, now: Instant) {
         let mut left = Vec::new();
         let mut add = Vec::new();
         for row in self.pending.drain(..) {
+            if !within_window(row.at, now) {
+                continue;
+            }
             if row.id == id && row.zone == zone {
                 add.push(row.item);
             } else {
@@ -326,23 +430,55 @@ impl Book {
             }
         }
         self.pending = left;
+        let mut stored = false;
         for item in add {
-            self.add_drop(zone, name, item);
+            stored |= self.add_drop(zone, name, item);
+        }
+        if stored {
+            self.mark_credited(id);
         }
     }
 
-    fn gold_fresh(&self, slot: u8, start: u32) -> bool {
-        !self.gold_seen.iter().any(|&(s, t)| s == slot && t == start)
+    fn mark_credited(&mut self, id: u32) {
+        if let Some(row) = self.fallen.iter_mut().find(|row| row.id == id) {
+            row.credited = true;
+        }
     }
 
-    fn remember_gold(&mut self, slot: u8, start: u32) {
-        if !self.gold_fresh(slot, start) {
+    fn bump_episode(&mut self) -> u64 {
+        self.episode = self.episode.wrapping_add(1);
+        self.episode
+    }
+
+    fn episode_of(&self, id: u32, zone: u16, now: Instant) -> Option<u64> {
+        self.fallen
+            .iter()
+            .find(|row| row.id == id && row.zone == zone && within_window(row.at, now))
+            .map(|row| row.born)
+    }
+
+    fn gold_fresh(&self, dropper: u32, slot: u8, start: u32, gold: u16, zone: u16, now: Instant) -> bool {
+        let episode = self.episode_of(dropper, zone, now);
+        !self.gold_seen.iter().any(|row| {
+            row.dropper == dropper
+                && row.slot == slot
+                && row.start == start
+                && row.gold == gold
+                && row.episode == episode
+                && within_window(row.at, now)
+        })
+    }
+
+    fn remember_gold(&mut self, dropper: u32, slot: u8, start: u32, gold: u16, zone: u16, now: Instant) {
+        if !self.gold_fresh(dropper, slot, start, gold, zone, now) {
             return;
         }
+        self.gold_seen.retain(|row| within_window(row.at, now));
         if self.gold_seen.len() >= GOLD_CAP {
             self.gold_seen.remove(0);
         }
-        self.gold_seen.push((slot, start));
+        let episode = self.episode_of(dropper, zone, now);
+        self.gold_seen.push(GoldSeen { dropper, slot, start, gold, at: now, episode });
     }
 
     fn add_drop(&mut self, zone: u16, name: &str, item: u16) -> bool {
@@ -355,6 +491,10 @@ impl Book {
         self.seq = self.seq.wrapping_add(1);
         true
     }
+}
+
+fn within_window(at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(at) < DROP_WINDOW
 }
 
 fn index_key(zone: u16, name: &str) -> (u16, String) {
@@ -629,6 +769,7 @@ pub fn observe(w: &mut World, tab_on: bool) {
             return;
         }
         ensure_loaded(w);
+        w.bestiary.entered(w.pos_zone);
         if !tab_on || w.pos_zone == 0 {
             return;
         }
@@ -701,6 +842,7 @@ pub fn on_battle(w: &mut World, actor: u32, actor_index: u16, target: u32, messa
             return;
         }
         ensure_loaded(w);
+        w.bestiary.entered(w.pos_zone);
         let date = today();
         w.bestiary.defeat(w.pos_zone, &name, &date);
         // After the row exists, so a pool packet that arrived first can be stored.
@@ -710,9 +852,9 @@ pub fn on_battle(w: &mut World, actor: u32, actor_index: u16, target: u32, messa
     }
 }
 
-/// A treasure-pool packet. Counts a new add from a mob this client defeated. A resend of the
-/// same slot, a chest or coffer, and a dropper we never saw die do not count. Gil in the Gold
-/// field counts as [`GIL`]. Saved on the same path as a defeat, not every frame.
+/// A treasure-pool packet. Counts a new add from a mob this client defeated in the last few
+/// seconds. A resend of the same slot, a chest or coffer, and a dropper we never saw die do not
+/// count. Gil in the Gold field counts as [`GIL`]. Saved on the same path as a defeat, not every frame.
 pub fn on_pool(
     w: &mut World,
     dropper: u32,
@@ -733,6 +875,7 @@ pub fn on_pool(
             return;
         }
         ensure_loaded(w);
+        w.bestiary.entered(w.pos_zone);
         if !w.bestiary.offer_drop(w.pos_zone, dropper, container, item, gold, slot, start, new_slot) {
             return;
         }
@@ -1850,6 +1993,117 @@ mod tests {
         let d = detail(&bare, None, 100, "Wild Rabbit").unwrap();
         let lines = drop_lines(&d, |_| "x".to_string());
         assert_eq!(lines, vec!["Drops (from 1 kills)".to_string(), "No drops seen yet".to_string()]);
+    }
+
+    #[test]
+    fn a_respawn_after_the_window_gets_no_credit_and_old_pending_does_not_apply() {
+        let t0 = std::time::Instant::now();
+        let mut book = Book::default();
+        book.set_clock(t0);
+        book.defeat(100, "Forest Hare", "2026-01-02");
+        book.note_fallen(42, 100, "Forest Hare");
+        assert!(book.offer_drop(100, 42, false, 4096, 0, 0, 1, true));
+        // Still this kill: a repeat note keeps the window open without a second defeat.
+        book.set_clock(t0 + DROP_WINDOW - std::time::Duration::from_secs(1));
+        book.note_fallen(42, 100, "Forest Hare");
+        book.set_clock(t0 + DROP_WINDOW + std::time::Duration::from_secs(8));
+        assert!(book.offer_drop(100, 42, false, 4100, 0, 1, 2, true), "the refreshed window");
+        book.set_clock(t0 + DROP_WINDOW + std::time::Duration::from_secs(8) + DROP_WINDOW);
+        assert!(!book.offer_drop(100, 42, false, 4101, 0, 2, 3, true), "a respawn we did not see die");
+        let d = detail(&book, None, 100, "Forest Hare").unwrap();
+        assert_eq!(d.defeats, 1);
+        assert_eq!(d.drops.iter().find(|row| row.0 == 4096).map(|row| row.1), Some(1));
+        assert_eq!(d.drops.iter().find(|row| row.0 == 4100).map(|row| row.1), Some(1));
+        assert!(d.drops.iter().all(|row| row.0 != 4101 && row.1 <= d.defeats));
+        let lines = drop_lines(&d, |id| if id == 4096 { "Fire Crystal".into() } else { "Hare Meat".into() });
+        assert!(lines.iter().all(|l| !l.contains("(200%)")));
+        assert!(lines.iter().any(|l| l.contains("(100%)")));
+
+        // Two pool adds buffered, then one kill after the window. That used to read 2 / 1 (200%).
+        let mut late = Book::default();
+        late.set_clock(t0);
+        assert!(!late.offer_drop(100, 42, false, 4096, 0, 0, 1, true));
+        assert!(!late.offer_drop(100, 42, false, 4096, 0, 1, 2, true));
+        late.set_clock(t0 + DROP_WINDOW);
+        late.defeat(100, "Forest Hare", "2026-01-02");
+        late.note_fallen(42, 100, "Forest Hare");
+        let d = detail(&late, None, 100, "Forest Hare").unwrap();
+        assert_eq!(d.defeats, 1);
+        assert!(d.drops.is_empty(), "old pending is not this kill");
+        assert_eq!(
+            drop_lines(&d, |_| "Fire Crystal".into()),
+            vec!["Drops (from 1 kills)".to_string(), "No drops seen yet".to_string()]
+        );
+        assert!(d.drops.iter().all(|row| row.1 <= d.defeats));
+
+        // Zoning drops both lists, so a return cannot apply them either.
+        let mut zoned = Book::default();
+        zoned.set_clock(t0);
+        zoned.entered(100);
+        zoned.defeat(100, "Forest Hare", "2026-01-02");
+        zoned.note_fallen(42, 100, "Forest Hare");
+        assert!(zoned.offer_drop(100, 42, false, 4096, 0, 0, 1, true));
+        assert!(!zoned.offer_drop(100, 7, false, 500, 0, 1, 2, true), "held for a defeat that has not arrived");
+        zoned.entered(101);
+        zoned.entered(100);
+        zoned.note_fallen(7, 100, "Forest Hare");
+        assert!(!zoned.offer_drop(100, 42, false, 4100, 0, 2, 3, true), "the old death was cleared");
+        let d = detail(&zoned, None, 100, "Forest Hare").unwrap();
+        assert_eq!(d.drops, vec![(4096, 1)]);
+        assert!(d.drops.iter().all(|row| row.1 <= d.defeats));
+    }
+
+    #[test]
+    fn gil_only_kills_in_a_row_count_and_a_resend_or_other_mob_does_not_hide_them() {
+        let t0 = std::time::Instant::now();
+        let mut book = Book::default();
+        book.set_clock(t0);
+        book.defeat(100, "Forest Hare", "2026-01-02");
+        book.note_fallen(42, 100, "Forest Hare");
+        assert!(book.offer_drop(100, 42, false, 0, 25, 0, 0, false));
+        assert!(!book.offer_drop(100, 42, false, 0, 25, 0, 0, false), "an immediate resend");
+        book.set_clock(t0 + std::time::Duration::from_secs(1));
+        book.defeat(100, "Forest Hare", "2026-01-02");
+        book.note_fallen(42, 100, "Forest Hare");
+        assert!(book.offer_drop(100, 42, false, 0, 25, 0, 0, false), "the next gil-only kill");
+        let d = detail(&book, None, 100, "Forest Hare").unwrap();
+        assert_eq!(d.defeats, 2);
+        assert_eq!(d.drops, vec![(GIL, 2)]);
+        assert!(d.drops.iter().all(|row| row.1 <= d.defeats));
+        let lines = drop_lines(&d, |_| "Gil".into());
+        assert!(lines.iter().any(|l| l == "Gil   2 / 2   (100%)"));
+
+        // Two mobs, one second, the same empty slot and start and the same amount.
+        book.set_clock(t0 + std::time::Duration::from_secs(1));
+        book.defeat(100, "Bee", "2026-01-02");
+        book.defeat(100, "Wasp", "2026-01-02");
+        book.note_fallen(8, 100, "Bee");
+        book.note_fallen(9, 100, "Wasp");
+        assert!(book.offer_drop(100, 8, false, 0, 40, 0, 0, false));
+        assert!(book.offer_drop(100, 9, false, 0, 40, 0, 0, false), "an AoE kill in the same second");
+        assert_eq!(detail(&book, None, 100, "Bee").unwrap().drops, vec![(GIL, 1)]);
+        assert_eq!(detail(&book, None, 100, "Wasp").unwrap().drops, vec![(GIL, 1)]);
+
+        // A gil packet we have not counted must not consume another mob's key.
+        let mut other = Book::default();
+        other.set_clock(t0);
+        assert!(!other.offer_drop(100, 99, false, 0, 25, 0, 0, false));
+        assert!(!other.offer_drop(100, 42, false, 0, 25, 0, 0, false), "a different dropper");
+        other.defeat(100, "Forest Hare", "2026-01-02");
+        other.note_fallen(42, 100, "Forest Hare");
+        assert_eq!(detail(&other, None, 100, "Forest Hare").unwrap().drops, vec![(GIL, 1)]);
+
+        // The defeat line can arrive after the gil packet. A resend still counts once.
+        let mut early = Book::default();
+        early.set_clock(t0);
+        assert!(!early.offer_drop(100, 42, false, 0, 15, 0, 0, false));
+        assert!(!early.offer_drop(100, 42, false, 0, 15, 0, 0, false), "resend before the defeat line");
+        early.defeat(100, "Forest Hare", "2026-01-02");
+        early.note_fallen(42, 100, "Forest Hare");
+        assert_eq!(detail(&early, None, 100, "Forest Hare").unwrap().drops, vec![(GIL, 1)]);
+        assert!(!early.offer_drop(100, 42, false, 0, 15, 0, 0, false), "resend after the defeat line");
+        let d = detail(&early, None, 100, "Forest Hare").unwrap();
+        assert!(d.drops.iter().all(|row| row.1 <= d.defeats));
     }
 
     #[test]
