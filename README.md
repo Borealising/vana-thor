@@ -46,8 +46,9 @@ The **GM** tab is off until Companion settings → GM tab is turned on, includin
 
 <table>
 <tr>
-<td align="center" width="50%"><img src="docs/screenshots/thor/064-field-commands-top.jpg" alt="Top screen: the character in Jugner Forest with the Commands menu open" width="100%"><br><sub>Top screen: the game itself, unchanged</sub></td>
-<td align="center" width="50%"><img src="docs/screenshots/thor/064-treasure-top.jpg" alt="Top screen: a treasure chest beside the character after a kill" width="100%"><br><sub>Top screen: a drop, also shown as a bubble below</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-field-commands-top.jpg" alt="Top screen: the character in Jugner Forest with the Commands menu open" width="100%"><br><sub>Top screen: the game itself, unchanged</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-treasure-top.jpg" alt="Top screen: a treasure chest beside the character after a kill" width="100%"><br><sub>A drop, also shown as a bubble below</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-field-goblin-top.jpg" alt="Top screen: the character in Jugner Forest with a Goblin Weaver nearby" width="100%"><br><sub>Out in the field</sub></td>
 </tr>
 </table>
 
@@ -61,6 +62,11 @@ The **GM** tab is off until Companion settings → GM tab is turned on, includin
 <td align="center" width="33%"><img src="docs/screenshots/thor/064-gear.png" alt="Gear tab: equipment grid, stats, and job and craft levels below" width="100%"><br><sub><b>Gear</b>: equipment, stats, and job and craft levels</sub></td>
 <td align="center" width="33%"><img src="docs/screenshots/thor/064-items.png" alt="Items tab: inventory list with bags, gil and Sort" width="100%"><br><sub><b>Items</b>: every bag, the gil total and Sort</sub></td>
 <td align="center" width="33%"><img src="docs/screenshots/thor/064-party.png" alt="Party tab showing each member's HP, MP and TP" width="100%"><br><sub><b>Party</b>: your target and each member's HP, MP and TP</sub></td>
+</tr>
+<tr>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-chat.png" alt="Chat tab, All channel: party chat with a bot, a treasure line and system messages" width="100%"><br><sub><b>Chat</b>: All, with channel badges and Find</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-chat-battle-loot.png" alt="Chat tab, Battle and Loot channel: hits, defeats, experience and drops" width="100%"><br><sub><b>Chat</b>: battle and loot lines in their own tab</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-chat-pill.png" alt="Chat tab with the bottom bar shrunk to a small Chat pill" width="100%"><br><sub><b>Bottom bar</b>: shrinks to a pill for more room</sub></td>
 </tr>
 <tr>
 <td align="center" width="33%"><img src="docs/screenshots/thor/064-chat-emote.png" alt="Chat tab on the Emote channel: a channel pill and rows of emote buttons" width="100%"><br><sub><b>Chat</b>: channel pill, emote buttons, Battle &amp; Loot tab</sub></td>
