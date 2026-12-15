@@ -60,3 +60,10 @@ Nothing of retail's is claimed: the game has no mods.
     black (buttonto u 40). The modern UI premultiplies and is not affected.
   Only for a cell drawn over its own corners: a tiled piece (a window's background) is drawn from its image with
   wrapping.
+- Seen in game, 2026-12-15, with a test mod (mod-dev-utils `/spritetest`) in the classic and the modern UI:
+  `hud.sprite_info` gives the map markers' sizes and origins (516 {16, 16, 0, -2}, 525 and 526 {8, 14, 4, -1}, and
+  the rest) and nil for a missing sprite or library; the seven markers drawn at 4x and 8x with their origin on a
+  point are whole, inside their `sprite_info` bounds, 525 and 526 keeping their shape; a fade and window opacity 0.5
+  even in both; the window style's pieces redrawn in a new style after a change (classic); a bind's function reads a
+  game sprite. At 8x, after the border's rule past the image's edge and its bleeding (above), 516 shows no hairline
+  and 501's seam no line, in both UIs alike.
