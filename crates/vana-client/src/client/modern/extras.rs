@@ -32,13 +32,13 @@ fn clock(left: f32) -> String {
 }
 
 /// The Ashita Timers colours by time left: green from 30 s, yellow from 20, orange from 10, else red.
-fn bar_colour(left: f32) -> Color32 {
-    match left {
-        l if l >= 30.0 => Color32::from_rgb(70, 190, 90),
-        l if l >= 20.0 => Color32::from_rgb(220, 200, 60),
-        l if l >= 10.0 => Color32::from_rgb(230, 140, 60),
-        _ => Color32::from_rgb(220, 60, 60),
-    }
+fn bar_colour(m: &super::Modern, left: f32) -> Color32 {
+    m.theme.color(match left {
+        l if l >= 30.0 => "timer_long",
+        l if l >= 20.0 => "timer_mid",
+        l if l >= 10.0 => "timer_short",
+        _ => "timer_end",
+    })
 }
 
 /// Paints a row's icon: (section, group, row), its rect, the tint.
@@ -85,17 +85,27 @@ fn timers_panel(p: &mut Panels, w: &mut World) {
     };
     for (k, key) in super::super::lua::TIMERS_PANELS.iter().enumerate() {
         let n: usize = secs[k].iter().map(|g| g.rows.len()).sum();
-        let Some(win) = (n > 0).then(|| w.lua.edge_panel(key)).flatten() else {
+        // The layout editor shows an empty one too, so it can be placed.
+        let Some(win) = (n > 0 || p.editing).then(|| w.lua.edge_panel(key)).flatten() else {
             hold_layer(ctx, key);
             continue;
         };
         let folded = !w.timers.out || w.timers.folded & (1 << k) != 0;
         let title = if win.title.is_empty() { SECTIONS[k].to_string() } else { win.title.clone() };
         let heading = format!("{} ({n})", if win.heading.is_empty() { &title } else { &win.heading });
-        let toggle = edge_window(p, key, WIDTH, true, folded, &title, |ui, side, fixed| {
-            let toggle = flyout_header(ui, m, &heading, side).clicked();
+        m.set_title(key, &title);
+        let toggle = edge_window(p, key, WIDTH, true, folded, &title, |ui, held, fixed, body| {
+            let toggle = flyout_header(ui, m, &heading, held).clicked();
+            if !body {
+                return toggle;
+            }
             ui.add_space(4.0);
-            edge_body(ui, key, fixed, f32::INFINITY, |ui| section_body(ui, m, &secs[k], k, pulse, &paint));
+            edge_body(ui, key, fixed, f32::INFINITY, |ui| {
+                if n == 0 {
+                    ui.label(egui::RichText::new("None now").size(m.theme.small).color(m.theme.color("muted")));
+                }
+                section_body(ui, m, &secs[k], k, pulse, &paint)
+            });
             toggle
         });
         if toggle {
@@ -209,7 +219,7 @@ fn mod_edges(p: &mut Panels, w: &mut World) {
         // The edge it stands on, told to the mod when it changes (the `dock` event).
         let place = p.place(&key);
         let dock = match side_of(&place, ctx.content_rect(), width) {
-            _ if place.float => "free",
+            _ if place.float || place.anchor.is_some() || p.host(&key).is_some() => "free",
             Side::Top => "top",
             Side::Bottom => "bottom",
             Side::Left => "left",
@@ -218,9 +228,13 @@ fn mod_edges(p: &mut Panels, w: &mut World) {
         if win.dock != Some(dock) {
             clicks.push(super::modwin::Click::Docked(dock));
         }
-        let toggle = edge_window_up(p, &key, width, win.resize, folded, &label, grow, |ui, side, fixed| {
+        m.set_title(&key, &label);
+        let toggle = edge_window_up(p, &key, width, win.resize, folded, &label, grow, |ui, held, fixed, body| {
             let heading = if win.heading.is_empty() { &label } else { &win.heading };
-            let toggle = flyout_header(ui, m, heading, side).clicked();
+            let toggle = flyout_header(ui, m, heading, held).clicked();
+            if !body {
+                return toggle;
+            }
             ui.add_space(4.0);
             edge_body(ui, &key, fixed, room, |ui| {
                 super::modwin::body(ui, m, ctx, gu, Some(world), &key, &win, &mut clicks)
@@ -452,6 +466,15 @@ pub(super) enum Side {
     Bottom,
 }
 
+/// How an edge window's contents stand: its side, and whether it is a panel (free, held to another window: its drag
+/// is the panel's) or a tab of a group (the tab is its heading).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Held {
+    pub side: Side,
+    pub panel: bool,
+    pub tab: bool,
+}
+
 impl Side {
     /// Held by the top or the bottom: it slides sideways and folds to a tab across the edge.
     fn across(self) -> bool {
@@ -479,7 +502,7 @@ fn side_of(place: &super::Place, screen: Rect, width: f32) -> Side {
 /// The top edge for a window across `x0..x1`: under the top bar where it shows, moving with its fade.
 fn top_edge(m: &super::Modern, screen: Rect, x0: f32, x1: f32) -> f32 {
     match m.top_bar.get() {
-        Some((bar, a)) if x1 > bar.min.x && x0 < bar.max.x => screen.min.y + (bar.max.y + 4.0 - screen.min.y) * a,
+        Some((bar, a)) if x1 > bar.min.x && x0 < bar.max.x => screen.min.y + (bar.max.y - screen.min.y) * a,
         _ => screen.min.y,
     }
 }
@@ -489,17 +512,18 @@ fn top_edge(m: &super::Modern, screen: Rect, x0: f32, x1: f32) -> f32 {
 /// beside a double chevron. On the top edge it sits under the top bar while that shows. It stays where it was put:
 /// the menu's windows draw over it (user, 2026-10-27). Dragged it slides along its edge, and let go near another it
 /// goes there. With `resize` the grip on its corner away from the edge sizes it (the place's w / h; a double click
-/// gives it back its size), `width` until then. `add` draws the contents (told the side, and whether the height is
-/// set: its body then scrolls in it, edge_body) and says whether its fold button was clicked; the tab's click counts
-/// too. Returns that.
-fn edge_window(
+/// gives it back its size), `width` until then. `add` draws the contents (told the side, whether the height is set:
+/// its body then scrolls in it, edge_body; and whether to draw the body, not only the heading) and says whether its
+/// fold button was clicked; the tab's click counts too. Returns that. Standing free, held to another window or in a tab
+/// group it is a panel as any other (as_panel).
+pub(super) fn edge_window(
     p: &mut Panels,
     key: &str,
     width: f32,
     resize: bool,
     folded: bool,
     label: &str,
-    add: impl FnOnce(&mut Ui, Side, bool) -> bool,
+    add: impl FnOnce(&mut Ui, Held, bool, bool) -> bool,
 ) -> bool {
     edge_window_up(p, key, width, resize, folded, label, 0.0, add)
 }
@@ -515,36 +539,33 @@ fn edge_window_up(
     folded: bool,
     label: &str,
     grow: f32,
-    add: impl FnOnce(&mut Ui, Side, bool) -> bool,
+    add: impl FnOnce(&mut Ui, Held, bool, bool) -> bool,
 ) -> bool {
+    let (m, ctx) = (p.m, p.ctx);
+    m.drawers.borrow_mut().insert(key.to_string());
+    let place = p.place(key);
+    if place.float || place.anchor.is_some() || p.host(key).is_some() {
+        return as_panel(p, key, width, resize, folded, grow, add);
+    }
+    p.edges.insert(key.to_string());
     // Hidden by the mode (modes.rs, faded as the other panels) or by a Lua mod (ui.native.hide).
     let vis = p.vis(key);
     if vis <= 0.01 || p.hidden.contains(&key) {
         return false;
     }
-    let (m, ctx) = (p.m, p.ctx);
     let screen = ctx.content_rect();
-    let place = p.place(key);
     let width = if resize && place.w > 0.0 { place.w.clamp(MIN_W, screen.width() * 0.95) } else { width };
     let fixed = (resize && place.h > 0.0).then(|| place.h.clamp(MIN_H, (screen.height() - 8.0).max(MIN_H)));
-    // Let go away from the edges it stands free (x / y its top left), its whole frame drawn.
-    let float = place.float;
+    let last = m.rects.borrow().get(key).copied();
     let fx = (screen.width() * place.x).max(screen.min.x);
     let side = side_of(&place, screen, width);
     let left = side == Side::Left;
-    let across = side.across() && !float;
+    let across = side.across();
     // Kept whole on the screen: its top at least its height (last frame's) above the bottom.
-    let last = m.rects.borrow().get(key).copied();
     let tall = last.map_or(TAB_H, |r| r.height().max(TAB_H));
     let mut top = (screen.height() * place.y).clamp(screen.min.y, (screen.max.y - tall).max(screen.min.y));
-    if grow != 0.0 && !folded && (float || matches!(side, Side::Left | Side::Right)) {
-        // Growth the screen's top stopped is owed: shrinking pays it back first, so the window does not creep down.
-        let owed_id = egui::Id::unique(("modern edge owed", key));
-        let owed = ctx.data(|d| d.get_temp::<f32>(owed_id)).unwrap_or(0.0);
-        let paid = if grow < 0.0 { owed.min(-grow) } else { 0.0 };
-        let want = top - grow - paid;
-        top = want.max(screen.min.y);
-        ctx.data_mut(|d| d.insert_temp(owed_id, owed - paid + (top - want)));
+    if grow != 0.0 && !folded && matches!(side, Side::Left | Side::Right) {
+        top = grown_top(ctx, key, top, grow, screen.min.y);
         let mut place = p.place(key);
         place.y = top / screen.height();
         p.layout.insert(key.to_string(), place);
@@ -560,12 +581,11 @@ fn edge_window_up(
         let gw = galley.size().x;
         let size = if across { vec2((gw + 40.0).max(TAB_H), TAB_W) } else { vec2(TAB_W, (gw + 28.0).max(TAB_H)) };
         let ax = fx.min(screen.max.x - size.x);
-        let r = match (float, side) {
-            (true, _) => Rect::from_min_size(pos2(fx.min(screen.max.x - TAB_W), top), size),
-            (false, Side::Left) => Rect::from_min_size(pos2(screen.min.x, top), size),
-            (false, Side::Right) => Rect::from_min_size(pos2(screen.max.x - TAB_W, top), size),
-            (false, Side::Top) => Rect::from_min_size(pos2(ax, top_edge(m, screen, ax, ax + size.x)), size),
-            (false, Side::Bottom) => Rect::from_min_size(pos2(ax, screen.max.y - size.y), size),
+        let r = match side {
+            Side::Left => Rect::from_min_size(pos2(screen.min.x, top), size),
+            Side::Right => Rect::from_min_size(pos2(screen.max.x - TAB_W, top), size),
+            Side::Top => Rect::from_min_size(pos2(ax, top_edge(m, screen, ax, ax + size.x)), size),
+            Side::Bottom => Rect::from_min_size(pos2(ax, screen.max.y - size.y), size),
         };
         // A retail window over it (they draw under every panel): it steps aside until that closes.
         if under_retail(m, r) {
@@ -582,7 +602,7 @@ fn edge_window_up(
             rect = rr;
             ui.painter()
                 .with_clip_rect(Rect::from_min_max(pos2(screen.min.x, rr.min.y), screen.max))
-                .add(edge_frame_shape(rr, side, !float, m, false, 7));
+                .add(edge_frame_shape(rr, side, true, m, false, 7));
             feedback(ui, m, rr, &resp, 7);
             let c = if resp.hovered() { m.theme.color("text") } else { m.theme.color("gold") };
             if across {
@@ -615,35 +635,28 @@ fn edge_window_up(
     }
     let h = fixed.unwrap_or_else(|| last.map_or(TAB_H, |r| r.height())) + if folded { 0.0 } else { grow };
     let ax = fx.min(screen.max.x - width);
-    let (x, y) = match (float, side) {
-        (true, _) => (ax, top),
-        (false, Side::Left) => (screen.min.x, top),
-        (false, Side::Right) => (screen.max.x - width, top),
-        (false, Side::Top) => (ax, top_edge(m, screen, ax, ax + width)),
-        (false, Side::Bottom) => (ax, (screen.max.y - h).max(screen.min.y)),
+    let (x, y) = match side {
+        Side::Left => (screen.min.x, top),
+        Side::Right => (screen.max.x - width, top),
+        Side::Top => (ax, top_edge(m, screen, ax, ax + width)),
+        Side::Bottom => (ax, (screen.max.y - h).max(screen.min.y)),
     };
     if under_retail(m, Rect::from_min_size(pos2(x, y), vec2(width, h))) {
         p.this.insert(key.to_string(), Rect::from_min_size(pos2(x, y), vec2(width, h)));
         return false;
     }
-    // The held side's margin 12, the inner side's 18 (its jewel).
-    let margin = match (float, side) {
-        (true, _) => egui::Margin { left: 16, right: 16, top: 12, bottom: 14 },
-        (false, Side::Left) => egui::Margin { left: 12, right: 18, top: 12, bottom: 14 },
-        (false, Side::Right) => egui::Margin { left: 18, right: 12, top: 12, bottom: 14 },
-        (false, Side::Top) => egui::Margin { left: 16, right: 16, top: 12, bottom: 18 },
-        (false, Side::Bottom) => egui::Margin { left: 16, right: 16, top: 18, bottom: 12 },
-    };
+    let margin = held_margin(side);
     let mut moved: Option<EdgeDrag> = None;
     let mut sized: Option<Vec2> = None;
     let shown = egui::Area::new(id).order(egui::Order::Middle).fixed_pos(pos2(x, y)).constrain(false).show(ctx, |ui| {
         ui.multiply_opacity(vis);
         // Room to the screen's bottom (an area offers only last frame's size); one held on the bottom edge stands on it
         // by last frame's height, so it may grow up the whole screen (it rises next frame) rather than scroll.
-        let room = if !float && side == Side::Bottom { screen.height() } else { screen.max.y - y };
+        let room = if side == Side::Bottom { screen.height() } else { screen.max.y - y };
         ui.set_max_height(room.max(ui.min_rect().height()));
-        // Under the top bar the open top's border stays hidden above the window.
-        let bg = ui.painter().with_clip_rect(Rect::from_min_max(pos2(screen.min.x, y), screen.max)).add(Shape::Noop);
+        // The held side's border runs past the edge, hidden (under the top bar too): drawn clipped at the window.
+        let held = ui.painter().with_clip_rect(Rect::from_min_max(pos2(screen.min.x, y), screen.max));
+        let bg = held.add(Shape::Noop);
         // The background moves it: sensed under the contents (last frame's size), so they keep their clicks.
         let drag = ui.interact(Rect::from_min_size(pos2(x, y), vec2(width, h)), id.with("drag"), Sense::drag());
         moved = EdgeDrag::of(&drag);
@@ -655,15 +668,15 @@ fn edge_window_up(
                 ui.set_max_height(h - margin.sum().y);
             }
             ui.visuals_mut().override_text_color = Some(m.theme.color("text"));
-            toggle = add(ui, side, fixed.is_some());
+            toggle = add(ui, Held { side, panel: false, tab: false }, fixed.is_some(), true);
         });
         if let Some(g) = m.edge_grip.take() {
             moved = Some(g);
         }
         let r = inner.response.rect;
-        ui.painter().set(bg, edge_frame_shape(r, side, !float, m, !float, 16));
+        held.set(bg, edge_frame_shape(r, side, true, m, true, 16));
         if resize {
-            sized = size_grip(ui, m, r, if float { Side::Left } else { side }, id);
+            sized = size_grip(ui, m, r, side, id);
         }
         if moved.is_some_and(|d| !d.stopped) {
             ui.painter().rect_stroke(
@@ -693,6 +706,127 @@ fn edge_window_up(
         edge_drag(p, key, shown.inner, 16, d);
     }
     toggle
+}
+
+/// The margin of a window held by `side`: 12 on the held side, 18 on the inner one (its jewel).
+pub(super) fn held_margin(side: Side) -> egui::Margin {
+    match side {
+        Side::Left => egui::Margin { left: 12, right: 18, top: 12, bottom: 14 },
+        Side::Right => egui::Margin { left: 18, right: 12, top: 12, bottom: 14 },
+        Side::Top => egui::Margin { left: 16, right: 16, top: 12, bottom: 18 },
+        Side::Bottom => egui::Margin { left: 16, right: 16, top: 18, bottom: 12 },
+    }
+}
+
+/// The side and top left of a window `size` big held by the screen edge `place` names (a tab group of edge windows).
+pub(super) fn held_at(m: &super::Modern, place: &super::Place, screen: Rect, size: Vec2) -> (Side, Pos2) {
+    let side = side_of(place, screen, size.x);
+    let top = (screen.height() * place.y).clamp(screen.min.y, (screen.max.y - size.y).max(screen.min.y));
+    let ax = (screen.width() * place.x).max(screen.min.x).min(screen.max.x - size.x);
+    let at = match side {
+        Side::Left => pos2(screen.min.x, top),
+        Side::Right => pos2(screen.max.x - size.x, top),
+        Side::Top => pos2(ax, top_edge(m, screen, ax, ax + size.x)),
+        Side::Bottom => pos2(ax, (screen.max.y - size.y).max(screen.min.y)),
+    };
+    (side, at)
+}
+
+/// `top` moved up by `grow` (down when it shrinks), never above `min_y`. Growth the screen's top stopped is owed:
+/// shrinking pays it back first, so the window does not creep down.
+fn grown_top(ctx: &egui::Context, key: &str, top: f32, grow: f32, min_y: f32) -> f32 {
+    let owed_id = egui::Id::unique(("modern edge owed", key));
+    let owed = ctx.data(|d| d.get_temp::<f32>(owed_id)).unwrap_or(0.0);
+    let paid = if grow < 0.0 { owed.min(-grow) } else { 0.0 };
+    let want = top - grow - paid;
+    let top = want.max(min_y);
+    ctx.data_mut(|d| d.insert_temp(owed_id, owed - paid + (top - want)));
+    top
+}
+
+/// An edge window standing free, held to another window or in a tab group: a panel as any other (its heading, and its
+/// body unless folded), so it joins, tabs and moves as they do. Let go by a screen edge it is held there again; a tab
+/// group of edge windows too, as one (Panels::show).
+#[allow(clippy::too_many_arguments)]
+fn as_panel(
+    p: &mut Panels,
+    key: &str,
+    width: f32,
+    resize: bool,
+    folded: bool,
+    grow: f32,
+    add: impl FnOnce(&mut Ui, Held, bool, bool) -> bool,
+) -> bool {
+    let screen = p.ctx.content_rect();
+    let mut place = p.place(key);
+    // Grown up: its bottom stays where it was.
+    if grow != 0.0 && !folded && place.anchor.is_none() && p.host(key).is_none() {
+        let top = grown_top(p.ctx, key, screen.height() * place.y, grow, screen.min.y);
+        place.y = top / screen.height().max(1.0);
+        p.layout.insert(key.to_string(), place.clone());
+        *p.changed = true;
+    }
+    let side = side_of(&super::Place { float: true, ..place.clone() }, screen, width);
+    // A tab of a group: its tab names it, so no heading, and it never folds (alone on screen it keeps both). The
+    // group's size is its host's.
+    let (host, tabbed) = (p.host(key), p.tabbed(key));
+    let folded = folded && !tabbed;
+    let sized = host.map_or(place.clone(), |h| p.place(&h));
+    let width = if resize && sized.w > 0.0 { sized.w } else { width };
+    let (resize, fixed) = (resize && !folded, resize && !folded && sized.h > 0.0);
+    let mut toggle = false;
+    let held = Held { side, panel: true, tab: tabbed };
+    let show = super::Show { size: vec2(width, 0.0), resizable: resize, ..Default::default() };
+    p.show(key, show, |ui, room| {
+        if !fixed {
+            toggle = add(ui, held, false, !folded);
+            return;
+        }
+        // The height set, less what stands above (the group's tabs).
+        let used = ui.cursor().min.y - ui.max_rect().min.y;
+        let h = (room.y - super::ROOM_MARGIN.sum().y - used).max(MIN_H / 2.0);
+        let layout = egui::Layout::top_down(egui::Align::Min);
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), h), layout, |ui| {
+            ui.set_min_height(h);
+            ui.set_max_height(h);
+            toggle = add(ui, held, true, true);
+        });
+    });
+    toggle
+}
+
+/// The place holding a window by the screen edge `r` was let go by (within EDGE_SNAP), else None.
+pub(super) fn edge_hold(m: &super::Modern, place: &super::Place, r: Rect, screen: Rect) -> Option<super::Place> {
+    let top = top_edge(m, screen, r.min.x, r.max.x);
+    let gaps = [
+        (Side::Left, r.min.x - screen.min.x),
+        (Side::Right, screen.max.x - r.max.x),
+        (Side::Top, r.min.y - top),
+        (Side::Bottom, screen.max.y - r.max.y),
+    ];
+    let side = gaps.into_iter().filter(|g| g.1 < EDGE_SNAP).min_by(|a, b| a.1.total_cmp(&b.1))?.0;
+    let (sw, sh) = (screen.width().max(1.0), screen.height().max(1.0));
+    let along = (r.min.y / sh).clamp(0.0, 0.95);
+    let (edge, x) = match side {
+        Side::Left => (0, 0.0),
+        Side::Right => (0, -0.001),
+        Side::Top => (1, r.min.x / sw),
+        Side::Bottom => (2, r.min.x / sw),
+    };
+    Some(super::Place { float: false, edge, x, y: along, anchor: None, tab: None, ..place.clone() })
+}
+
+/// An edge window with a heading and two lines, open or folded (modern-shot --top-edge).
+pub(super) fn edge_sample(p: &mut Panels, key: &str, title: &str, folded: bool) {
+    let m = p.m;
+    edge_window(p, key, WIDTH, true, folded, title, |ui, held, _, body| {
+        let t = flyout_header(ui, m, "Garlaige Citadel", held).clicked();
+        if body {
+            ui.label("Siege Bat 3/4");
+            ui.label("Borer Beetle 2/2");
+        }
+        t
+    });
 }
 
 /// The smallest an edge window is sized to.
@@ -749,7 +883,11 @@ pub(super) struct EdgeDrag {
 }
 
 impl EdgeDrag {
-    fn of(resp: &egui::Response) -> Option<EdgeDrag> {
+    pub(super) fn new(at: Pos2, stopped: bool) -> Self {
+        Self { at, stopped }
+    }
+
+    pub(super) fn of(resp: &egui::Response) -> Option<EdgeDrag> {
         let stopped = resp.drag_stopped();
         if !(resp.dragged() || stopped) {
             return None;
@@ -766,7 +904,7 @@ const EDGE_SNAP: f32 = 10.0;
 /// An edge window (or its tab) standing at `rect` dragged: held by its edge it slides along it, the window itself;
 /// pulled more than PULL off, its ghost follows the pointer (or sits on the edge it would be let go near, any of the
 /// four), and let go it lands there, on that edge or standing free. A free one moves with the pointer.
-fn edge_drag(p: &mut Panels, key: &str, rect: Rect, radius: u8, d: EdgeDrag) {
+pub(super) fn edge_drag(p: &mut Panels, key: &str, rect: Rect, radius: u8, d: EdgeDrag) {
     let (m, ctx) = (p.m, p.ctx);
     let screen = ctx.content_rect();
     let (sw, sh) = (screen.width().max(1.0), screen.height().max(1.0));
@@ -970,13 +1108,22 @@ pub(super) fn edge_frame_shape(
 
 /// An edge window's heading: the title, and a chevron toward the edge (a click folds it there): on the inner side of
 /// a side edge's, at the right of the top's or the bottom's. A drag moves the window.
-fn flyout_header(ui: &mut Ui, m: &super::Modern, text: &str, side: Side) -> egui::Response {
-    flyout_heading(ui, m, text, FontId::new(m.theme.small + 1.0, FontFamily::Name(super::STRONG.into())), side)
+fn flyout_header(ui: &mut Ui, m: &super::Modern, text: &str, held: Held) -> egui::Response {
+    flyout_heading(ui, m, text, FontId::new(m.theme.small + 1.0, FontFamily::Name(super::STRONG.into())), held)
 }
 
-fn flyout_heading(ui: &mut Ui, m: &super::Modern, text: &str, font: FontId, side: Side) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click_and_drag());
-    grip(m, &resp);
+fn flyout_heading(ui: &mut Ui, m: &super::Modern, text: &str, font: FontId, held: Held) -> egui::Response {
+    // In a tab group the tab is its heading.
+    if held.tab {
+        return ui.allocate_exact_size(Vec2::ZERO, Sense::hover()).1;
+    }
+    // As a panel its drag is the panel's.
+    let (panel, side) = (held.panel, held.side);
+    let sense = if panel { Sense::click() } else { Sense::click_and_drag() };
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), sense);
+    if !panel {
+        grip(m, &resp);
+    }
     let c = if resp.hovered() { m.theme.color("text") } else { m.theme.color("gold") };
     let cy = r.center().y;
     let tx = if side == Side::Right { r.min.x + 26.0 } else { r.min.x };
@@ -1127,7 +1274,7 @@ fn icon_group(
             icon(ui.painter(), ri, at, tint);
             let colour = match row.left {
                 _ if waiting || row.total <= 0.0 => m.theme.color("muted"),
-                l if l < 30.0 => bar_colour(l),
+                l if l < 30.0 => bar_colour(m, l),
                 _ => m.theme.color("text"),
             };
             super::paint::outlined(
@@ -1182,7 +1329,7 @@ fn group(ui: &mut Ui, m: &super::Modern, g: &Group, icon: &dyn Fn(&egui::Painter
             ui.painter().rect_filled(bar, 2.0, m.theme.color("charcoal"));
             if f > 0.0 {
                 let fill = Rect::from_min_max(bar.min, pos2(bar.min.x + bar.width() * f, bar.max.y));
-                ui.painter().rect_filled(fill, 2.0, bar_colour(r.left).gamma_multiply(k));
+                ui.painter().rect_filled(fill, 2.0, bar_colour(m, r.left).gamma_multiply(k));
             }
         }
     }
@@ -1200,7 +1347,10 @@ fn arrow(painter: &egui::Painter, c: Pos2, facing: f32, size: f32, m: &super::Mo
 }
 
 /// Our arrow on the minimap and the map overlay: reddish orange, to stand out on the parchment (user, 2026-10-26).
-pub(super) const ME: Color32 = Color32::from_rgb(0xf2, 0x55, 0x22);
+/// The minimap's arrow for ourselves.
+pub(super) fn me(m: &super::Modern) -> Color32 {
+    m.theme.color("minimap_self")
+}
 
 pub(super) fn arrow_in(painter: &egui::Painter, c: Pos2, facing: f32, size: f32, colour: Color32) {
     let d = vec2(facing.cos(), facing.sin());
@@ -1254,10 +1404,13 @@ fn minimap_panel(p: &mut Panels, w: &mut World) {
     let label = if win.heading.is_empty() { title.clone() } else { win.heading.clone() };
     let folded = p.folded.get("minimap").copied().unwrap_or(false);
     let mut wheel = 0.0f32;
-    let toggle = edge_window(p, "minimap", d + 30.0, false, folded, &title, |ui, side, _| {
+    let toggle = edge_window(p, "minimap", d + 30.0, false, folded, &title, |ui, held, _, body| {
         // The heading: the zone and grid, the fold chevron; dragged it moves the window.
         let hresp =
-            flyout_heading(ui, m, &label, FontId::new(m.theme.small, FontFamily::Name(super::STRONG.into())), side);
+            flyout_heading(ui, m, &label, FontId::new(m.theme.small, FontFamily::Name(super::STRONG.into())), held);
+        if !body {
+            return hresp.clicked();
+        }
         ui.add_space(4.0);
         let (area, resp) = ui.allocate_exact_size(
             vec2(ui.available_width(), ui.available_width()),
@@ -1285,12 +1438,12 @@ fn minimap_panel(p: &mut Panels, w: &mut World) {
             }
             let col = Color32::from_rgb((colour >> 16) as u8, (colour >> 8) as u8, colour as u8);
             if target {
-                painter.circle(q, 4.5, col, Stroke::new(2.0, Color32::from_rgb(220, 40, 40)));
+                painter.circle(q, 4.5, col, Stroke::new(2.0, m.theme.color("minimap_target")));
             } else {
                 painter.circle(q, 3.0, col, Stroke::new(1.0, Color32::from_black_alpha(200)));
             }
         }
-        arrow_in(&painter, c, facing, 9.0, ME);
+        arrow_in(&painter, c, facing, 9.0, me(m));
         if let (Some((_, k)), Some(h)) = (near.filter(|_| !picking), hover)
             && let Some(name) = tips.get(k).filter(|n| !n.is_empty())
         {
@@ -1330,7 +1483,7 @@ fn minimap_panel(p: &mut Panels, w: &mut World) {
         ui.painter().rect_stroke(area, 2.0, Stroke::new(1.5, m.theme.color("bronze")), egui::StrokeKind::Outside);
         // The resize grip on a corner away from the edge (the bottom one, the top one on the bottom edge): three short
         // diagonals; a drag resizes it, square.
-        let (corner, sx, sy) = match side {
+        let (corner, sx, sy) = match held.side {
             Side::Right => (pos2(area.min.x, area.max.y), 1.0, 1.0),
             Side::Bottom => (pos2(area.max.x, area.min.y), -1.0, -1.0),
             _ => (pos2(area.max.x, area.max.y), -1.0, 1.0),
@@ -1534,13 +1687,16 @@ fn widescan_panel(p: &mut Panels, w: &mut World) {
     let mut show_all = false;
     let mut cancel = false;
     let mut scan = false;
-    let toggle = edge_window(p, "widescan", 290.0, true, folded, "Wide Scan", |ui, side, fixed| {
+    let toggle = edge_window(p, "widescan", 290.0, true, folded, "Wide Scan", |ui, held, fixed, body| {
         let count = if filtered {
             format!("Wide Scan ({} of {all})", rows.len())
         } else {
             format!("Wide Scan ({})", rows.len())
         };
-        let hresp = flyout_header(ui, m, &count, side);
+        let hresp = flyout_header(ui, m, &count, held);
+        if !body {
+            return hresp.clicked();
+        }
         ui.add_space(4.0);
         // Scan now (between the 10-s refreshes: camping a notorious monster); greyed while a list comes in.
         let label = if streaming { "Scanning..." } else { "Scan" };
@@ -1559,7 +1715,8 @@ fn widescan_panel(p: &mut Panels, w: &mut World) {
             // No players chip: LSB's Wide Scan lists only NPCs and monsters (CZoneEntities::WideScan).
             for (bit, label) in [(2u8, "NPCs"), (4, "Monsters")] {
                 let on = kinds & bit != 0;
-                if kit::chip(ui, m, label, kit::Btn { lit: on, ..Default::default() }, Some(kind_colour(bit))).clicked()
+                if kit::chip(ui, m, label, kit::Btn { lit: on, ..Default::default() }, Some(kind_colour(m, bit)))
+                    .clicked()
                 {
                     flip ^= bit;
                 }
@@ -1642,7 +1799,7 @@ fn widescan_panel(p: &mut Panels, w: &mut World) {
                             m.theme.color("focus").gamma_multiply(if on { 0.35 } else { 0.15 }),
                         );
                     }
-                    let col = kind_colour(kind_bit(e.kind));
+                    let col = kind_colour(m, kind_bit(e.kind));
                     let d = (e.dx as f32).hypot(e.dz as f32);
                     let info = if e.level > 0 { format!("Lv{} {d:.0}", e.level) } else { format!("{d:.0}") };
                     let info_r = ui.painter().text(
@@ -1761,10 +1918,72 @@ fn kind_bit(kind: u8) -> u8 {
 }
 
 /// The list's colours: players blue, NPCs green, monsters red.
-fn kind_colour(bit: u8) -> Color32 {
-    match bit {
-        1 => Color32::from_rgb(110, 170, 255),
-        2 => Color32::from_rgb(110, 210, 120),
-        _ => Color32::from_rgb(235, 95, 95),
+fn kind_colour(m: &super::Modern, bit: u8) -> Color32 {
+    m.theme.color(match bit {
+        1 => "scan_player",
+        2 => "scan_npc",
+        _ => "scan_monster",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use super::{edge_window, flyout_header};
+
+    /// An edge window in a tab group (the Timers' buffs and recasts, sized as one): no heading over its tabs, its
+    /// contents under them, shown even while its section is folded.
+    #[test]
+    fn tabs_name_their_edge_windows() {
+        let ctx = egui::Context::default();
+        crate::client::egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let mut m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        layout.insert("timers_buffs".into(), Place { x: 0.0, y: 0.28, w: 300.0, h: 286.0, ..Default::default() });
+        let recasts =
+            Place { x: 0.0, y: 0.24, w: 298.0, h: 195.0, tab: Some("timers_buffs".into()), ..Default::default() };
+        layout.insert("timers_recasts".into(), recasts);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let (mut texts, mut both) = (Vec::new(), Vec::new());
+        // Six frames with both drawn, then six with the buffs alone (no recasts running).
+        for k in 1..=12 {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(k as f64 * 0.3), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                m.follow_config_theme(ui.ctx(), "Neon", None);
+                m.new_frame();
+                let mut ps = PanelState { chat_font: 14.0, ..Default::default() };
+                let mut p = Panels::new(&m, ui.ctx(), None, &mut layout, &mut ps);
+                let mm: &Modern = p.m;
+                let keys: &[&str] = if k <= 6 { &["timers_recasts", "timers_buffs"] } else { &["timers_buffs"] };
+                for key in keys {
+                    // Folded: as a tab it shows all the same.
+                    edge_window(&mut p, key, 250.0, true, k <= 6, key, |ui, held, _, body| {
+                        let t = flyout_header(ui, mm, "Buffs (14)", held).clicked();
+                        if body {
+                            ui.label("Nine");
+                        }
+                        t
+                    });
+                }
+                *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+            });
+            out.textures_delta.clear();
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos.y)),
+                    _ => None,
+                })
+                .collect();
+            if k == 6 {
+                both = std::mem::take(&mut texts);
+            }
+        }
+        let y = |v: &Vec<(String, f32)>, s: &str| v.iter().find(|t| t.0 == s).map(|t| t.1);
+        assert_eq!(y(&both, "Buffs (14)"), None, "{both:?}");
+        assert!(y(&both, "Nine").unwrap() > y(&both, "Buffs").unwrap() + 20.0, "{both:?}");
+        // Alone it is no tab: its heading is back.
+        assert!(y(&texts, "Buffs (14)").is_some(), "{texts:?}");
     }
 }

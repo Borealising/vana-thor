@@ -1,0 +1,5 @@
+# Retro over the game's window style 7: clouded sand.
+base = "Retro 1 Blue"
+
+[style]
+window = 7

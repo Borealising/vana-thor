@@ -1,6 +1,6 @@
-//! The modern UI's art and style (docs/modern-ui.md): the production pack v2 (assets/modern: manifest.json with
-//! logical sizes and nine-slice insets, 2x atlases, theme.json's palette), the window frames built from it, and the
-//! bundled OFL fonts (assets/fonts).
+//! The modern UI's art and style (docs/modern-ui.md): themes (assets/modern/themes and the themes folder on disk:
+//! palette, fonts, sizes, chrome styles, sprite overrides), the production pack v2 (assets/modern: manifest.json with
+//! logical sizes and nine-slice insets, 2x atlases), the window frames built from it, and the bundled OFL fonts.
 
 use egui::{
     Color32, ColorImage, Context, FontData, FontDefinitions, FontFamily, Rect, TextureHandle, TextureId,
@@ -8,9 +8,10 @@ use egui::{
 };
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
-const THEME: &str = include_str!("../../../assets/modern/theme.json");
 const MANIFEST: &str = include_str!("../../../assets/modern/manifest.json");
 const ATLASES: [(&str, &[u8]); 13] = [
     ("atlases/frames_0@2x.png", include_bytes!("../../../assets/modern/atlases/frames_0@2x.png")),
@@ -45,13 +46,143 @@ pub const LABEL: &str = "label";
 /// Party-list names out of the zone: their face, kept whatever the interface's is.
 pub const NAME: &str = "name";
 
-#[derive(Deserialize, Default)]
+/// The built-in themes (assets/modern/themes); every other theme starts from Bronze.
+const BUILTIN: [(&str, &str); 10] = [
+    ("Bronze", include_str!("../../../assets/modern/themes/bronze.toml")),
+    ("Neon", include_str!("../../../assets/modern/themes/neon.toml")),
+    ("Retro 1 Blue", include_str!("../../../assets/modern/themes/retro1.toml")),
+    ("Retro 2 Steel", include_str!("../../../assets/modern/themes/retro2.toml")),
+    ("Retro 3 Dusk", include_str!("../../../assets/modern/themes/retro3.toml")),
+    ("Retro 4 Slate", include_str!("../../../assets/modern/themes/retro4.toml")),
+    ("Retro 5 Smoke", include_str!("../../../assets/modern/themes/retro5.toml")),
+    ("Retro 6 Navy", include_str!("../../../assets/modern/themes/retro6.toml")),
+    ("Retro 7 Sand", include_str!("../../../assets/modern/themes/retro7.toml")),
+    ("Retro 8 Teal", include_str!("../../../assets/modern/themes/retro8.toml")),
+];
+const ROOT: &str = "Bronze";
+
+/// A theme file as written: only what it changes from its base.
+#[derive(Deserialize, Default, Clone)]
 #[serde(default)]
 struct ThemeFile {
+    base: Option<String>,
     palette: HashMap<String, String>,
+    fonts: HashMap<String, String>,
+    sizes: HashMap<String, f32>,
+    style: StyleFile,
+    sprites: HashMap<String, String>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
+struct StyleFile {
+    frame: Option<String>,
+    rows: Option<String>,
+    controls: Option<String>,
+    gauges: Option<String>,
+    radius: Option<f32>,
+    glow: Option<f32>,
+    border: Option<f32>,
+    anim: Option<f32>,
+    window: Option<i64>,
+}
+
+impl ThemeFile {
+    /// The file `name` with what it gets wrong left out, each with a warning: its base's value stands instead.
+    fn checked(mut self, name: &str, problems: &mut Vec<String>) -> ThemeFile {
+        let out = std::cell::RefCell::new(Vec::new());
+        let warn = |what: &str, v: &dyn std::fmt::Debug, want: &str| {
+            log::warn!("theme {name}: {what} = {v:?}: {want}");
+            out.borrow_mut().push(format!("{name}: {what} = {v:?}: {want}"));
+        };
+        self.palette.retain(|k, v| {
+            let ok = hex(v).is_some();
+            if !ok {
+                warn(k, v, "not #rrggbb or #rrggbbaa");
+            }
+            ok
+        });
+        self.sizes.retain(|k, v| {
+            let ok = (6.0..=64.0).contains(v);
+            if !ok {
+                warn(k, v, "not 6 .. 64");
+            }
+            ok
+        });
+        let st = &mut self.style;
+        let keep = |key: &str, v: &mut Option<String>, ok: &dyn Fn(&str) -> bool, want: &str| {
+            if v.as_deref().is_some_and(|x| !ok(x)) {
+                warn(key, v, want);
+                *v = None;
+            }
+        };
+        keep("style.frame", &mut st.frame, &|x| super::borders::Style::from_name(x).is_some(), "not a frame style");
+        keep("style.rows", &mut st.rows, &|x| super::rows::Style::from_name(x).is_some(), "not a row style");
+        keep(
+            "style.controls",
+            &mut st.controls,
+            &|x| matches!(x, "pack" | "neon" | "retail"),
+            "not pack, neon or retail",
+        );
+        // Bars have no game-drawn style.
+        keep("style.gauges", &mut st.gauges, &|x| matches!(x, "pack" | "neon"), "not pack or neon");
+        if st.window.is_some_and(|w| !(1..=8).contains(&w)) {
+            warn("style.window", &st.window, "not 1 .. 8");
+            st.window = None;
+        }
+        problems.extend(out.into_inner());
+        self
+    }
+
+    /// `self` over `base`. Paths (fonts, sprites) are already resolved against the folder of the theme that named them.
+    fn over(self, base: ThemeFile) -> ThemeFile {
+        let mut out = base;
+        out.palette.extend(self.palette);
+        out.fonts.extend(self.fonts);
+        out.sizes.extend(self.sizes);
+        out.sprites.extend(self.sprites);
+        let (s, o) = (self.style, &mut out.style);
+        o.frame = s.frame.or(o.frame.take());
+        o.rows = s.rows.or(o.rows.take());
+        o.controls = s.controls.or(o.controls.take());
+        o.gauges = s.gauges.or(o.gauges.take());
+        o.radius = s.radius.or(o.radius);
+        o.glow = s.glow.or(o.glow);
+        o.border = s.border.or(o.border);
+        o.anim = s.anim.or(o.anim);
+        o.window = s.window.or(o.window);
+        out
+    }
+}
+
+/// Drawn from the pack's art, or procedurally in the neon style.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Chrome {
+    #[default]
+    Pack,
+    Neon,
+    /// The game's window art (retail.rs).
+    Retail,
+}
+
+/// How a theme draws its chrome: frames, rows, controls and bars, the drawn styles' corner radius, glow (0 .. 2),
+/// border width and animation speed (0 off).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    pub frame: super::borders::Style,
+    pub rows: super::rows::Style,
+    pub controls: Chrome,
+    pub gauges: Chrome,
+    pub radius: f32,
+    pub glow: f32,
+    pub border: f32,
+    pub anim: f32,
+    /// The game's window style the `retail` chrome draws (0 .. 7: the Config's 1 .. 8).
+    pub window: usize,
 }
 
 pub struct Theme {
+    pub name: String,
     colors: HashMap<String, Color32>,
     /// Colours mods set (ui.skin.colour).
     skin: std::cell::RefCell<HashMap<String, Color32>>,
@@ -59,6 +190,24 @@ pub struct Theme {
     pub ui: f32,
     pub title: f32,
     pub small: f32,
+    pub look: Look,
+    /// Faces by role (body, title, label, name, mono): a bundled face's name or a font file's path.
+    pub fonts: HashMap<String, String>,
+    /// Pack sprites the theme replaces, by id, with their PNGs.
+    pub sprites: Vec<(String, PathBuf)>,
+    /// The theme files read (a disk theme and its bases) and their times then: an edit applies live.
+    files: Vec<(PathBuf, Option<SystemTime>)>,
+    /// What was wrong in them (left out, the base's value standing), for the player: Modern shows it in the chat log.
+    pub problems: Vec<String>,
+}
+
+/// What reading a theme touched: its files (watched for edits) and what was wrong in them.
+#[derive(Default)]
+struct Read {
+    files: Vec<(PathBuf, Option<SystemTime>)>,
+    problems: Vec<String>,
+    /// The themes read so far, the one asked for first (a base that comes back is a cycle).
+    chain: Vec<String>,
 }
 
 /// "#rrggbb" or "#rrggbbaa".
@@ -72,18 +221,165 @@ fn hex(s: &str) -> Option<Color32> {
     }
 }
 
+/// Where themes on disk live: a folder per theme holding theme.toml (and its fonts and PNGs), or a lone NAME.toml.
+pub fn themes_dir() -> PathBuf {
+    match std::env::var_os("VANA_THEMES_DIR") {
+        Some(d) => PathBuf::from(d),
+        None => crate::config::data_dir().join("themes"),
+    }
+}
+
+/// A disk theme's file in `d` by name, in any case.
+fn disk_file(d: &Path, name: &str) -> Option<PathBuf> {
+    let name = names_in(d).into_iter().find(|n| n.eq_ignore_ascii_case(name))?;
+    [d.join(&name).join("theme.toml"), d.join(format!("{name}.toml"))].into_iter().find(|p| p.is_file())
+}
+
+/// Every theme's name: the built-in ones, then those on disk by name.
+pub fn names() -> Vec<String> {
+    names_in(&themes_dir())
+}
+
+/// `names` with the disk themes in `d`.
+fn names_in(d: &Path) -> Vec<String> {
+    // Each with whether it is a folder.
+    let mut disk: Vec<(String, bool)> = std::fs::read_dir(d)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let (name, folder) = if p.is_dir() && p.join("theme.toml").is_file() {
+                (p.file_name()?.to_str()?.to_string(), true)
+            } else if p.extension().is_some_and(|x| x == "toml") {
+                (p.file_stem()?.to_str()?.to_string(), false)
+            } else {
+                return None;
+            };
+            (!BUILTIN.iter().any(|(b, _)| b.eq_ignore_ascii_case(&name))).then_some((name, folder))
+        })
+        .collect();
+    disk.sort_by_key(|(n, folder)| (n.to_lowercase(), !folder));
+    // A folder and a NAME.toml by one name (in any case) are one theme: the folder's, by its spelling (disk_file then
+    // finds its theme.toml first).
+    disk.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    BUILTIN.iter().map(|(n, _)| n.to_string()).chain(disk.into_iter().map(|(n, _)| n)).collect()
+}
+
+/// A theme file merged over its bases (the root theme last), with the files read.
+fn resolve(d: &Path, name: &str, read: &mut Read) -> ThemeFile {
+    read.chain.push(name.to_string());
+    let builtin = BUILTIN.iter().find(|(n, _)| n.eq_ignore_ascii_case(name));
+    let (text, dir) = match builtin {
+        Some((_, t)) => (t.to_string(), None),
+        None => match disk_file(d, name) {
+            Some(p) => {
+                read.files.push((p.clone(), std::fs::metadata(&p).and_then(|m| m.modified()).ok()));
+                match std::fs::read_to_string(&p) {
+                    Ok(t) => (t, p.parent().map(|d| d.to_path_buf())),
+                    Err(e) => {
+                        log::warn!("theme {name}: {e}");
+                        read.problems.push(format!("{name}: {e}"));
+                        (String::new(), None)
+                    }
+                }
+            }
+            None => {
+                log::warn!("theme {name}: not found, using {ROOT}");
+                read.problems.push(format!("{name}: not found, using {ROOT}"));
+                (String::new(), None)
+            }
+        },
+    };
+    let f: ThemeFile = toml::from_str(&text).unwrap_or_else(|e| {
+        log::error!("theme {name}: {e}");
+        read.problems.push(format!("{name}: {}", e.message()));
+        ThemeFile::default()
+    });
+    let mut f = f.checked(name, &mut read.problems);
+    if let Some(d) = &dir {
+        let file = |v: &mut String| *v = d.join(&*v).to_string_lossy().into_owned();
+        f.sprites.values_mut().for_each(file);
+        f.fonts.values_mut().filter(|v| v.ends_with(".ttf") || v.ends_with(".otf")).for_each(file);
+        // Its PNGs and fonts are read with it: an edit to one reads the theme again too.
+        let fonts = f.fonts.values().filter(|v| v.ends_with(".ttf") || v.ends_with(".otf"));
+        for p in f.sprites.values().chain(fonts).map(PathBuf::from) {
+            let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+            read.files.push((p, t));
+        }
+    }
+    if builtin.is_some_and(|(n, _)| *n == ROOT) {
+        return f;
+    }
+    let mut base = f.base.clone().unwrap_or_else(|| ROOT.to_string());
+    if read.chain.iter().any(|n| n.eq_ignore_ascii_case(&base)) {
+        let cycle = format!("{} -> {base}", read.chain.join(" -> "));
+        log::warn!("theme {name}: base cycle {cycle}, using {ROOT}");
+        read.problems.push(format!("{}: base cycle {cycle}, using {ROOT}", read.chain[0]));
+        base = ROOT.to_string();
+    }
+    f.over(resolve(d, &base, read))
+}
+
 impl Theme {
+    /// The root theme (Bronze).
     pub fn load() -> Self {
-        let f: ThemeFile = serde_json::from_str(THEME).unwrap_or_else(|e| {
-            log::error!("modern UI theme.json: {e}");
-            ThemeFile::default()
-        });
-        let mut colors: HashMap<String, Color32> =
-            f.palette.iter().filter_map(|(k, v)| Some((k.clone(), hex(v)?))).collect();
-        // The pack's previews: parchment white text, a slate grey for the quiet parts.
-        colors.entry("text".into()).or_insert(Color32::from_rgb(0xe6, 0xe1, 0xd6));
-        colors.entry("muted".into()).or_insert(Color32::from_rgb(0x8f, 0x9d, 0xa6));
-        Self { colors, skin: Default::default(), ui: 16.0, title: 18.0, small: 14.5 }
+        Self::named(ROOT)
+    }
+
+    /// A theme by name, built in or on disk (an unknown one is the root theme).
+    pub fn named(name: &str) -> Self {
+        Self::named_in(&themes_dir(), name)
+    }
+
+    /// `named` with the disk themes in `d`.
+    fn named_in(d: &Path, name: &str) -> Self {
+        let mut read = Read::default();
+        let f = resolve(d, name, &mut read);
+        let colors = f.palette.iter().filter_map(|(k, v)| Some((k.clone(), hex(v)?))).collect();
+        // Out-of-range sizes were left out as the file was read (ThemeFile::checked).
+        let size = |k: &str, d: f32| f.sizes.get(k).copied().unwrap_or(d);
+        let chrome = |s: &Option<String>| match s.as_deref() {
+            Some("neon") => Chrome::Neon,
+            Some("retail") => Chrome::Retail,
+            _ => Chrome::Pack,
+        };
+        let st = &f.style;
+        let look = Look {
+            frame: st.frame.as_deref().and_then(super::borders::Style::from_name).unwrap_or_default(),
+            rows: st.rows.as_deref().and_then(super::rows::Style::from_name).unwrap_or_default(),
+            controls: chrome(&st.controls),
+            gauges: chrome(&st.gauges),
+            radius: st.radius.unwrap_or(6.0).clamp(0.0, 24.0),
+            glow: st.glow.unwrap_or(0.0).clamp(0.0, 2.0),
+            border: st.border.unwrap_or(1.0).clamp(0.0, 4.0),
+            anim: st.anim.unwrap_or(0.0).clamp(0.0, 4.0),
+            window: st.window.unwrap_or(1).clamp(1, 8) as usize - 1,
+        };
+        let name = names_in(d).into_iter().find(|n| n.eq_ignore_ascii_case(name)).unwrap_or_else(|| ROOT.to_string());
+        Self {
+            name,
+            colors,
+            skin: Default::default(),
+            ui: size("ui", 16.0),
+            title: size("title", 18.0),
+            small: size("small", 14.5),
+            look,
+            fonts: f.fonts,
+            sprites: f.sprites.into_iter().map(|(k, v)| (k, PathBuf::from(v))).collect(),
+            files: read.files,
+            problems: read.problems,
+        }
+    }
+
+    /// Whether a theme file read has changed on disk since.
+    pub fn stale(&self) -> bool {
+        self.files.iter().any(|(p, t)| std::fs::metadata(p).and_then(|m| m.modified()).ok() != *t)
+    }
+
+    /// The mods' colours from the theme before this one.
+    pub fn carry_skin(&self, from: &Theme) {
+        *self.skin.borrow_mut() = from.skin.borrow().clone();
     }
 
     /// The colours mods set, in place of the palette's.
@@ -91,12 +387,19 @@ impl Theme {
         *self.skin.borrow_mut() = colours;
     }
 
-    /// A palette colour (theme.json "palette").
+    /// A palette colour by name (a mod's first, ui.skin.colour); magenta for a name no theme defines.
     pub fn color(&self, name: &str) -> Color32 {
         if let Some(c) = self.skin.borrow().get(name) {
             return *c;
         }
         self.colors.get(name).copied().unwrap_or(Color32::MAGENTA)
+    }
+
+    /// The palette's colour names.
+    pub fn colour_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.colors.keys().cloned().collect();
+        v.sort();
+        v
     }
 
     /// egui's zoom: the window height in pixels against 1080 times the size setting (percent), clamped to 0.4 .. 3.
@@ -163,6 +466,8 @@ pub struct Art {
     frames: HashMap<String, std::rc::Rc<Frame>>,
     /// Sprites and frames mods set (ui.skin), with the textures they draw from.
     skin: std::cell::RefCell<SkinArt>,
+    /// Sprites the theme replaces, under the mods'.
+    themed: std::cell::RefCell<(HashMap<String, Sprite>, Vec<TextureHandle>)>,
 }
 
 fn decode(png: &[u8]) -> Option<([usize; 2], Vec<u8>)> {
@@ -325,14 +630,59 @@ impl Art {
                 );
             }
         }
-        Self { _textures: textures, sprites, frames, skin: Default::default() }
+        Self { _textures: textures, sprites, frames, skin: Default::default(), themed: Default::default() }
     }
 
     pub fn sprite(&self, id: &str) -> Option<Sprite> {
         if let Some(s) = self.skin.borrow().0.get(id) {
             return Some(*s);
         }
+        if let Some(s) = self.themed.borrow().0.get(id) {
+            return Some(*s);
+        }
         self.sprites.get(id).copied()
+    }
+
+    /// Whether a mod or the theme replaced sprite `id` (drawn as that sprite in every chrome style).
+    pub fn overridden(&self, id: &str) -> bool {
+        self.skin.borrow().0.contains_key(id) || self.themed.borrow().0.contains_key(id)
+    }
+
+    /// The theme's PNGs in place of the pack's sprites (each keeps the pack's logical size and insets).
+    /// What could not be used is returned, for the player.
+    pub fn set_theme_sprites(&self, ctx: &Context, sprites: &[(String, PathBuf)]) -> Vec<String> {
+        let (mut out, mut problems) = ((HashMap::new(), Vec::new()), Vec::new());
+        for (name, path) in sprites {
+            let Some(base) = self.sprites.get(name) else {
+                log::warn!("theme sprite {name}: no such pack sprite");
+                problems.push(format!("sprite {name}: no such pack sprite"));
+                continue;
+            };
+            let Some(img) = std::fs::read(path).ok().and_then(|b| decode(&b)) else {
+                log::warn!("theme sprite {name}: {} is not an RGBA PNG", path.display());
+                problems.push(format!("sprite {name}: {} is not an RGBA PNG", path.display()));
+                continue;
+            };
+            let t = ctx.load_texture(
+                format!("theme/{name}"),
+                ColorImage::from_rgba_unmultiplied(img.0, &img.1),
+                TextureOptions::LINEAR,
+            );
+            let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            let at = vec2(img.0[0] as f32, img.0[1] as f32);
+            out.0.insert(
+                name.clone(),
+                Sprite { tex: t.id(), uv: full, px: at.x / base.size.x.max(1.0), atlas: at, ..*base },
+            );
+            out.1.push(t);
+        }
+        *self.themed.borrow_mut() = out;
+        problems
+    }
+
+    /// Whether a mod gave frame `name` (ui.skin.frame): it is drawn as that frame in every style.
+    pub fn frame_skinned(&self, name: &str) -> bool {
+        self.skin.borrow().1.contains_key(name)
     }
 
     pub fn frame(&self, name: &str) -> Option<std::rc::Rc<Frame>> {
@@ -408,17 +758,10 @@ pub fn pack_sprites() -> &'static std::collections::BTreeMap<String, [f32; 2]> {
     })
 }
 
-/// The palette's colour names.
+/// The root theme's colour names (every theme has them), for mods.
 pub fn pack_colours() -> &'static Vec<String> {
     static C: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    C.get_or_init(|| {
-        let f: ThemeFile = serde_json::from_str(THEME).unwrap_or_default();
-        let mut names: Vec<String> =
-            f.palette.keys().cloned().chain(["text".to_string(), "muted".to_string()]).collect();
-        names.sort();
-        names.dedup();
-        names
-    })
+    C.get_or_init(|| Theme::load().colour_names())
 }
 
 /// The window frames: name, logical size and corner.
@@ -477,28 +820,53 @@ fn cjk_font() -> Option<Arc<FontData>> {
     .clone()
 }
 
-/// The bundled fonts: Fira Sans for the interface (egui's Proportional), Fira Sans SemiBold for titles (STRONG), Inter
-/// Bold Italic for the bars' labels and the party's names (LABEL), Inter SemiBold for names out of the zone (NAME),
-/// JetBrains Mono for logs (Monospace); egui's fonts stay behind them for missing glyphs, then a system Japanese
-/// font (`CJK`).
-pub fn install_fonts(ctx: &Context) {
-    install_fonts_with(ctx, None);
+/// The theme's faces (by default Fira Sans for the interface (egui's Proportional), Fira Sans SemiBold for titles
+/// (STRONG), Inter Bold Italic for the bars' labels and the party's names (LABEL), Inter SemiBold for names out of the
+/// zone (NAME), JetBrains Mono for logs (Monospace)); egui's fonts stay behind them for missing glyphs, then a system
+/// Japanese font (`CJK`).
+pub fn install_fonts(ctx: &Context, theme: &Theme) -> Vec<String> {
+    install_fonts_with(ctx, theme, None)
 }
 
 /// `install_fonts` with another body and title face (`modern-shot --font`, for comparing typefaces).
-pub fn install_fonts_with(ctx: &Context, body: Option<(Vec<u8>, Vec<u8>)>) {
+pub fn install_fonts_with(ctx: &Context, theme: &Theme, body: Option<(Vec<u8>, Vec<u8>)>) -> Vec<String> {
+    let mut problems = Vec::new();
     let mut defs = FontDefinitions::default();
     for (name, bytes) in FONTS {
         defs.font_data.insert(name.to_string(), Arc::new(FontData::from_static(bytes)));
     }
-    let (regular, strong) = match body {
-        Some((r, s)) => {
-            defs.font_data.insert("body-regular".into(), Arc::new(FontData::from_owned(r)));
-            defs.font_data.insert("body-strong".into(), Arc::new(FontData::from_owned(s)));
-            ("body-regular", "body-strong")
+    // A role's face: a bundled one by name, else a font file the theme brings, else the default.
+    let mut face = |role: &str, default: &str| -> String {
+        let Some(v) = theme.fonts.get(role) else { return default.to_string() };
+        if FONTS.iter().any(|(n, _)| n == v) {
+            return v.clone();
         }
-        None => ("FiraSans-Regular", "FiraSans-SemiBold"),
+        match std::fs::read(v) {
+            Ok(bytes) if skrifa::FontRef::from_index(&bytes, 0).is_err() => {
+                log::warn!("theme {} font {v}: not a TTF or OTF font", theme.name);
+                problems.push(format!("{}: font {v}: not a TTF or OTF font", theme.name));
+                default.to_string()
+            }
+            Ok(bytes) => {
+                let key = format!("theme-{role}");
+                defs.font_data.insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
+                key
+            }
+            Err(e) => {
+                log::warn!("theme {} font {v}: {e}", theme.name);
+                problems.push(format!("{}: font {v}: {e}", theme.name));
+                default.to_string()
+            }
+        }
     };
+    let (mut regular, mut strong) = (face("body", "FiraSans-Regular"), face("title", "FiraSans-SemiBold"));
+    let (label, name, mono_face) =
+        (face("label", "Inter-BoldItalic"), face("name", "Inter-SemiBold"), face("mono", "JetBrainsMono-Regular"));
+    if let Some((r, s)) = body {
+        defs.font_data.insert("body-regular".into(), Arc::new(FontData::from_owned(r)));
+        defs.font_data.insert("body-strong".into(), Arc::new(FontData::from_owned(s)));
+        (regular, strong) = ("body-regular".into(), "body-strong".into());
+    }
     let mut fallbacks = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let cjk = cjk_font().map(|f| defs.font_data.insert("cjk".into(), f)).is_some();
     if cjk {
@@ -506,19 +874,17 @@ pub fn install_fonts_with(ctx: &Context, body: Option<(Vec<u8>, Vec<u8>)>) {
     }
     let with =
         |first: &str| -> Vec<String> { std::iter::once(first.to_string()).chain(fallbacks.iter().cloned()).collect() };
-    defs.families.insert(FontFamily::Proportional, with(regular));
-    defs.families.insert(FontFamily::Name(STRONG.into()), with(strong));
-    defs.families.insert(FontFamily::Name(NAME.into()), with("Inter-SemiBold"));
-    defs.families.insert(FontFamily::Name(LABEL.into()), with("Inter-BoldItalic"));
+    defs.families.insert(FontFamily::Proportional, with(&regular));
+    defs.families.insert(FontFamily::Name(STRONG.into()), with(&strong));
+    defs.families.insert(FontFamily::Name(NAME.into()), with(&name));
+    defs.families.insert(FontFamily::Name(LABEL.into()), with(&label));
     let mono = defs.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
     defs.families.insert(
         FontFamily::Monospace,
-        std::iter::once("JetBrainsMono-Regular".to_string())
-            .chain(mono)
-            .chain(cjk.then(|| "cjk".to_string()))
-            .collect(),
+        std::iter::once(mono_face).chain(mono).chain(cjk.then(|| "cjk".to_string())).collect(),
     );
     ctx.set_fonts(defs);
+    problems
 }
 
 #[cfg(test)]
@@ -527,9 +893,12 @@ mod tests {
 
     #[test]
     fn theme_and_manifest_parse() {
-        let t = Theme::load();
-        for c in ["charcoal", "surface", "bronze", "gold", "focus", "hp", "mp", "tp", "text", "muted"] {
-            assert_ne!(t.color(c), Color32::MAGENTA, "{c}");
+        for name in BUILTIN.map(|b| b.0) {
+            let t = Theme::named(name);
+            assert_eq!(t.name, name);
+            for c in Theme::load().colour_names() {
+                assert_ne!(t.color(&c), Color32::MAGENTA, "{name} {c}");
+            }
         }
         let m: ManifestFile = serde_json::from_str(MANIFEST).unwrap();
         assert_eq!(m.items.len(), 1257);
@@ -539,6 +908,82 @@ mod tests {
         }
         for f in FRAMES.iter().map(|f| format!("frames/{f}")).chain([FRAME_MASK.to_string()]) {
             assert!(m.items.iter().any(|it| it.id == f && it.nine_slice == Some([24.0; 4])), "{f}");
+        }
+    }
+
+    /// Bronze is the look the layer had before themes; a disk theme names only what it changes, over its base.
+    #[test]
+    fn themes_merge_over_their_base() {
+        let b = Theme::load();
+        assert_eq!((b.look.frame, b.look.rows), (super::super::borders::Style::Pack, super::super::rows::Style::Gilt));
+        assert_eq!((b.ui, b.title, b.small), (16.0, 18.0, 14.5));
+        // Under target/, never the system temp dir (tmpfs here).
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let dir = target.join(format!("vana-themes-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Mine")).unwrap();
+        std::fs::write(
+            dir.join("Mine/theme.toml"),
+            "base = \"Neon\"\n[palette]\ntext = \"#ff0000\"\n[sizes]\nui = 20\n[fonts]\ntitle = \"x.ttf\"\n",
+        )
+        .unwrap();
+        // What a file gets wrong is left out: the base's value stands.
+        std::fs::write(
+            dir.join("Bad.toml"),
+            "base = \"Neon\"\n[palette]\naccent = \"#zz\"\n[style]\nframe = \"wobbly\"\nwindow = -1\n",
+        )
+        .unwrap();
+        // Two themes each the other's base: the root theme under them, the cycle said.
+        std::fs::write(dir.join("Cyc1.toml"), "base = \"Cyc2\"\n[palette]\ntext = \"#00ff00\"\n").unwrap();
+        std::fs::write(dir.join("Cyc2.toml"), "base = \"cyc1\"\n").unwrap();
+        // A folder and a file by one name in two spellings: the folder's.
+        std::fs::create_dir_all(dir.join("Dup")).unwrap();
+        std::fs::write(dir.join("Dup/theme.toml"), "[palette]\ntext = \"#00ff00\"\n").unwrap();
+        std::fs::write(dir.join("dup.toml"), "[palette]\ntext = \"#0000ff\"\n").unwrap();
+        let names = names_in(&dir);
+        assert!(names.contains(&"Mine".to_string()));
+        assert_eq!(names.iter().filter(|n| n.eq_ignore_ascii_case("dup")).collect::<Vec<_>>(), ["Dup"]);
+        let t = Theme::named_in(&dir, "mine");
+        let bad = Theme::named_in(&dir, "Bad");
+        let cyc = Theme::named_in(&dir, "Cyc1");
+        let dup = Theme::named_in(&dir, "dup");
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!((cyc.color("text"), cyc.color("accent")), (Color32::from_rgb(0, 255, 0), b.color("accent")));
+        assert_eq!(cyc.problems, ["Cyc1: base cycle Cyc1 -> Cyc2 -> cyc1, using Bronze"]);
+        assert_eq!(dup.color("text"), Color32::from_rgb(0, 255, 0));
+        let neon = Theme::named("Neon");
+        assert_eq!(t.name, "Mine");
+        assert_eq!(t.color("text"), Color32::from_rgb(255, 0, 0));
+        assert_eq!(t.color("accent"), neon.color("accent"));
+        assert_eq!(t.look, neon.look);
+        assert_eq!((t.ui, t.small), (20.0, 14.5));
+        assert_eq!(t.fonts.get("title").map(String::as_str), Some(dir.join("Mine/x.ttf").to_str().unwrap()));
+        assert!(t.stale());
+        assert_eq!(bad.name, "Bad");
+        assert_eq!((bad.color("accent"), bad.look), (neon.color("accent"), neon.look));
+        // Each said, for the player.
+        assert_eq!(bad.problems.len(), 3, "{:?}", bad.problems);
+        assert!(t.problems.is_empty() && neon.problems.is_empty(), "{:?}", t.problems);
+    }
+
+    /// A theme font that is no font is left out (egui panics on one), the role keeps its face.
+    #[test]
+    fn a_bad_theme_font_is_left_out() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let dir = target.join(format!("vana-fonts-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Broken")).unwrap();
+        std::fs::write(dir.join("Broken/theme.toml"), "[fonts]\ntitle = \"half.ttf\"\n").unwrap();
+        std::fs::write(dir.join("Broken/half.ttf"), b"<html>not a font</html>").unwrap();
+        let t = Theme::named_in(&dir, "Broken");
+        let ctx = Context::default();
+        let problems = install_fonts(&ctx, &t);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("half.ttf") && problems[0].contains("not a TTF or OTF font"), "{problems:?}");
+        // The fonts set take effect the pass after.
+        for _ in 0..2 {
+            crate::client::egui_pass(&ctx, egui::RawInput::default(), |ui| {
+                ui.label(egui::RichText::new("title").family(FontFamily::Name(STRONG.into())));
+            });
         }
     }
 

@@ -121,9 +121,7 @@ pub fn draw(p: &mut Panels, w: &mut World) {
                         _ if resp.hovered() => "controls/item_slot_hover",
                         _ => "controls/item_slot_normal",
                     };
-                    if let Some(s) = m.art.sprite(face) {
-                        ui.painter().add(paint::nine_slice(&s, r, 0.5, Color32::WHITE));
-                    }
+                    super::chrome::nine(ui.painter(), m, face, r, super::chrome::Scale::Fixed(0.5), Color32::WHITE);
                     // The cursor's ring; dimmer while the list has the focus (the slot it lists for).
                     if v.grid == child {
                         let c = if v.focus == Focus::Grid { m.theme.color("focus") } else { m.theme.color("bronze") };

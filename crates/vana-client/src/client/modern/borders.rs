@@ -16,10 +16,16 @@ pub enum Style {
     Corners,
     /// No drawn line: a soft shadow under the window and a light top edge.
     Shadow,
+    /// Glass with a vertical gradient, glowing accent edges and corner brackets (neon.rs).
+    Neon,
+    /// The game's window frame, in the Retro theme's window style (retail.rs); the pack's until the game's art
+    /// has loaded (no game files yet), as its controls are.
+    Retail,
 }
 
 impl Style {
-    pub const ALL: [Style; 5] = [Style::Pack, Style::Hairline, Style::Gilt, Style::Corners, Style::Shadow];
+    pub const ALL: [Style; 7] =
+        [Style::Pack, Style::Hairline, Style::Gilt, Style::Corners, Style::Shadow, Style::Neon, Style::Retail];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -28,6 +34,8 @@ impl Style {
             Style::Gilt => "gilt",
             Style::Corners => "corners",
             Style::Shadow => "shadow",
+            Style::Neon => "neon",
+            Style::Retail => "retail",
         }
     }
 
@@ -103,6 +111,9 @@ fn shapes(m: &Modern, frame: &str, body: Rect, round: CornerRadius, style: Style
     let mut v = Vec::new();
     match style {
         Style::Pack => {}
+        Style::Neon => v.push(super::neon::window(m, frame, body, round)),
+        // Without the art `drawn` has already picked the pack.
+        Style::Retail => v.extend(super::retail::window(m, frame, body)),
         Style::Hairline => {
             v.push(Shape::Rect(RectShape::filled(body, round, fill(m, frame))));
             v.push(Shape::Rect(RectShape::stroke(
@@ -165,16 +176,33 @@ fn shapes(m: &Modern, frame: &str, body: Rect, round: CornerRadius, style: Style
 pub fn window(m: &Modern, frame: &str, r: Rect) -> Shape {
     // A frameless panel ("none": the status icons) stays bare in every style.
     let Some(f) = m.art.frame(frame) else { return Shape::Noop };
-    let style = m.border_style.get();
+    // A mod's frame (ui.skin.frame) is drawn as such whatever the theme's style.
+    let style = if m.art.frame_skinned(frame) { Style::Pack } else { drawn(m) };
     if style == Style::Pack {
         return paint::window(&f, r, 1.0, m.opacity.get());
     }
-    Shape::Vec(shapes(m, frame, r, CornerRadius::same(6), style))
+    let rad = if style == Style::Neon { m.theme.look.radius } else { 6.0 };
+    Shape::Vec(shapes(m, frame, r, CornerRadius::same(rad as u8), style))
+}
+
+/// The style frames are drawn in: the theme's, the pack's for Retail until the game's art has loaded.
+fn drawn(m: &Modern) -> Style {
+    match m.border_style.get() {
+        Style::Retail if m.retro.borrow().is_none() => Style::Pack,
+        s => s,
+    }
 }
 
 /// An edge window's frame in the current style: `ext` runs past the screen's edge on the anchored side, whose corners
 /// `round` leaves square. None in the pack style (the edge windows draw theirs there).
 pub fn edge(m: &Modern, ext: Rect, round: CornerRadius) -> Option<Shape> {
-    let style = m.border_style.get();
+    let style = if m.art.frame_skinned("window_normal") { Style::Pack } else { drawn(m) };
+    let round = if style == Style::Neon {
+        let r = m.theme.look.radius as u8;
+        let k = |c: u8| if c > 0 { r } else { 0 };
+        CornerRadius { nw: k(round.nw), ne: k(round.ne), sw: k(round.sw), se: k(round.se) }
+    } else {
+        round
+    };
     (style != Style::Pack).then(|| Shape::Vec(shapes(m, "window_normal", ext, round, style)))
 }

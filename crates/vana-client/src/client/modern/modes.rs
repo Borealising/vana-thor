@@ -23,7 +23,10 @@ pub const MODES: [(Mode, &str); 3] =
     [(Mode::Exploration, "Exploration"), (Mode::Combat, "Combat"), (Mode::Management, "Management")];
 
 /// The panels a mode may hide (panel id, name). Windows the player opens are never hidden.
-pub const PANELS: [(&str, &str); 13] = [
+pub const PANELS: [(&str, &str); 16] = [
+    ("titlewin", "Menu title"),
+    ("helpwind", "Help bar"),
+    ("netstat", "Network"),
     ("status", "Status icons"),
     ("party", "Party"),
     ("alliance1", "Alliance 1"),
@@ -85,7 +88,7 @@ pub fn visibility(ctx: &Context, cfg: &ModernModes, mode: Mode, mods: &[(String,
 }
 
 /// The editor's rows: the built-in panels, then the mods' windows not standing in for one of them.
-fn rows(mods: &[(String, String)]) -> Vec<(String, String)> {
+pub(super) fn rows(mods: &[(String, String)]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = PANELS.iter().map(|&(id, name)| (id.to_string(), name.to_string())).collect();
     for (k, label) in mods {
         if !out.iter().any(|o| &o.0 == k) {
