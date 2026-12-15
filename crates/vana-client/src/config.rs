@@ -726,6 +726,10 @@ pub struct Config {
     /// [`Self::thor_open_treasure`].
     #[serde(default = "default_on")]
     pub thor_loot_bubbles: bool,
+    /// Battle lines and item drops on the companion's All channel. Off, including a config saved
+    /// before this field existed. On puts them back on All as well as Battle & Loot.
+    #[serde(default)]
+    pub thor_battle_in_all: bool,
     /// The companion's Bestiary tab. On, the tab is in the row. Default on, including a config saved
     /// before this field existed. Off leaves it out of the row.
     #[serde(default = "default_on")]
@@ -1312,6 +1316,7 @@ impl Default for Config {
             thor_open_treasure: true,
             thor_treasure_at: 3,
             thor_loot_bubbles: true,
+            thor_battle_in_all: false,
             thor_bestiary_tab: true,
             thor_crossbar_top: false,
             thor_crossbar_top_migrated: true,
@@ -2340,6 +2345,18 @@ mod tests {
         let back: Config = serde_json::from_str(&serde_json::to_string(&five).unwrap()).unwrap();
         assert_eq!(back.thor_treasure_at, 5);
         assert!(back.thor_open_treasure, "the count and the switch are separate");
+    }
+
+    /// Battle and loot stay off All unless the setting says on, including a config saved before the field existed.
+    #[test]
+    fn battle_loot_stays_off_all() {
+        assert!(!Config::default().thor_battle_in_all);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(!old.thor_battle_in_all);
+        let on: Config = serde_json::from_str(r#"{"thor_battle_in_all": true}"#).unwrap();
+        assert!(on.thor_battle_in_all);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert!(back.thor_battle_in_all);
     }
 
     /// The Bestiary tab is on unless the setting says off, including a config saved before the field existed.

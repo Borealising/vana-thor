@@ -4121,7 +4121,10 @@ impl Host {
             use super::combat::{Filtered, NO_MODE, is_battle};
             let (mut text, mut mode, mut changed) = (text.to_string(), mode, false);
             for (name, lua, f, st) in &list {
-                let game_mode = (mode != NO_MODE && mode != super::combat::BATTLE_MODE).then_some(mode as u8);
+                // A loot line is stored with a high byte so the companion can move it. Mods still see no mode,
+                // which is what these prints had before that tag.
+                let game_mode = (mode != NO_MODE && mode != super::combat::BATTLE_MODE && !super::combat::is_loot(mode))
+                    .then_some(mode as u8);
                 st.borrow_mut().deadline = Some(std::time::Instant::now() + vm::FILTER_CAP);
                 let r = f.call::<mlua::MultiValue>((text.as_str(), game_mode, is_battle(mode)));
                 st.borrow_mut().deadline = None;

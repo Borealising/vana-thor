@@ -83,6 +83,8 @@ pub struct Settings {
     pub thor_treasure_at: u8,
     /// Lot and Pass above the bar on every tab (config `thor_loot_bubbles`). On by default.
     pub thor_loot_bubbles: bool,
+    /// Battle lines and item drops on All (config `thor_battle_in_all`). Off by default.
+    pub thor_battle_in_all: bool,
     /// The companion's Bestiary tab (config `thor_bestiary_tab`). On by default.
     pub thor_bestiary_tab: bool,
     /// Hotbars' crossbar on the game screen (config `thor_crossbar_top`). Off by default.
@@ -199,6 +201,7 @@ impl Settings {
             thor_open_treasure: c.thor_open_treasure,
             thor_treasure_at: c.thor_treasure_at.clamp(1, 10),
             thor_loot_bubbles: c.thor_loot_bubbles,
+            thor_battle_in_all: c.thor_battle_in_all,
             thor_bestiary_tab: c.thor_bestiary_tab,
             thor_crossbar_top: c.thor_crossbar_top,
             thor_map_names: c.thor_map_names,
@@ -240,6 +243,7 @@ impl Settings {
         c.thor_open_treasure = self.thor_open_treasure;
         c.thor_treasure_at = self.thor_treasure_at.clamp(1, 10);
         c.thor_loot_bubbles = self.thor_loot_bubbles;
+        c.thor_battle_in_all = self.thor_battle_in_all;
         c.thor_bestiary_tab = self.thor_bestiary_tab;
         c.thor_crossbar_top = self.thor_crossbar_top;
         c.thor_map_names = self.thor_map_names;
@@ -484,6 +488,8 @@ enum Val {
     TreasureAt,
     /// Lot and Pass above the bar while loot is waiting (config `thor_loot_bubbles`).
     LootBubbles,
+    /// Battle lines and item drops on the All channel (config `thor_battle_in_all`).
+    BattleInAll,
     /// The companion's Bestiary tab (config `thor_bestiary_tab`).
     BestiaryTab,
     /// Hotbars' crossbar on the game screen (config `thor_crossbar_top`).
@@ -1065,6 +1071,14 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Loot buttons on every tab",
             "Shows Lot and Pass on a card above the tab bar while an item in the treasure pool is still waiting, on every tab except Treasure. The buttons act on the oldest item still waiting. Off, those buttons stay on the Treasure tab. Separate from Open Treasure on new loot.",
             LootBubbles,
+            OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Show battle and loot in All",
+            "Battle lines and item drops (finds, lots, obtains, gil found, and items lost) also show on All. Off, they stay on Battle & Loot.",
+            BattleInAll,
             OFF_ON,
             Now,
         ),
@@ -2272,6 +2286,7 @@ impl SettingsUi {
             Val::OpenTreasure => self.s.thor_open_treasure as u32,
             Val::TreasureAt => u32::from(self.s.thor_treasure_at.clamp(1, 10)),
             Val::LootBubbles => self.s.thor_loot_bubbles as u32,
+            Val::BattleInAll => self.s.thor_battle_in_all as u32,
             Val::BestiaryTab => self.s.thor_bestiary_tab as u32,
             Val::CrossbarTop => self.s.thor_crossbar_top as u32,
             Val::MapNames => self.s.thor_map_names as u32,
@@ -2421,6 +2436,7 @@ impl SettingsUi {
             Val::OpenTreasure => self.s.thor_open_treasure = x != 0,
             Val::TreasureAt => self.s.thor_treasure_at = x.clamp(1, 10) as u8,
             Val::LootBubbles => self.s.thor_loot_bubbles = x != 0,
+            Val::BattleInAll => self.s.thor_battle_in_all = x != 0,
             Val::BestiaryTab => self.s.thor_bestiary_tab = x != 0,
             Val::CrossbarTop => self.s.thor_crossbar_top = x != 0,
             Val::MapNames => self.s.thor_map_names = x != 0,
