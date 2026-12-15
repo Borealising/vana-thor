@@ -266,6 +266,8 @@ enum Kind {
     RulesBack,
     /// Bestiary filters: 0 zone, 1 family, 2 NMs.
     Beast(u8),
+    /// One bestiary row. The index is into `beast_rows`. An unseen row does not open the card.
+    BeastRow(u16),
     /// One crossbar slot. The index is the layer times 8 plus the button.
     Cross(u8),
     /// A Crossbar setup, category, or Back button.
@@ -376,6 +378,13 @@ struct ZoneKind {
     nm: bool,
     x: f32,
     z: f32,
+}
+
+/// The bestiary card's kind. A row index would point at a different monster after a filter change.
+#[derive(Clone)]
+struct BeastPick {
+    zone: u16,
+    name: String,
 }
 
 pub struct Model {
@@ -576,7 +585,13 @@ pub struct Model {
     beast_key: u64,
     beast_head: String,
     beast_note: String,
-    beast_rows: Vec<(bool, String)>,
+    beast_rows: Vec<super::thor_bestiary::Row>,
+    /// The open detail card. The name is the kind, not a row index, so a filter change cannot swap it.
+    beast_card: Option<BeastPick>,
+    beast_scroll: f32,
+    beast_max: f32,
+    /// Wrapped lines from the last paint. The pad's Close button uses the same plate.
+    beast_lines: usize,
     /// When Hotbars was last asked for its slots. Not every frame. The live overlay uses the same cache.
     cross_at: Option<std::time::Instant>,
     /// A mix of that answer. A same-length edit still changes it. The dirty hash uses this and does not stat.
@@ -1082,6 +1097,10 @@ impl Model {
             beast_head: String::new(),
             beast_note: String::new(),
             beast_rows: Vec::new(),
+            beast_card: None,
+            beast_scroll: 0.0,
+            beast_max: 0.0,
+            beast_lines: 1,
             cross_at: None,
             cross_stamp: 0,
             cross_recast: false,
@@ -1378,6 +1397,15 @@ impl Model {
             note = note.wrapping_mul(131).wrapping_add(b as u64);
         }
         h = fold(fold(h, note), self.beast_family as u64);
+        if let Some(pick) = &self.beast_card {
+            let mut name = pick.zone as u64;
+            for b in pick.name.bytes().take(48) {
+                name = name.wrapping_mul(131).wrapping_add(b as u64);
+            }
+            h = fold(h, name);
+            h = fold(h, self.beast_scroll as u32 as u64);
+            h = fold(h, self.beast_lines as u64);
+        }
         h = fold(h, self.cross_edit_bits());
         if let Some(side) = self.cross_held {
             h = fold(h, side as u64 + 1);
@@ -2574,6 +2602,12 @@ impl Model {
             self.gear = None;
             return false;
         }
+        if self.beast_card.is_some() {
+            self.beast_card = None;
+            self.beast_scroll = 0.0;
+            self.hits_stale = true;
+            return false;
+        }
         if self.rules_open {
             self.close_rules();
             return false;
@@ -2727,7 +2761,9 @@ impl Model {
             }
             return;
         }
-        if self.help.is_none() {
+        if self.beast_card.is_some() && self.tab == super::thor_logic::BESTIARY_TAB {
+            self.beast_scroll = (self.beast_scroll - dy).clamp(0.0, self.beast_max);
+        } else if self.help.is_none() {
             if self.tab == 2 && matches!(self.press, Some(Kind::List)) {
                 self.party_scroll = (self.party_scroll - dy).clamp(0.0, self.party_max);
             } else if self.picker_open() && matches!(self.press, Some(Kind::List | Kind::GmRow(_))) {
@@ -2752,6 +2788,7 @@ impl Model {
                         | Kind::Cross(_)
                         | Kind::CrossRow(_)
                         | Kind::CrossBar(_)
+                        | Kind::BeastRow(_)
                 )
             ) {
                 // GM and Camps scroll in pixels. A drag that starts on a row bubble scrolls the pool.
@@ -2895,8 +2932,14 @@ impl Model {
             | super::thor_logic::TIME_TAB
             | super::thor_logic::PROGRESS_TAB
             | super::thor_logic::TREASURE_TAB
-            | super::thor_logic::BESTIARY_TAB
             | super::thor_logic::CROSSBAR_TAB => self.scroll = (self.scroll + dy).clamp(0.0, self.page_max),
+            super::thor_logic::BESTIARY_TAB => {
+                if self.beast_card.is_some() {
+                    self.beast_scroll = (self.beast_scroll + dy).clamp(0.0, self.beast_max);
+                } else {
+                    self.scroll = (self.scroll + dy).clamp(0.0, self.page_max);
+                }
+            }
             5 => {
                 let px = (rx * 360.0 * dt) as i32;
                 let py = (-ry * 360.0 * dt) as i32;
@@ -3004,6 +3047,15 @@ impl Model {
             let help_layout = thor_logic::help_page(&layout, bar.occlude);
             let card = thor_logic::help_frame(help_layout.body, help_layout.target, page.help_rows.max(1));
             if in_rect(p, help_layout.body) && !in_rect(p, card) {
+                return Some(Kind::Close);
+            }
+        }
+        if id.is_none() && self.beast_card.is_some() && self.tab == super::thor_logic::BESTIARY_TAB {
+            let bar = self.current_nav(&layout);
+            let help_layout = thor_logic::help_page(&layout, bar.occlude);
+            let plate = super::thor_bestiary::card_plate(help_layout.body, help_layout.target, self.beast_lines.max(1));
+            let close = super::thor_bestiary::close_at(plate, help_layout.target);
+            if in_rect(p, close) || (in_rect(p, help_layout.body) && !in_rect(p, plate)) {
                 return Some(Kind::Close);
             }
         }
@@ -3123,6 +3175,7 @@ impl Model {
             menu: self.server_menu,
             sheet: self.nav_sheet,
             card: self.help.is_some() || self.gear.is_some(),
+            beast: self.beast_card.is_some(),
             picker: self.picker_open() || matches!(self.ask, Some(super::thor_page::Ask::ZoneForMob)),
             pins: self.pins_open,
             maptools: self.map_tools,
@@ -3145,6 +3198,10 @@ impl Model {
             thor_logic::BackLayer::Card => {
                 self.help = None;
                 self.gear = None;
+            }
+            thor_logic::BackLayer::Beast => {
+                self.beast_card = None;
+                self.beast_scroll = 0.0;
             }
             thor_logic::BackLayer::Picker => self.picker_back(),
             thor_logic::BackLayer::Pins => {
@@ -3507,6 +3564,8 @@ impl Model {
         self.nav_sheet = false;
         self.help = None;
         self.gear = None;
+        self.beast_card = None;
+        self.beast_scroll = 0.0;
         self.scroll = 0.0;
         self.party_scroll = 0.0;
         self.key_scroll = 0.0;
@@ -3595,6 +3654,8 @@ impl Model {
                 self.hits_stale = true;
                 self.help = None;
                 self.gear = None;
+                self.beast_card = None;
+                self.beast_scroll = 0.0;
             }
             Kind::Bag(c) => {
                 self.hits_stale = true;
@@ -3936,7 +3997,20 @@ impl Model {
                 self.hits_stale = true;
             }
             Kind::RulesBack => self.close_rules(),
+            Kind::BeastRow(i) => {
+                if let Some(row) = self.beast_rows.get(i as usize)
+                    && !row.unseen
+                {
+                    self.beast_card = Some(BeastPick { zone: row.zone, name: row.name.clone() });
+                    self.beast_scroll = 0.0;
+                    self.beast_lines = 8;
+                    // The card is not in this frame's hits. The next tap reads the layout, including a tap outside it.
+                    self.hits_stale = true;
+                }
+            }
             Kind::Beast(i) => {
+                self.beast_card = None;
+                self.beast_scroll = 0.0;
                 self.beast_key = u64::MAX;
                 self.scroll = 0.0;
                 match i {
@@ -4867,6 +4941,10 @@ impl Model {
             rules_open: self.rules_open,
             loot_card: self.loot_show,
             bestiary_tab: self.bestiary_tab,
+            beast_card: self.beast_card.is_some(),
+            beast_lines: self.beast_lines.max(1),
+            beast_n: self.beast_rows.len(),
+            beast_note: !self.beast_note.is_empty(),
             picker: self.picker_open(),
             picker_zone: self.show_zone_button(),
             picker_rows: if self.picker_open() { self.pick_rows.len() } else { 0 },
@@ -4952,7 +5030,8 @@ impl Model {
         }
     }
 
-    /// Config `thor_bestiary_tab`. Turning it off while that page is showing goes back to the map.
+    /// Config `thor_bestiary_tab`. Turning it off while that page is showing goes back to the map
+    /// and closes a detail card, so the card cannot block Treasure or swallow Back from the map.
     fn note_bestiary_tab(&mut self, on: bool) {
         if self.bestiary_tab == on {
             return;
@@ -4962,6 +5041,8 @@ impl Model {
         if !on && self.tab == super::thor_logic::BESTIARY_TAB {
             self.tab = 0;
             self.scroll = 0.0;
+            self.beast_card = None;
+            self.beast_scroll = 0.0;
         }
     }
 
@@ -5099,7 +5180,7 @@ impl Model {
             map_tools: self.map_tools,
             sheet: self.nav_sheet || self.pins_open,
             rules: self.rules_open,
-            item_card: self.help.is_some() || self.gear.is_some(),
+            item_card: self.help.is_some() || self.gear.is_some() || self.beast_card.is_some(),
             chip: self.chip_action.is_some(),
             collapsed: self.menu_open,
             popup: self.popup.is_some(),
@@ -5228,6 +5309,7 @@ impl Model {
             || self.map_tools
             || self.rules_open
             || self.help.is_some()
+            || self.beast_card.is_some()
             || self.popup.is_some()
             || self.pins_open
             || self.menu_open
@@ -5553,7 +5635,7 @@ impl Model {
         self.beast_family_name = page.families.get(family).cloned().unwrap_or_default();
         self.beast_head = page.head;
         self.beast_note = page.note;
-        self.beast_rows = page.rows.into_iter().map(|r| (r.unseen, r.text)).collect();
+        self.beast_rows = page.rows;
         self.beast_key = beast_cache_key(
             world.bestiary.generation(),
             world.bestiary.mark(),
@@ -6244,45 +6326,123 @@ impl Model {
             self.button(gu, *r, &fit_label(gu, labels[i], r[2] - 8.0), Kind::Beast(i as u8));
         }
         if w.is_none() {
+            self.beast_card = None;
             self.page_max = 0.0;
             return;
         }
         gu.parts().0.set_clip(Some(list));
-        let row_h = (layout.target * 0.9).max(24.0);
+        let row_h = super::thor_bestiary::row_height(layout.target);
         let scroll = self.scroll;
-        let mut cy = 4.0_f32;
-        let n = self.beast_rows.len() + 1 + usize::from(!self.beast_note.is_empty());
-        for i in 0..n {
-            if !row_in(list, cy, row_h, scroll) {
-                cy += row_h;
-                continue;
-            }
-            let y = list[1] + cy - scroll;
-            let mid = y + (row_h - 16.0).max(0.0) / 2.0;
-            if i == 0 {
+        let note = !self.beast_note.is_empty();
+        let slots = 1 + usize::from(note) + self.beast_rows.len();
+        for slot in 0..slots {
+            let Some(rect) = super::thor_bestiary::row_rect(list, row_h, scroll, slot) else { continue };
+            let mid = rect[1] + (row_h - 16.0).max(0.0) / 2.0;
+            if slot == 0 {
                 let label = fit_label(gu, &self.beast_head, (list[2] - 16.0).max(1.0));
                 gu.companion_text(&label, list[0] + 8.0, mid, 0, WHITE);
-            } else if i == 1 && !self.beast_note.is_empty() {
+            } else if note && slot == 1 {
                 let label = fit_label(gu, &self.beast_note, (list[2] - 16.0).max(1.0));
                 gu.companion_text(&label, list[0] + 8.0, mid, 0, WHITE);
             } else {
-                let at = i - 1 - usize::from(!self.beast_note.is_empty());
-                if let Some((unseen, text)) = self.beast_rows.get(at) {
-                    let unseen = *unseen;
-                    if unseen {
-                        disc(gu, [list[0] + 16.0, y + row_h / 2.0], (row_h * 0.28).max(6.0), [0.35, 0.35, 0.4, 1.0]);
-                    }
-                    let room = (list[2] - if unseen { 36.0 } else { 16.0 }).max(1.0);
-                    let label = fit_label(gu, text, room);
-                    let x = list[0] + if unseen { 28.0 } else { 8.0 };
-                    gu.companion_text(&label, x, mid, 0, WHITE);
+                let at = slot - 1 - usize::from(note);
+                let painted = self.beast_rows.get(at).map(|row| (row.unseen, row.name.clone(), row.status.clone()));
+                if let Some((unseen, name, status)) = painted {
+                    self.paint_beast_row(gu, list, rect, unseen, &name, &status, mid, at);
                 }
             }
-            cy += row_h;
         }
         gu.parts().0.set_clip(None);
-        self.page_max = (cy - list[3]).max(0.0);
+        self.page_max = (super::thor_bestiary::list_content_h(slots, row_h) - list[3]).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.page_max);
+        self.paint_beast_card(gu, w, layout);
+    }
+
+    /// A dot and the name, with the short status on the right. The name is fitted; the status is not.
+    fn paint_beast_row(
+        &mut self,
+        gu: &mut GameUi,
+        list: [f32; 4],
+        rect: [f32; 4],
+        unseen: bool,
+        name: &str,
+        status: &str,
+        mid: f32,
+        index: usize,
+    ) {
+        let cy = rect[1] + rect[3] / 2.0;
+        let ink = if unseen {
+            [0.35, 0.35, 0.4, 1.0]
+        } else if status.starts_with('x') {
+            [0.95, 0.78, 0.25, 1.0]
+        } else {
+            [0.72, 0.78, 0.86, 1.0]
+        };
+        let rad = if unseen { (rect[3] * 0.28).max(6.0) } else { (rect[3] * 0.22).max(5.0) };
+        disc(gu, [list[0] + 16.0, cy], rad, ink);
+        let status_w = if status.is_empty() { 0.0 } else { gu.text_width(status) + 8.0 };
+        let name_x = list[0] + 28.0;
+        let right = list[0] + list[2] - 8.0;
+        let room = (right - status_w - name_x).max(1.0);
+        let label = fit_label(gu, name, room);
+        gu.companion_text(&label, name_x, mid, 0, WHITE);
+        if !status.is_empty() {
+            let ink = if status.starts_with('x') { YELLOW } else { GREY };
+            gu.companion_text(status, (right - gu.text_width(status)).max(name_x), mid, 0, ink);
+        }
+        if let Some(id) = u16::try_from(index).ok()
+            && let Some(hit) = clip_row(list, rect)
+        {
+            self.hits.push((hit, Kind::BeastRow(id)));
+        }
+    }
+
+    /// A solid plate over the page, the same kind of card as a treasure item. X, a tap outside, or Back closes it.
+    fn paint_beast_card(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        let Some(pick) = self.beast_card.clone() else { return };
+        let Some(world) = w else {
+            self.beast_card = None;
+            return;
+        };
+        let cat = super::gmdata::catalog();
+        let Some(detail) = super::thor_bestiary::detail(&world.bestiary, cat.as_deref(), pick.zone, &pick.name) else {
+            self.beast_card = None;
+            return;
+        };
+        let copy = super::thor_bestiary::card_copy(&detail);
+        let mut measure = |s: &str| gu.text_width(s);
+        // `layout` is already the page above the bar, the same rectangle the list uses.
+        let geom =
+            super::thor_bestiary::card_layout(layout.body, layout.target, &copy.title, &copy.lines, &mut measure);
+        self.beast_lines = geom.lines.len().max(1);
+        self.beast_max = geom.max_scroll;
+        self.beast_scroll = self.beast_scroll.clamp(0.0, self.beast_max);
+        let [x, y, fw, fh] = geom.plate;
+        gu.rect(x, y, fw, fh, [0.05, 0.06, 0.10, 1.0]);
+        self.hits.push((layout.body, Kind::Close));
+        self.hits.push((geom.plate, Kind::List));
+        gu.plain_frame(x, y, fw, fh);
+        // The title stays in the top band with the close control. The body scrolls under both.
+        gu.parts().0.set_clip(Some(geom.plate));
+        for line in geom.lines.iter().take(geom.title_n) {
+            if line.y + 16.0 < y || line.y > y + fh {
+                continue;
+            }
+            gu.companion_text(&line.text, line.x, line.y, 0, WHITE);
+        }
+        gu.parts().0.set_clip(Some(geom.body_clip));
+        let scroll = self.beast_scroll;
+        let clip_top = geom.body_clip[1];
+        let clip_bot = geom.body_clip[1] + geom.body_clip[3];
+        for line in geom.lines.iter().skip(geom.title_n) {
+            let ly = line.y - scroll;
+            if ly + 16.0 < clip_top || ly > clip_bot {
+                continue;
+            }
+            gu.companion_text(&line.text, line.x, ly, 0, WHITE);
+        }
+        gu.parts().0.set_clip(None);
+        self.button(gu, geom.close, "x", Kind::Close);
     }
 
     /// The items this paint drew. A finger or a held button leaves the last draw alone, so the
@@ -12025,6 +12185,7 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::LootRules => 62 << 16,
         Wid::RulesBack => 63 << 16,
         Wid::Beast(i) => 55 << 16 | i as u64,
+        Wid::BeastRow(i) => 69 << 16 | i as u64,
         Wid::Cross(i) => 56 << 16 | i as u64,
         Wid::CrossBar(i) => 57 << 16 | i as u64,
         Wid::CrossRow(i) => 58u64 << 16 | i as u64,
@@ -12129,6 +12290,7 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::LootRules => Kind::LootRules,
         Wid::RulesBack => Kind::RulesBack,
         Wid::Beast(i) => Kind::Beast(i),
+        Wid::BeastRow(i) => Kind::BeastRow(i),
         Wid::Cross(i) => Kind::Cross(i),
         Wid::CrossBar(i) => Kind::CrossBar(i),
         Wid::CrossRow(i) => Kind::CrossRow(i),
@@ -15515,6 +15677,55 @@ mod tests {
     }
 
     #[test]
+    fn the_bestiary_card_opens_from_the_pad_and_back_closes_it() {
+        let mut m = Model::new();
+        m.tab = thor_logic::BESTIARY_TAB;
+        m.beast_rows = vec![
+            super::super::thor_bestiary::Row { unseen: true, name: "???".into(), status: String::new(), zone: 100 },
+            super::super::thor_bestiary::Row {
+                unseen: false,
+                name: "Funguar".into(),
+                status: "seen".into(),
+                zone: 100,
+            },
+            super::super::thor_bestiary::Row { unseen: false, name: "Hare".into(), status: "x2".into(), zone: 101 },
+        ];
+        m.focus = Some(super::super::thor_focus::Wid::BeastRow(0));
+        let layout = thor_logic::screen_layout([1240, 1080], 2.5);
+        let mut span = 1.0;
+        m.apply_pad(&[3], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        assert!(m.beast_card.is_none(), "an unseen row does not open the card");
+        m.prev_pad.clear();
+        m.focus = Some(super::super::thor_focus::Wid::BeastRow(1));
+        m.apply_pad(&[3], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        assert_eq!(m.beast_card.as_ref().map(|p| p.name.as_str()), Some("Funguar"));
+        assert!(m.system_back(None));
+        assert!(m.beast_card.is_none(), "Back closes the card");
+        m.beast_card = Some(super::BeastPick { zone: 101, name: "Hare".into() });
+        assert!(!m.pad_back(), "pad Back stays on the companion");
+        assert!(m.beast_card.is_none());
+    }
+
+    #[test]
+    fn hiding_the_bestiary_tab_drops_the_open_card() {
+        let mut m = Model::new();
+        m.tab = thor_logic::BESTIARY_TAB;
+        m.beast_card = Some(super::BeastPick { zone: 100, name: "Funguar".into() });
+        m.beast_scroll = 18.0;
+        assert!(m.pool_blocked(None), "an open card holds treasure auto-open");
+        assert!(m.loot_gate(None).item_card, "an open card hides the loot card");
+        m.note_bestiary_tab(false);
+        assert_eq!(m.tab, 0, "the page returns to the map");
+        assert!(m.beast_card.is_none(), "the card does not stay open on the map");
+        assert_eq!(m.beast_scroll, 0.0);
+        assert!(!m.bestiary_tab);
+        assert!(!m.pool_blocked(None), "treasure auto-open is free once the card is gone");
+        assert!(!m.loot_gate(None).item_card, "the loot card is not blocked by a hidden bestiary card");
+        assert!(!m.system_back(None), "Android Back reaches the game");
+        assert!(m.pad_back(), "pad B reaches the game");
+    }
+
+    #[test]
     fn back_closes_loot_rules_a_map_card_and_the_chip_row() {
         let mut m = Model::new();
         m.tab = thor_logic::TREASURE_TAB;
@@ -15579,6 +15790,9 @@ mod tests {
         m.help = Some((1, 0, 0, false));
         assert!(m.pool_blocked(None));
         m.help = None;
+        m.beast_card = Some(super::BeastPick { zone: 100, name: "Funguar".into() });
+        assert!(m.pool_blocked(None), "an open bestiary card holds the treasure switch");
+        m.beast_card = None;
         m.popup = Some(super::MapPopup {
             name: "A".into(),
             extra: String::new(),

@@ -134,6 +134,8 @@ pub enum Wid {
     RulesBack,
     /// Bestiary filters: 0 zone, 1 family, 2 NMs.
     Beast(u8),
+    /// One Bestiary row. The index is into the list that was drawn.
+    BeastRow(u16),
     /// One crossbar slot. The index is the layer times 8 plus the button.
     Cross(u8),
     /// A Crossbar setup, category, or Back button.
@@ -244,6 +246,14 @@ pub struct FocusIn {
     pub rules_open: bool,
     /// The Bestiary tab is in the row. Tests that build a page with `..default()` keep it on.
     pub bestiary_tab: bool,
+    /// The Bestiary detail card is open. Focus stays on Close.
+    pub beast_card: bool,
+    /// Wrapped lines in that card. Sizes the plate the same way the paint does.
+    pub beast_lines: usize,
+    /// Data rows on the Bestiary list.
+    pub beast_n: usize,
+    /// The gm-data note has a row under the header.
+    pub beast_note: bool,
     /// A GM picker is using the keyboard page: keys sit under the list.
     pub picker: bool,
     /// The monster picker shows a zone button above the list.
@@ -306,6 +316,10 @@ impl Default for FocusIn {
             treasure_tab: true,
             rules_open: false,
             bestiary_tab: true,
+            beast_card: false,
+            beast_lines: 1,
+            beast_n: 0,
+            beast_note: false,
             picker: false,
             picker_zone: false,
             picker_rows: 0,
@@ -1084,6 +1098,13 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         push_nav(&mut out, &help_layout, page, &pins, pin_n);
         return out;
     }
+    if page.beast_card && page.tab == thor_logic::BESTIARY_TAB {
+        let help_layout = thor_logic::help_page(layout, bar.occlude);
+        let plate = super::thor_bestiary::card_plate(help_layout.body, help_layout.target, page.beast_lines.max(1));
+        push(&mut out, Wid::Close, super::thor_bestiary::close_at(plate, help_layout.target));
+        push_nav(&mut out, &help_layout, page, &pins, pin_n);
+        return out;
+    }
     // The same rectangle `draw` uses. While the loot card is up the page stops at the card,
     // not at the pill, so a fixed footer is not a focus stop under the card.
     let loot =
@@ -1129,9 +1150,19 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         }
         thor_logic::BESTIARY_TAB => {
             let (list, buttons) = super::thor_bestiary::bar(page_layout.body, page_layout.target, page_layout.gap);
-            push(&mut out, Wid::List, list);
+            if page.beast_n == 0 {
+                push(&mut out, Wid::List, list);
+            }
             for (i, r) in buttons.iter().enumerate() {
                 push(&mut out, Wid::Beast(i as u8), *r);
+            }
+            let row_h = super::thor_bestiary::row_height(page_layout.target);
+            let note = usize::from(page.beast_note);
+            for i in 0..page.beast_n {
+                let Some(id) = u16::try_from(i).ok() else { continue };
+                if let Some(r) = super::thor_bestiary::row_rect(list, row_h, page.list_scroll, 1 + note + i) {
+                    push(&mut out, Wid::BeastRow(id), r);
+                }
             }
         }
         thor_logic::CROSSBAR_TAB => push(&mut out, Wid::List, page_layout.body),
@@ -2110,5 +2141,22 @@ mod tests {
         let from = ws.iter().position(|w| w.id == Wid::List).unwrap();
         let up = step(&ws, from, Dir::Up).expect("a chip is above the table");
         assert!(matches!(ws[up].id, Wid::Time(_)), "up from the table landed on {:?}", ws[up].id);
+    }
+
+    #[test]
+    fn bestiary_rows_open_from_the_pad_and_close_is_on_the_card() {
+        let layout = thor_logic::screen_layout([1240, 1080], 2.5);
+        let page = FocusIn { tab: thor_logic::BESTIARY_TAB, beast_n: 4, ..FocusIn::default() };
+        let ws = widgets(&layout, &page);
+        assert!(ws.iter().any(|w| w.id == Wid::BeastRow(0)));
+        assert!(ws.iter().any(|w| w.id == Wid::BeastRow(3)));
+        let from = ws.iter().position(|w| w.id == Wid::BeastRow(0)).unwrap();
+        assert_eq!(ws[step(&ws, from, Dir::Down).unwrap()].id, Wid::BeastRow(1));
+        let open = FocusIn { tab: thor_logic::BESTIARY_TAB, beast_card: true, beast_lines: 8, ..FocusIn::default() };
+        let ws = widgets(&layout, &open);
+        assert!(ws.iter().any(|w| w.id == Wid::Close), "focus inside the card reaches Close");
+        assert!(ws.iter().all(|w| !matches!(w.id, Wid::BeastRow(_))));
+        let close = ws.iter().position(|w| w.id == Wid::Close).unwrap();
+        assert!(step(&ws, close, Dir::Down).or_else(|| step(&ws, close, Dir::Up)).is_some());
     }
 }

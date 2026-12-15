@@ -17,8 +17,10 @@ use super::gmdata::{self, Catalog};
 
 const KIND_CAP: usize = 4096;
 const NAME_CAP: usize = 48;
-/// One saved line: `S`, a zone, a name of `NAME_CAP` chars (four bytes each), a defeat count and a date.
-const LINE_CAP: usize = 2 + 1 + 5 + 1 + NAME_CAP * 4 + 1 + 10 + 1 + 10 + 1;
+/// One saved line: `S`, a zone, a name of `NAME_CAP` chars (four bytes each), a defeat count,
+/// the first defeat, the last defeat and the first time it was seen. The last two dates are
+/// optional, so a file written before them still loads.
+const LINE_CAP: usize = 2 + 1 + 5 + 1 + NAME_CAP * 4 + 1 + 10 + 1 + 10 + 1 + 10 + 1 + 10 + 1;
 const FILE_CAP: u64 = 16 + (KIND_CAP * LINE_CAP) as u64;
 const SAVE_GAP: Duration = Duration::from_secs(1);
 const OBSERVE_GAP: Duration = Duration::from_secs(1);
@@ -57,7 +59,12 @@ struct Kind {
     zone: u16,
     name: String,
     defeats: u32,
+    /// First defeat, `YYYY-MM-DD`. Empty until the first one.
     first: String,
+    /// Last defeat. Empty on a file saved before this field existed.
+    last: String,
+    /// First time this kind was seen. Empty on a file saved before this field existed.
+    seen: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -116,22 +123,51 @@ impl Book {
     /// Records a kind that was on screen or on Wide Scan. A bad name is ignored.
     /// A kind already recorded does not allocate a row (the lookup key is the only new string).
     pub fn see(&mut self, zone: u16, name: &str) {
+        self.note_seen(zone, name, "");
+    }
+
+    /// Like [`Self::see`], and keeps `when` as the first-seen date when that date is still empty
+    /// and this kind has not already been defeated.
+    fn note_seen(&mut self, zone: u16, name: &str, when: &str) {
+        let when = clean_date(when);
         let name = name.trim();
         if !name_ok(name) {
             return;
         }
         let key = index_key(zone, name);
-        if self.index.contains_key(&key) || self.kinds.len() >= KIND_CAP {
+        if let Some(&at) = self.index.get(&key) {
+            if when.is_empty() {
+                return;
+            }
+            // An older line already has a defeat and a blank seen date. Filling it now would
+            // put First seen after First defeated. The card shows "-" instead.
+            if let Some(kind) = self.kinds.get_mut(at)
+                && seen_is_open(kind)
+            {
+                kind.seen = when;
+                self.dirty = true;
+                self.seq = self.seq.wrapping_add(1);
+            }
+            return;
+        }
+        if self.kinds.len() >= KIND_CAP {
             return;
         }
         let at = self.kinds.len();
-        self.kinds.push(Kind { zone, name: name.to_string(), defeats: 0, first: String::new() });
+        self.kinds.push(Kind {
+            zone,
+            name: name.to_string(),
+            defeats: 0,
+            first: String::new(),
+            last: String::new(),
+            seen: when,
+        });
         self.index.insert(key, at);
         self.dirty = true;
         self.seq = self.seq.wrapping_add(1);
     }
 
-    /// A kill of a kind we accept. The first one keeps its date.
+    /// A kill of a kind we accept. The first one keeps its date. Each one updates the last date.
     pub fn defeat(&mut self, zone: u16, name: &str, date: &str) {
         let name = name.trim();
         if !name_ok(name) {
@@ -141,9 +177,19 @@ impl Book {
             self.see(zone, name);
         }
         let Some(kind) = self.find_mut(zone, name) else { return };
+        let date = clean_date(date);
+        // Read this before the count moves. A new kind takes the defeat date as first seen.
+        // An older line that already has defeats keeps a blank seen date.
+        let open = seen_is_open(kind);
         kind.defeats = kind.defeats.saturating_add(1);
         if kind.first.is_empty() {
-            kind.first = date.chars().filter(|c| c.is_ascii_digit() || *c == '-').take(10).collect();
+            kind.first = date.clone();
+        }
+        if !date.is_empty() {
+            kind.last = date.clone();
+        }
+        if open {
+            kind.seen = date;
         }
         self.dirty = true;
         self.seq = self.seq.wrapping_add(1);
@@ -173,6 +219,15 @@ fn index_key(zone: u16, name: &str) -> (u16, String) {
 
 fn name_ok(name: &str) -> bool {
     !name.is_empty() && name.chars().count() <= NAME_CAP && !name.chars().any(|c| c.is_control() || c == '\t')
+}
+
+fn clean_date(date: &str) -> String {
+    date.chars().filter(|c| c.is_ascii_digit() || *c == '-').take(10).collect()
+}
+
+/// A first-seen date may be written only while the kind has none, and no defeat yet.
+fn seen_is_open(kind: &Kind) -> bool {
+    kind.seen.is_empty() && kind.first.is_empty() && kind.defeats == 0
 }
 
 /// `who` is `clean(world)-clean(name)`. Compared without building a new string.
@@ -270,15 +325,20 @@ pub fn parse(text: &str) -> Book {
         let name = cols.next().unwrap_or("");
         let defeats: u32 = cols.next().unwrap_or("0").parse().unwrap_or(0);
         let first = cols.next().unwrap_or("");
+        // Missing columns are an older file. A column past first-seen is not this format.
+        let last = cols.next().unwrap_or("");
+        let seen_on = cols.next().unwrap_or("");
         if cols.next().is_some() {
             continue;
         }
         book.see(zone, name);
-        if defeats > 0 {
-            if let Some(kind) = book.find_mut(zone, name) {
+        if let Some(kind) = book.find_mut(zone, name) {
+            if defeats > 0 {
                 kind.defeats = defeats;
-                kind.first = first.chars().filter(|c| c.is_ascii_digit() || *c == '-').take(10).collect();
+                kind.first = clean_date(first);
+                kind.last = clean_date(last);
             }
+            kind.seen = clean_date(seen_on);
         }
     }
     book.dirty = false;
@@ -295,7 +355,10 @@ pub fn save_at(path: &Path, book: &Book) -> bool {
     }
     let mut text = String::from("V1\n");
     for kind in &book.kinds {
-        text.push_str(&format!("S\t{}\t{}\t{}\t{}\n", kind.zone, kind.name, kind.defeats, kind.first));
+        text.push_str(&format!(
+            "S\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            kind.zone, kind.name, kind.defeats, kind.first, kind.last, kind.seen
+        ));
     }
     let mut tmp_name = path.as_os_str().to_owned();
     tmp_name.push(".tmp");
@@ -379,15 +442,16 @@ pub fn observe(w: &mut World, tab_on: bool) {
         }
         w.bestiary.looked = Some(now);
         let zone = w.pos_zone;
+        let date = today();
         let mut book = std::mem::take(&mut w.bestiary);
         for e in w.entities.values() {
             if from_entity(e.mob) {
-                book.see(zone, &e.name);
+                book.note_seen(zone, &e.name, &date);
             }
         }
         for e in w.scan.entries.values() {
             if from_scan(e.kind) {
-                book.see(zone, &e.name);
+                book.note_seen(zone, &e.name, &date);
             }
         }
         if book.dirty {
@@ -451,7 +515,16 @@ pub fn on_battle(w: &mut World, actor: u32, actor_index: u16, target: u32, messa
 #[derive(Clone, Debug)]
 pub struct Row {
     pub unseen: bool,
-    pub text: String,
+    /// The monster's name, or `???` when it has not been seen.
+    pub name: String,
+    /// `x12` when defeated, `seen` when only seen, empty when unseen.
+    pub status: String,
+    pub zone: u16,
+}
+
+/// The short mark on the right of a row. Family, zone and level stay on the card.
+pub fn row_status(defeats: u32) -> String {
+    if defeats > 0 { format!("x{defeats}") } else { "seen".into() }
 }
 
 #[derive(Clone, Debug)]
@@ -464,7 +537,6 @@ pub struct View {
 
 /// The page for these filters. `family` 0 is every family. Current zone's rows come first.
 pub fn view(book: &Book, cat: Option<&Catalog>, zone: u16, all_zones: bool, family: usize, nm_only: bool) -> View {
-    let zone_name = |id: u16| cat.and_then(|c| c.zone_name(id)).unwrap_or("").to_string();
     let mut families = vec!["All".to_string()];
     if let Some(cat) = cat {
         let mut names: Vec<String> = cat
@@ -525,22 +597,12 @@ pub fn view(book: &Book, cat: Option<&Catalog>, zone: u16, all_zones: bool, fami
         });
         for m in mobs {
             let kind = book.find(m.zone, &m.name);
-            let defeats = kind.map(|k| k.defeats).unwrap_or(0);
             if kind.is_none() {
-                rows.push(Row { unseen: true, text: "???".into() });
+                rows.push(Row { unseen: true, name: "???".into(), status: String::new(), zone: m.zone });
                 continue;
             }
-            let place = zone_name(m.zone);
-            let fam = if m.family.is_empty() { String::new() } else { format!("  {}", m.family) };
-            let levels = gmdata::level_span(m.lo, m.hi);
-            let beat = if defeats > 0 {
-                let when = kind.map(|k| k.first.as_str()).unwrap_or("");
-                format!("  defeated {defeats}  {when}")
-            } else {
-                String::new()
-            };
-            let nm = if m.nm { "NM " } else { "" };
-            rows.push(Row { unseen: false, text: format!("{nm}{}{fam}  {place}  {levels}{beat}", m.name) });
+            let defeats = kind.map(|k| k.defeats).unwrap_or(0);
+            rows.push(Row { unseen: false, name: m.name.clone(), status: row_status(defeats), zone: m.zone });
         }
     } else {
         for k in &book.kinds {
@@ -565,8 +627,7 @@ pub fn view(book: &Book, cat: Option<&Catalog>, zone: u16, all_zones: bool, fami
                 .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
         });
         for k in kinds {
-            let beat = if k.defeats > 0 { format!("  defeated {}  {}", k.defeats, k.first) } else { String::new() };
-            rows.push(Row { unseen: false, text: format!("{}  zone {}{beat}", k.name, k.zone) });
+            rows.push(Row { unseen: false, name: k.name.clone(), status: row_status(k.defeats), zone: k.zone });
         }
     }
     let head = if cat.is_some() {
@@ -603,6 +664,213 @@ pub fn bar(body: [f32; 4], target: f32, gap: f32) -> ([f32; 4], [[f32; 4]; 3]) {
 }
 
 pub const FILTERS: [&str; 3] = ["Zone", "Family", "NMs"];
+
+/// One list row. Matches the paint: a row that is not fully inside the list is not drawn.
+pub fn row_height(target: f32) -> f32 {
+    (target * 0.9).max(24.0)
+}
+
+pub fn list_content_h(slots: usize, row_h: f32) -> f32 {
+    4.0 + slots as f32 * row_h
+}
+
+pub fn row_rect(list: [f32; 4], row_h: f32, scroll: f32, slot: usize) -> Option<[f32; 4]> {
+    let y = list[1] + 4.0 + slot as f32 * row_h - scroll;
+    if y >= list[1] - 0.4 && y + row_h <= list[1] + list[3] + 0.4 { Some([list[0], y, list[2], row_h]) } else { None }
+}
+
+/// What the detail card says. `None` when this kind has not been seen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Detail {
+    pub title: String,
+    pub family: String,
+    /// This zone first, then every other zone that has the same name.
+    pub zones: String,
+    pub levels: String,
+    pub nm: bool,
+    pub defeats: u32,
+    pub first: String,
+    pub last: String,
+    pub seen: String,
+}
+
+pub fn detail(book: &Book, cat: Option<&Catalog>, zone: u16, name: &str) -> Option<Detail> {
+    let kind = book.find(zone, name)?;
+    let title = kind.name.clone();
+    let defeats = kind.defeats;
+    let first = kind.first.clone();
+    let last = kind.last.clone();
+    let seen = kind.seen.clone();
+    let mut family = String::new();
+    let mut nm = false;
+    let mut zone_names = Vec::new();
+    let mut level_names = Vec::new();
+    if let Some(cat) = cat {
+        let mut mobs: Vec<&gmdata::Mob> =
+            cat.all_mobs().iter().filter(|m| m.name.eq_ignore_ascii_case(&title)).collect();
+        mobs.sort_by_key(|m| (m.zone != zone, m.zone));
+        for m in mobs {
+            if m.zone == zone {
+                family.clone_from(&m.family);
+                nm = m.nm;
+            }
+            zone_names.push(zone_label(Some(cat), m.zone));
+            let span = gmdata::level_span(m.lo, m.hi);
+            if !level_names.contains(&span) {
+                level_names.push(span);
+            }
+        }
+    }
+    if zone_names.is_empty() {
+        let mut ids: Vec<u16> =
+            book.kinds.iter().filter(|k| k.name.eq_ignore_ascii_case(&title)).map(|k| k.zone).collect();
+        ids.sort_by_key(|z| (*z != zone, *z));
+        ids.dedup();
+        for id in ids {
+            zone_names.push(zone_label(None, id));
+        }
+    }
+    Some(Detail {
+        title,
+        family,
+        zones: zone_names.join(", "),
+        levels: level_names.join(", "),
+        nm,
+        defeats,
+        first,
+        last,
+        seen,
+    })
+}
+
+fn zone_label(cat: Option<&Catalog>, id: u16) -> String {
+    cat.and_then(|c| c.zone_name(id))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Zone {id}"))
+}
+
+fn date_text(date: &str) -> &str {
+    if date.is_empty() { "-" } else { date }
+}
+
+/// Lines under the title. The drops band is not one of them.
+pub struct CardCopy {
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
+pub fn card_copy(d: &Detail) -> CardCopy {
+    let mut lines = Vec::new();
+    if !d.family.is_empty() {
+        lines.push(format!("Family  {}", d.family));
+    }
+    if !d.zones.is_empty() {
+        lines.push(format!("Zone  {}", d.zones));
+    }
+    if !d.levels.is_empty() {
+        lines.push(format!("Level  {}", d.levels));
+    }
+    if d.nm {
+        lines.push("NM".into());
+    }
+    lines.push(format!("Defeated  {}", d.defeats));
+    lines.push(format!("First defeated  {}", date_text(&d.first)));
+    lines.push(format!("Last defeated  {}", date_text(&d.last)));
+    lines.push(format!("First seen  {}", date_text(&d.seen)));
+    CardCopy { title: d.title.clone(), lines }
+}
+
+const TEXT_LINE: f32 = 16.0;
+
+#[derive(Clone, Debug)]
+pub struct CardLine {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    /// The width this line was wrapped to.
+    pub width: f32,
+}
+
+/// The plate, in the same shape as the treasure item card. `drops` is an empty band under the
+/// text for a later job. `y` on a line and on `drops` is the unscrolled position. The first
+/// `title_n` lines stay put, beside the close control. The rest, and `drops`, scroll inside
+/// `body_clip`.
+#[derive(Clone, Debug)]
+pub struct CardLayout {
+    pub plate: [f32; 4],
+    pub close: [f32; 4],
+    /// Leading `lines` that are the title. They do not scroll.
+    pub title_n: usize,
+    /// Scrolling body and drops. Its top is under the title and under the close control.
+    pub body_clip: [f32; 4],
+    pub lines: Vec<CardLine>,
+    pub drops: [f32; 4],
+    pub content_h: f32,
+    pub max_scroll: f32,
+}
+
+/// `text_lines` is the wrapped title and body. One more row is kept for drops.
+pub fn card_plate(body: [f32; 4], target: f32, text_lines: usize) -> [f32; 4] {
+    super::thor_logic::help_frame(body, target, text_lines.saturating_add(1).max(1))
+}
+
+pub fn close_at(plate: [f32; 4], target: f32) -> [f32; 4] {
+    let bh = target.min(plate[3]).max(1.0);
+    let bw = bh.min(plate[2]);
+    let close_h = (bh * 0.85).min((plate[3] - 4.0).max(1.0));
+    [(plate[0] + plate[2] - bw - 2.0).max(plate[0]), plate[1] + 2.0, bw, close_h]
+}
+
+pub fn card_layout(
+    body: [f32; 4],
+    target: f32,
+    title: &str,
+    lines: &[String],
+    measure: &mut dyn FnMut(&str) -> f32,
+) -> CardLayout {
+    let probe = card_plate(body, target, 1);
+    let plate_w = probe[2];
+    // The close control is never wider than the target or the plate, so the title stays clear of it.
+    let close_w = target.min(plate_w);
+    let title_w = (plate_w - close_w - 16.0).max(1.0);
+    let body_w = (plate_w - 16.0).max(1.0);
+    let wrapped_title =
+        if title.is_empty() { Vec::new() } else { super::thor_chat::wrap_text(title, title_w, measure) };
+    let mut wrapped_body = Vec::new();
+    for line in lines {
+        let rows = super::thor_chat::wrap_text(line, body_w, measure);
+        if rows.is_empty() {
+            wrapped_body.push(String::new());
+        } else {
+            wrapped_body.extend(rows);
+        }
+    }
+    let n = wrapped_title.len() + wrapped_body.len();
+    let plate = card_plate(body, target, n);
+    let close = close_at(plate, target);
+    let title_n = wrapped_title.len();
+    let mut out = Vec::new();
+    let mut y = 4.0_f32;
+    for text in &wrapped_title {
+        out.push(CardLine { text: text.clone(), x: plate[0] + 8.0, y: plate[1] + y, width: title_w });
+        y += TEXT_LINE;
+    }
+    // The title and the close control stay in a fixed band. Body text starts under both.
+    y = y.max(2.0 + close[3] + 4.0);
+    let body_top = plate[1] + y;
+    let body_h = (plate[1] + plate[3] - body_top).max(0.0);
+    let body_clip = [plate[0], body_top, plate[2], body_h];
+    for text in &wrapped_body {
+        out.push(CardLine { text: text.clone(), x: plate[0] + 8.0, y: plate[1] + y, width: body_w });
+        y += TEXT_LINE;
+    }
+    let drops = [plate[0] + 8.0, plate[1] + y, body_w, TEXT_LINE];
+    y += TEXT_LINE + 4.0;
+    let content_h = y;
+    let max_scroll = (content_h - plate[3]).max(0.0);
+    CardLayout { plate, close, title_n, body_clip, lines: out, drops, content_h, max_scroll }
+}
 
 #[cfg(test)]
 mod tests {
@@ -660,6 +928,7 @@ mod tests {
         assert_eq!(loaded.defeats(100, "Wild Rabbit"), 1);
         assert!(loaded.seen(100, "Forest Hare"));
         assert_eq!(loaded.defeated_count(), 1);
+        assert_eq!(detail(&loaded, None, 100, "Wild Rabbit").unwrap().seen, "2026-01-02");
         assert!(!loaded.dirty);
         std::fs::write(&path, b"nope\nS\t100\tWild Rabbit\t1\t2026-01-02\n").unwrap();
         let bad = load_at(&path);
@@ -697,7 +966,8 @@ mod tests {
         let page = view(&book, None, 100, false, 0, false);
         assert!(page.note.contains("gm-data"));
         assert_eq!(page.rows.len(), 1);
-        assert!(page.rows[0].text.contains("Wild Rabbit"));
+        assert_eq!(page.rows[0].name, "Wild Rabbit");
+        assert_eq!(page.rows[0].status, "x1");
         assert!(!page.rows[0].unseen);
         let cat = gmdata::parse(
             "V1\nZ\t100\tWest Ronfaure\nM\t100\t0\t2\t4\t1\tWild Rabbit\tRabbit\nM\t100\t1\t3\t5\t9\tJack\n",
@@ -705,12 +975,14 @@ mod tests {
         .unwrap();
         let page = view(&book, Some(&cat), 100, false, 0, false);
         assert!(page.note.is_empty());
-        assert!(page.rows.iter().any(|r| r.unseen && r.text == "???"));
-        assert!(page.rows.iter().any(|r| r.text.contains("Wild Rabbit") && r.text.contains("Rabbit")));
+        assert!(page.rows.iter().any(|r| r.unseen && r.name == "???" && r.status.is_empty()));
+        let rabbit = page.rows.iter().find(|r| r.name == "Wild Rabbit").unwrap();
+        assert_eq!(rabbit.status, "x1");
+        assert!(!rabbit.status.contains("Rabbit") && !rabbit.name.contains("Ronfaure"));
         assert!(page.head.contains("Seen 1/2"));
         assert!(page.head.contains("This zone 1/2"));
         let nms = view(&book, Some(&cat), 100, false, 0, true);
-        assert!(nms.rows.iter().all(|r| r.unseen || r.text.starts_with("NM ")));
+        assert!(nms.rows.iter().all(|r| r.unseen));
         // Overall counts stay overall when the row list is filtered, and when another zone is in the book.
         let wide = gmdata::parse(
             "V1\nZ\t100\tWest\nZ\t101\tEast\nM\t100\t0\t1\t2\t1\tWild Rabbit\tRabbit\nM\t101\t0\t1\t2\t1\tBeetle\tBeetle\n",
@@ -724,5 +996,200 @@ mod tests {
         assert!(zone_page.head.contains("Seen 1/2"));
         assert!(zone_page.head.contains("This zone 1/1"));
         assert_eq!(zone_page.rows.len(), 1);
+    }
+
+    #[test]
+    fn row_status_is_short_and_the_card_keeps_the_rest() {
+        let mut book = Book::default();
+        book.note_seen(100, "Forest Hare", "2026-01-01");
+        book.defeat(100, "Forest Hare", "2026-01-03");
+        book.defeat(100, "Forest Hare", "2026-01-04");
+        book.see(100, "Wild Rabbit");
+        let page = view(&book, None, 100, false, 0, false);
+        let hare = page.rows.iter().find(|r| r.name == "Forest Hare").unwrap();
+        let rabbit = page.rows.iter().find(|r| r.name == "Wild Rabbit").unwrap();
+        assert_eq!(hare.status, "x2");
+        assert_eq!(rabbit.status, "seen");
+        assert!(page.rows.iter().all(|r| !r.name.contains("Zone") && r.status.chars().count() < 12));
+        let d = detail(&book, None, 100, "Forest Hare").unwrap();
+        assert_eq!(d.defeats, 2);
+        assert_eq!(d.first, "2026-01-03");
+        assert_eq!(d.last, "2026-01-04");
+        assert_eq!(d.seen, "2026-01-01");
+        assert!(detail(&book, None, 100, "Nobody").is_none());
+        let cat = gmdata::parse(
+            "V1\nZ\t100\tWest Ronfaure\nZ\t101\tEast Ronfaure\nM\t100\t1\t4\t6\t1\tForest Funguar\tFunguar\nM\t101\t0\t8\t10\t2\tForest Funguar\tFunguar\n",
+        )
+        .unwrap();
+        book.see(100, "Forest Funguar");
+        let d = detail(&book, Some(&cat), 100, "Forest Funguar").unwrap();
+        assert_eq!(d.family, "Funguar");
+        assert!(d.nm);
+        assert!(d.zones.starts_with("West Ronfaure"));
+        assert!(d.zones.contains("East Ronfaure"));
+        assert!(d.levels.contains("4-6") && d.levels.contains("8-10"));
+        let copy = card_copy(&d);
+        assert_eq!(copy.title, "Forest Funguar");
+        assert!(copy.lines.iter().any(|l| l.contains("Funguar") && l.starts_with("Family")));
+        assert!(copy.lines.iter().any(|l| l == "NM"));
+        assert!(copy.lines.iter().all(|l| !l.contains("Drops")));
+    }
+
+    #[test]
+    fn an_older_bestiary_file_still_loads() {
+        let dir = std::env::temp_dir().join(format!("thor-beast-old-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("A-B.txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, b"V1\nS\t100\tWild Rabbit\t2\t2026-02-01\nS\t100\tForest Hare\t0\t\n").unwrap();
+        let old = load_at(&path);
+        assert_eq!(old.defeats(100, "Wild Rabbit"), 2);
+        assert!(old.seen(100, "Forest Hare"));
+        let rabbit = detail(&old, None, 100, "Wild Rabbit").unwrap();
+        assert_eq!(rabbit.first, "2026-02-01");
+        assert!(rabbit.last.is_empty(), "a file from before last-defeat has no last date");
+        assert!(rabbit.seen.is_empty());
+        let hare = detail(&old, None, 100, "Forest Hare").unwrap();
+        assert_eq!(hare.defeats, 0);
+        assert!(hare.seen.is_empty());
+        let mut book = old;
+        book.defeat(100, "Wild Rabbit", "2026-03-01");
+        book.note_seen(100, "Wild Rabbit", "2026-12-14");
+        book.note_seen(100, "Forest Hare", "2026-02-11");
+        assert!(save_at(&path, &book));
+        let loaded = load_at(&path);
+        let rabbit = detail(&loaded, None, 100, "Wild Rabbit").unwrap();
+        assert_eq!(rabbit.defeats, 3);
+        assert_eq!(rabbit.first, "2026-02-01");
+        assert_eq!(rabbit.last, "2026-03-01");
+        assert!(rabbit.seen.is_empty(), "an older defeat does not gain a later first-seen date");
+        assert!(card_copy(&rabbit).lines.iter().any(|l| l == "First seen  -"));
+        let hare = detail(&loaded, None, 100, "Forest Hare").unwrap();
+        assert_eq!(hare.seen, "2026-02-11");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_card_wraps_on_landscape_portrait_and_narrow() {
+        let title = "Forest Funguar of the Very Long Notorious Name";
+        let zone = format!("Zone  {}", "West Ronfaure ".repeat(20));
+        let lines = vec![
+            format!("Family  {}", "Funguar ".repeat(16)),
+            zone.clone(),
+            "Level  4-6, 8-10, 12-14".into(),
+            "NM".into(),
+            "Defeated  12".into(),
+            "First defeated  2026-01-02".into(),
+            "Last defeated  2026-12-14".into(),
+            "First seen  2026-01-01".into(),
+        ];
+        let screens = [([1920u32, 1080], "landscape"), ([1080, 1920], "portrait"), ([800, 480], "narrow")];
+        let mut counts = Vec::new();
+        for (px, name) in screens {
+            let layout = super::super::thor_logic::screen_layout(px, 2.5);
+            let body =
+                [layout.body[0], layout.body[1], layout.body[2], (layout.body[3] - layout.target).max(layout.target)];
+            let mut measure = |s: &str| s.chars().count() as f32 * 8.0;
+            let geom = card_layout(body, layout.target, title, &lines, &mut measure);
+            let plate = geom.plate;
+            assert!(plate[0] + 0.6 >= body[0] && plate[1] + 0.6 >= body[1], "{name} origin {plate:?}");
+            assert!(plate[0] + plate[2] <= body[0] + body[2] + 0.6, "{name} right");
+            assert!(plate[1] + plate[3] <= body[1] + body[3] + 0.6, "{name} bottom");
+            let close = geom.close;
+            assert!(close[0] >= plate[0] && close[1] >= plate[1], "{name} close");
+            assert!(close[0] + close[2] <= plate[0] + plate[2] + 0.6, "{name} close right");
+            assert!(geom.drops[2] >= 8.0 && geom.drops[3] >= 16.0, "{name} drops room {:?}", geom.drops);
+            assert!(geom.drops[0] >= plate[0] && geom.drops[0] + geom.drops[2] <= plate[0] + plate[2] + 0.6);
+            let mut letters = String::new();
+            for line in &geom.lines {
+                let width_of = |s: &str| s.chars().count() as f32 * 8.0;
+                let w = width_of(&line.text);
+                assert!(w <= line.width + 0.6 || line.text.chars().count() <= 1, "{name} clipped {:?}", line.text);
+                assert!(line.x + line.width <= plate[0] + plate[2] + 0.6, "{name} line past the plate");
+                letters.push_str(&line.text);
+            }
+            let want: String =
+                std::iter::once(title.to_string()).chain(lines.iter().cloned()).collect::<Vec<_>>().join("");
+            let keep = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            assert_eq!(keep(&letters), keep(&want), "{name} dropped text");
+            if let Some(last) = geom.lines.last() {
+                assert!(geom.drops[1] + 0.6 >= last.y + 16.0, "{name} drops overlaps the text");
+            }
+            if geom.max_scroll == 0.0 {
+                for line in &geom.lines {
+                    assert!(line.y + 16.0 <= plate[1] + plate[3] + 1.0, "{name} line cut off");
+                }
+                assert!(geom.drops[1] + geom.drops[3] <= plate[1] + plate[3] + 1.0, "{name} drops cut off");
+            } else {
+                assert!(geom.content_h > plate[3], "{name} scroll without extra content");
+            }
+            counts.push(geom.lines.len());
+        }
+        assert!(counts[2] >= counts[0], "narrow {} landscape {}", counts[2], counts[0]);
+        assert!(counts[1] >= counts[0], "portrait {} landscape {}", counts[1], counts[0]);
+    }
+
+    #[test]
+    fn scrolled_body_stays_under_the_close_control() {
+        let title = "Forest Funguar of the Very Long Notorious Name";
+        let lines = vec![
+            format!("Family  {}", "Funguar ".repeat(12)),
+            format!("Zone  {}", "West Ronfaure ".repeat(24)),
+            "Level  4-6, 8-10, 12-14, 20-22".into(),
+            "NM".into(),
+            "Defeated  12".into(),
+            "First defeated  2026-01-02".into(),
+            "Last defeated  2026-12-14".into(),
+            "First seen  2026-01-01".into(),
+        ];
+        let screens = [([1920u32, 1080], "landscape"), ([1080, 1920], "portrait"), ([800, 480], "narrow")];
+        for (px, name) in screens {
+            let layout = super::super::thor_logic::screen_layout(px, 2.5);
+            let body =
+                [layout.body[0], layout.body[1], layout.body[2], (layout.body[3] - layout.target).max(layout.target)];
+            let mut measure = |s: &str| s.chars().count() as f32 * 8.0;
+            let geom = card_layout(body, layout.target, title, &lines, &mut measure);
+            let plate = geom.plate;
+            let close = geom.close;
+            let clip = geom.body_clip;
+            assert!(clip[1] + 0.6 >= close[1] + close[3], "{name} body covers the close control");
+            assert!(clip[0] + 0.6 >= plate[0] && clip[1] + 0.6 >= plate[1], "{name} clip origin");
+            assert!(clip[0] + clip[2] <= plate[0] + plate[2] + 0.6, "{name} clip right");
+            assert!(clip[1] + clip[3] <= plate[1] + plate[3] + 0.6, "{name} clip bottom");
+            assert!(geom.drops[1] + 0.6 >= clip[1], "{name} drops sit in the scrolling band");
+            if let Some(last) = geom.lines.iter().take(geom.title_n).map(|line| line.y + 16.0).reduce(f32::max) {
+                assert!(clip[1] + 0.6 >= last, "{name} body covers the title");
+            }
+            let meets = |a: [f32; 4], b: [f32; 4]| {
+                a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+            };
+            for line in geom.lines.iter().take(geom.title_n) {
+                let box_ = [line.x, line.y, line.width, 16.0];
+                assert!(!meets(box_, close), "{name} title covers the close control: {}", line.text);
+            }
+            let mut bare_hit = false;
+            for line in geom.lines.iter().skip(geom.title_n) {
+                assert!(line.y + 0.6 >= clip[1], "{name} body line starts above the clip: {}", line.text);
+                // A scroll that sets this line one unit into the close control, when the card can scroll that far.
+                let into = (line.y - (close[1] + close[3] - 1.0)).clamp(0.0, geom.max_scroll);
+                for scroll in [0.0, into, geom.max_scroll] {
+                    let ly = line.y - scroll;
+                    let bare = [line.x, ly, line.width, 16.0];
+                    if meets(bare, close) {
+                        bare_hit = true;
+                    }
+                    let top = ly.max(clip[1]);
+                    let bot = (ly + 16.0).min(clip[1] + clip[3]);
+                    if bot > top + 0.5 {
+                        let drawn = [line.x, top, line.width, bot - top];
+                        assert!(!meets(drawn, close), "{name} scroll {scroll} {:?}", line.text);
+                    }
+                }
+            }
+            if name == "narrow" {
+                assert!(geom.max_scroll > 4.0, "narrow card scrolls: {}", geom.max_scroll);
+                assert!(bare_hit, "narrow scroll never reaches the close control");
+            }
+        }
     }
 }
