@@ -69,6 +69,11 @@ pub struct Settings {
     pub monitor: String,
     /// The Thor's companion view (config `second_screen`).
     pub second_screen: bool,
+    /// Desktop companion window, as the row shows it (config `companion_window`, or off for this run after a close).
+    pub companion_window: bool,
+    /// What the row showed when Settings opened. A store writes the switch only when the row changed, so closing
+    /// the window (off for this run) is not saved by leaving Settings untouched.
+    pub companion_at_open: bool,
     /// The companion's GM tab (config `thor_gm_tab`). Off by default.
     pub thor_gm_tab: bool,
     /// The companion's Time tab (config `thor_time_tab`). On by default.
@@ -190,6 +195,8 @@ impl Settings {
             retail_aspect: c.retail_aspect,
             monitor: c.monitor.clone(),
             second_screen: c.second_screen,
+            companion_window: c.companion_window_live(),
+            companion_at_open: c.companion_window_live(),
             thor_gm_tab: c.thor_gm_tab,
             thor_time_tab: c.thor_time_tab,
             thor_progress_tab: c.thor_progress_tab,
@@ -230,6 +237,13 @@ impl Settings {
     pub fn store(&self, c: &mut Config) {
         c.monitor = self.monitor.clone();
         c.second_screen = self.second_screen;
+        if self.companion_window != self.companion_at_open {
+            c.companion_window = self.companion_window;
+            c.companion_suppressed = false;
+            if !self.companion_window {
+                c.companion_cli = false;
+            }
+        }
         c.thor_gm_tab = self.thor_gm_tab;
         c.thor_time_tab = self.thor_time_tab;
         c.thor_progress_tab = self.thor_progress_tab;
@@ -466,6 +480,8 @@ enum Val {
     Monitor,
     /// The Thor's second display (config `second_screen`).
     SecondScreen,
+    /// Desktop: the companion in a second window (config `companion_window`).
+    CompanionWindow,
     /// The companion's GM tab (config `thor_gm_tab`).
     GmTab,
     /// The companion's Time tab (config `thor_time_tab`).
@@ -967,6 +983,14 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Full screen, a window, or a borderless window at your chosen size or the size of your desktop.",
             Tool("0034"),
             &[(0, "Full Screen"), (1, "Windowed"), (2, "Borderless"), (3, "Desktop")],
+            Now,
+        ),
+        #[cfg(not(target_os = "android"))]
+        row(
+            "Companion window",
+            "Opens the companion pages in a second window. Left click is a touch, the wheel scrolls the list under the pointer, and right click is Back. It can sit on another monitor, or on this one beside the game. Closing the window hides it until the next time the game starts, if this stays on. Off leaves the game as one window.",
+            CompanionWindow,
+            OFF_ON,
             Now,
         ),
         row(
@@ -2246,6 +2270,7 @@ impl SettingsUi {
             Val::CursorSize => self.s.cursor_size,
             Val::KeysHideCursor => self.s.keys_hide_cursor as u32,
             Val::SecondScreen => self.s.second_screen as u32,
+            Val::CompanionWindow => self.s.companion_window as u32,
             Val::GmTab => self.s.thor_gm_tab as u32,
             Val::TimeTab => self.s.thor_time_tab as u32,
             Val::ProgressTab => self.s.thor_progress_tab as u32,
@@ -2394,6 +2419,7 @@ impl SettingsUi {
             Val::CursorSize => self.s.cursor_size = x,
             Val::KeysHideCursor => self.s.keys_hide_cursor = x != 0,
             Val::SecondScreen => self.s.second_screen = x != 0,
+            Val::CompanionWindow => self.s.companion_window = x != 0,
             Val::GmTab => self.s.thor_gm_tab = x != 0,
             Val::TimeTab => self.s.thor_time_tab = x != 0,
             Val::ProgressTab => self.s.thor_progress_tab = x != 0,

@@ -121,6 +121,8 @@ mod cmdhint;
 mod concierge;
 mod credits;
 mod currencies;
+#[cfg(not(target_os = "android"))]
+mod deskcomp;
 mod equipsets;
 mod equipwin;
 mod esedit;
@@ -10001,6 +10003,12 @@ pub struct App {
     /// Lobby screen fades, and whether the window has been shown (it stays hidden until the title can draw).
     lobby_fade: LobbyFade,
     shown: bool,
+    /// The desktop companion window. The Thor's second display does not use this.
+    #[cfg(not(target_os = "android"))]
+    companion: Option<CompanionWin>,
+    /// Move and resize events, saved once the gesture has been quiet.
+    #[cfg(not(target_os = "android"))]
+    geom_burst: deskcomp::MoveBurst,
     /// The title screen's 3D backdrop, and its loading state.
     flyover: Option<flyover::Flyover>,
     flyover_state: LoadState,
@@ -10404,6 +10412,10 @@ impl App {
             effects_gpu: None,
             lobby_fade: LobbyFade::default(),
             shown: false,
+            #[cfg(not(target_os = "android"))]
+            companion: None,
+            #[cfg(not(target_os = "android"))]
+            geom_burst: deskcomp::MoveBurst::default(),
             hud_blockers: Vec::new(),
             flyover: None,
             flyover_state: LoadState::Idle,
@@ -20536,7 +20548,12 @@ impl App {
         let screen_up = thor::has_window() && self.cfg.second_screen;
         #[cfg(not(target_os = "android"))]
         let screen_up = false;
+        // The pad stays with the game on the desktop. The companion still counts as showing, so a server
+        // menu opens on it, and the held crossbar layer is drawn there from the same gamepad read.
+        #[cfg(target_os = "android")]
         thor::set_showing(screen_up);
+        #[cfg(not(target_os = "android"))]
+        thor::set_showing(thor::has_window() && self.cfg.companion_window_live());
         let (chord_slots, select_slots) = if pad.di {
             (gamepad::bit(14) | gamepad::bit(16), gamepad::bit(16))
         } else {
@@ -21768,6 +21785,8 @@ impl App {
         self.gfx = Some(gfx);
         #[cfg(target_os = "android")]
         self.thor_after_frame();
+        #[cfg(not(target_os = "android"))]
+        self.companion_after_frame();
     }
 
     /// The second screen, after the main frame (or in its place while the main surface is down). When the main
@@ -21788,6 +21807,19 @@ impl App {
         }
     }
 
+    /// The companion window, on the game's device, after the game frame. Same pacing as the Thor: a present
+    /// only when the page changed, someone is touching it, or the idle gap has elapsed.
+    #[cfg(not(target_os = "android"))]
+    fn companion_after_frame(&mut self) {
+        if self.companion.is_none() && !self.cfg.companion_window_live() {
+            return;
+        }
+        let main_up = self.gfx.as_ref().is_some_and(|g| g.surface.is_some());
+        let App { phase, cfg, gfx, game_ui, .. } = self;
+        let Some(gfx) = gfx.as_mut() else { return };
+        let _ = thor::after_frame(phase, cfg, gfx, game_ui.as_mut(), main_up);
+    }
+
     fn redraw(&mut self) {
         let t0 = Instant::now();
         self.scene_loads();
@@ -21801,6 +21833,8 @@ impl App {
             if self.gfx.as_ref().is_some_and(|g| g.surface.is_some()) {
                 self.thor_after_frame();
             }
+            #[cfg(not(target_os = "android"))]
+            self.companion_after_frame();
             return;
         }
         let (shoot, dt) = self.frame_clock();
@@ -23949,11 +23983,261 @@ impl FrameGpu {
     }
 }
 
+/// The second winit window. Input here never reaches the game window.
+#[cfg(not(target_os = "android"))]
+struct CompanionWin {
+    window: std::sync::Arc<winit::window::Window>,
+    id: WindowId,
+    left: bool,
+    cursor: (f32, f32),
+    /// An IME composition is in progress, so key text is delivered as a commit instead.
+    ime: bool,
+}
+
+impl App {
+    #[cfg(not(target_os = "android"))]
+    fn sync_companion(&mut self, event_loop: &ActiveEventLoop) {
+        self.flush_companion_geom();
+        if !self.cfg.companion_window_live() {
+            self.close_companion();
+            return;
+        }
+        if self.companion.is_some() || self.gfx.is_none() {
+            return;
+        }
+        self.open_companion(event_loop);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn open_companion(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(gfx) = &self.gfx else { return };
+        let monitors: Vec<deskcomp::PxBox> = event_loop
+            .available_monitors()
+            .map(|m| {
+                let p = m.position();
+                let s = m.size();
+                deskcomp::PxBox { x: p.x, y: p.y, w: s.width, h: s.height }
+            })
+            .collect();
+        let game = gfx.window.outer_position().ok().map(|p| {
+            let s = gfx.window.outer_size();
+            deskcomp::PxBox { x: p.x, y: p.y, w: s.width.max(1), h: s.height.max(1) }
+        });
+        let placed = deskcomp::open_rect(self.cfg.companion_rect, game, &monitors);
+        let min_w = deskcomp::MIN_W.min(placed.w).max(1);
+        let min_h = deskcomp::MIN_H.min(placed.h).max(1);
+        let mut attrs = Window::default_attributes()
+            .with_title("vana-client companion")
+            .with_resizable(true)
+            .with_inner_size(winit::dpi::PhysicalSize::new(placed.w, placed.h))
+            .with_min_inner_size(winit::dpi::PhysicalSize::new(min_w, min_h))
+            .with_position(winit::dpi::PhysicalPosition::new(placed.x, placed.y))
+            .with_active(false)
+            .with_visible(true);
+        // A different app id from the game window, so a compositor does not treat them as one.
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::{wayland::WindowAttributesExtWayland, x11::WindowAttributesExtX11};
+            attrs = WindowAttributesExtWayland::with_name(attrs, "vana-client", "vana-client-companion");
+            attrs = WindowAttributesExtX11::with_name(attrs, "vana-client", "vana-client-companion");
+        }
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => std::sync::Arc::new(w),
+            Err(e) => {
+                log::warn!("companion window: {e}");
+                return;
+            }
+        };
+        window.set_ime_allowed(true);
+        let id = window.id();
+        let size = window.inner_size();
+        let density = window.scale_factor() as f32;
+        thor::desktop_attach(
+            window.clone(),
+            size.width.max(1),
+            size.height.max(1),
+            if density > 0.0 { density } else { 1.0 },
+        );
+        self.companion = Some(CompanionWin { window, id, left: false, cursor: (0.0, 0.0), ime: false });
+        self.wake_companion();
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn close_companion(&mut self) {
+        if self.companion.is_none() {
+            return;
+        }
+        if let Some(r) = self.geom_burst.take_now(self.cfg.companion_rect) {
+            self.cfg.companion_rect = Some(r);
+            if let Err(e) = self.cfg.save() {
+                log::warn!("companion window: {e}");
+            }
+        }
+        thor::desktop_destroy();
+        self.companion = None;
+        // Off for this run. The saved switch is left as it is, so the next launch opens the window again.
+        self.cfg.companion_suppressed = true;
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn note_companion_geom(&mut self) {
+        let Some(c) = &self.companion else { return };
+        let Ok(pos) = c.window.outer_position() else { return };
+        let s = c.window.inner_size();
+        if s.width == 0 || s.height == 0 {
+            return;
+        }
+        self.geom_burst.push([pos.x, pos.y, s.width as i32, s.height as i32], deskcomp::millis());
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn flush_companion_geom(&mut self) {
+        let written = self.cfg.companion_rect;
+        let rect = self.geom_burst.take(deskcomp::millis(), written);
+        let Some(r) = rect else { return };
+        self.cfg.companion_rect = Some(r);
+        if let Err(e) = self.cfg.save() {
+            log::warn!("companion window: {e}");
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn wake_companion(&mut self) {
+        self.next_frame = Some(Instant::now());
+        if let Some(g) = &self.gfx {
+            g.window.request_redraw();
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn on_companion_event(&mut self, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => self.close_companion(),
+            WindowEvent::Moved(_) => self.note_companion_geom(),
+            WindowEvent::Resized(size) => {
+                let density = self.companion.as_ref().map(|c| c.window.scale_factor() as f32).unwrap_or(1.0);
+                thor::desktop_resize(size.width, size.height, density);
+                self.note_companion_geom();
+                self.wake_companion();
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let size = self.companion.as_ref().map(|c| c.window.inner_size());
+                if let Some(size) = size {
+                    thor::desktop_resize(size.width, size.height, scale_factor as f32);
+                }
+                self.note_companion_geom();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = (position.x as f32, position.y as f32);
+                let down = self.companion.as_mut().is_some_and(|c| {
+                    c.cursor = (x, y);
+                    c.left
+                });
+                if down && let Ok(action) = deskcomp::pointer_action(deskcomp::Pointer::LeftMove) {
+                    thor::desktop_touch(action, x, y);
+                    self.wake_companion();
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
+                match button {
+                    MouseButton::Left => {
+                        let pos = self.companion.as_mut().map(|c| {
+                            c.left = pressed;
+                            c.cursor
+                        });
+                        let which = if pressed { deskcomp::Pointer::LeftDown } else { deskcomp::Pointer::LeftUp };
+                        if let (Some((x, y)), Ok(action)) = (pos, deskcomp::pointer_action(which)) {
+                            thor::desktop_touch(action, x, y);
+                            self.wake_companion();
+                        }
+                    }
+                    MouseButton::Right if pressed && deskcomp::pointer_action(deskcomp::Pointer::Right).is_err() => {
+                        thor::desktop_back();
+                        self.wake_companion();
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (dy, pixels) = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => (y, false),
+                    MouseScrollDelta::PixelDelta(p) => (p.y as f32, true),
+                };
+                let pos = self.companion.as_ref().map(|c| c.cursor);
+                if let Some((x, y)) = pos {
+                    thor::desktop_wheel(x, y, deskcomp::wheel_notches(dy, pixels));
+                    self.wake_companion();
+                }
+            }
+            WindowEvent::Ime(winit::event::Ime::Enabled) => {
+                if let Some(c) = self.companion.as_mut() {
+                    c.ime = true;
+                }
+            }
+            WindowEvent::Ime(winit::event::Ime::Disabled) => {
+                if let Some(c) = self.companion.as_mut() {
+                    c.ime = false;
+                }
+            }
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) => {
+                thor::desktop_text(&text);
+                self.wake_companion();
+            }
+            WindowEvent::Ime(winit::event::Ime::Preedit { .. }) => {}
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state != ElementState::Pressed {
+                    return;
+                }
+                let ime = self.companion.as_ref().is_some_and(|c| c.ime);
+                let PhysicalKey::Code(code) = event.physical_key else { return };
+                match code {
+                    KeyCode::Backspace => {
+                        thor::desktop_backspace();
+                        self.wake_companion();
+                    }
+                    KeyCode::Enter | KeyCode::NumpadEnter if !event.repeat => {
+                        thor::desktop_enter();
+                        self.wake_companion();
+                    }
+                    _ if !ime => {
+                        if let Some(text) = event.text.as_deref().filter(|t| !t.is_empty()) {
+                            thor::desktop_text(text);
+                            self.wake_companion();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => self.companion_release_left(),
+            WindowEvent::RedrawRequested => {}
+            _ => {}
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn companion_release_left(&mut self) {
+        let pos = self.companion.as_mut().and_then(|c| {
+            let was = c.left;
+            c.left = false;
+            was.then_some(c.cursor)
+        });
+        if let Some((x, y)) = pos
+            && let Ok(action) = deskcomp::pointer_action(deskcomp::Pointer::LeftUp)
+        {
+            thor::desktop_touch(action, x, y);
+            self.wake_companion();
+        }
+    }
+}
+
 impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
         #[cfg(target_os = "android")]
         self.android_about_to_wait(event_loop);
+        #[cfg(not(target_os = "android"))]
+        self.sync_companion(event_loop);
         match self.next_frame {
             Some(t) if Instant::now() < t => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
             Some(_) => {
@@ -24174,7 +24458,14 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        #[cfg(target_os = "android")]
+        let _ = id;
+        #[cfg(not(target_os = "android"))]
+        if self.companion.as_ref().is_some_and(|c| c.id == id) {
+            self.on_companion_event(event);
+            return;
+        }
         // Voice chat's push-to-talk sees every key and button (and takes none); Ctrl+Alt+Shift+V is its window's,
         // seen by nothing else.
         match &event {
