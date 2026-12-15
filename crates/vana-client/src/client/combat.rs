@@ -1308,7 +1308,7 @@ pub(super) fn area_line(w: &mut World) {
 
 /// 0x029 / 0x02D: work[0..2] = Data, Data2.
 pub(super) fn on_battle_message(w: &mut World, m: &BattleMessage) {
-    super::thor_bestiary::on_battle(w, m.actor, m.actor_index, m.target, m.message);
+    super::thor_bestiary::on_battle(w, m.actor, m.actor_index, m.target, m.target_index, m.message, m.data[0]);
     if m.actor == w.my_id || m.target == w.my_id {
         log::debug!("battle message {} {:#x} -> {:#x} data {:?}", m.message, m.actor, m.target, m.data);
     }

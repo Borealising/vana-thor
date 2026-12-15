@@ -17,6 +17,22 @@ pub fn time_left_ms(seen: Instant, now: Instant) -> u32 {
     if age >= u128::from(POOL_MS) { 0 } else { POOL_MS - age as u32 }
 }
 
+/// True when this 0x0D2 starts a drop. A repeat of the item already in the slot, with the same
+/// StartTime, is the server showing that drop again: [`keep_seen`] keeps the first instant.
+pub fn slot_is_new(
+    prev_state: u8,
+    prev_item: u16,
+    prev_start: u32,
+    prev_seen: Option<Instant>,
+    item: u16,
+    start: u32,
+) -> bool {
+    if item == 0 {
+        return false;
+    }
+    !(prev_state == 2 && prev_item == item && prev_start == start && prev_seen.is_some())
+}
+
 /// The instant to keep for a 0x0D2. The same item in the same slot keeps the instant it was first
 /// seen with. A different item, or a slot that was empty, starts now, so a new drop reads 5:00.
 pub fn keep_seen(
@@ -619,6 +635,9 @@ mod tests {
         // The same item resent (a lot update, or the pool again at zone-in) does not restart.
         let kept = keep_seen(2, 100, u32::MAX, Some(seen), 100, u32::MAX, later).unwrap();
         assert_eq!(kept, t0);
+        assert!(slot_is_new(0, 0, 0, None, 100, u32::MAX));
+        assert!(!slot_is_new(2, 100, u32::MAX, Some(seen), 100, u32::MAX));
+        assert!(slot_is_new(2, 100, u32::MAX, Some(seen), 200, 1));
         assert_eq!(time_left_ms(kept, later), POOL_MS - 1_000);
         // A different item in the slot starts at 5:00 again.
         let fresh = keep_seen(2, 100, u32::MAX, Some(seen), 200, 1, later).unwrap();

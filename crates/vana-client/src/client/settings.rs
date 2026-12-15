@@ -87,6 +87,8 @@ pub struct Settings {
     pub thor_battle_in_all: bool,
     /// The companion's Bestiary tab (config `thor_bestiary_tab`). On by default.
     pub thor_bestiary_tab: bool,
+    /// A card while a monster is targeted (config `thor_target_card`). On by default.
+    pub thor_target_card: bool,
     /// Hotbars' crossbar on the game screen (config `thor_crossbar_top`). Off by default.
     pub thor_crossbar_top: bool,
     /// Names on the companion's map (config `thor_map_names`). On by default.
@@ -203,6 +205,7 @@ impl Settings {
             thor_loot_bubbles: c.thor_loot_bubbles,
             thor_battle_in_all: c.thor_battle_in_all,
             thor_bestiary_tab: c.thor_bestiary_tab,
+            thor_target_card: c.thor_target_card,
             thor_crossbar_top: c.thor_crossbar_top,
             thor_map_names: c.thor_map_names,
             thor_map_habitats: c.thor_map_habitats,
@@ -245,6 +248,7 @@ impl Settings {
         c.thor_loot_bubbles = self.thor_loot_bubbles;
         c.thor_battle_in_all = self.thor_battle_in_all;
         c.thor_bestiary_tab = self.thor_bestiary_tab;
+        c.thor_target_card = self.thor_target_card;
         c.thor_crossbar_top = self.thor_crossbar_top;
         c.thor_map_names = self.thor_map_names;
         c.thor_map_habitats = self.thor_map_habitats;
@@ -492,6 +496,8 @@ enum Val {
     BattleInAll,
     /// The companion's Bestiary tab (config `thor_bestiary_tab`).
     BestiaryTab,
+    /// A card while a monster is targeted (config `thor_target_card`).
+    TargetCard,
     /// Hotbars' crossbar on the game screen (config `thor_crossbar_top`).
     CrossbarTop,
     /// Names on the companion's map (config `thor_map_names`).
@@ -796,6 +802,15 @@ const MODERN_SCALES: &[(u32, &str)] = &[
     (150, "150%"),
 ];
 
+/// The Target card row. The tap sentence is only there while the Bestiary tab itself is on.
+const fn target_card_help(bestiary_tab: bool) -> &'static str {
+    if bestiary_tab {
+        "Shows a card while a monster is targeted: its name, level, health, and what the Bestiary has recorded. A tap opens the Bestiary card. Off, that card stays hidden."
+    } else {
+        "Shows a card while a monster is targeted: its name, level, health, and what the Bestiary has recorded. Off, that card stays hidden."
+    }
+}
+
 const fn row(
     label: &'static str,
     help: &'static str,
@@ -1087,6 +1102,14 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Bestiary tab",
             "Shows the Bestiary tab on the companion: monsters you have seen and defeated. Off, that tab is not in the row.",
             BestiaryTab,
+            OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Target card",
+            target_card_help(true),
+            TargetCard,
             OFF_ON,
             Now,
         ),
@@ -2151,6 +2174,11 @@ impl SettingsUi {
             neural_row(r, self.s.modern_ui);
         }
         out.iter_mut().for_each(|r| self.own_stop(r));
+        if !self.s.thor_bestiary_tab {
+            for r in out.iter_mut().filter(|r| matches!(r.val, Val::TargetCard)) {
+                r.help = target_card_help(false).to_string();
+            }
+        }
         out
     }
 
@@ -2288,6 +2316,7 @@ impl SettingsUi {
             Val::LootBubbles => self.s.thor_loot_bubbles as u32,
             Val::BattleInAll => self.s.thor_battle_in_all as u32,
             Val::BestiaryTab => self.s.thor_bestiary_tab as u32,
+            Val::TargetCard => self.s.thor_target_card as u32,
             Val::CrossbarTop => self.s.thor_crossbar_top as u32,
             Val::MapNames => self.s.thor_map_names as u32,
             Val::MapHabitats => self.s.thor_map_habitats as u32,
@@ -2438,6 +2467,7 @@ impl SettingsUi {
             Val::LootBubbles => self.s.thor_loot_bubbles = x != 0,
             Val::BattleInAll => self.s.thor_battle_in_all = x != 0,
             Val::BestiaryTab => self.s.thor_bestiary_tab = x != 0,
+            Val::TargetCard => self.s.thor_target_card = x != 0,
             Val::CrossbarTop => self.s.thor_crossbar_top = x != 0,
             Val::MapNames => self.s.thor_map_names = x != 0,
             Val::MapHabitats => self.s.thor_map_habitats = x != 0,
@@ -4145,6 +4175,12 @@ pub(super) fn marker(gu: &mut GameUi, x: f32, y: f32, w: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_card_help_mentions_a_tap_only_while_the_bestiary_tab_is_on() {
+        assert!(target_card_help(true).contains("A tap opens the Bestiary card."));
+        assert!(!target_card_help(false).contains("A tap opens"));
+    }
 
     /// Upscaling offers FSR 3.1, External and DLSS only where they run; FSR 1 and Off always.
     #[test]
