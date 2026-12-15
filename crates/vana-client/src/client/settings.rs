@@ -79,6 +79,8 @@ pub struct Settings {
     pub thor_treasure_tab: bool,
     /// Open the Treasure tab when loot arrives (config `thor_open_treasure`). On by default.
     pub thor_open_treasure: bool,
+    /// How many items still waiting open Treasure (config `thor_treasure_at`). 1 to 10, default 3.
+    pub thor_treasure_at: u8,
     /// Lot and Pass above the bar on every tab (config `thor_loot_bubbles`). On by default.
     pub thor_loot_bubbles: bool,
     /// The companion's Bestiary tab (config `thor_bestiary_tab`). On by default.
@@ -195,6 +197,7 @@ impl Settings {
             thor_progress_tab: c.thor_progress_tab,
             thor_treasure_tab: c.thor_treasure_tab,
             thor_open_treasure: c.thor_open_treasure,
+            thor_treasure_at: c.thor_treasure_at.clamp(1, 10),
             thor_loot_bubbles: c.thor_loot_bubbles,
             thor_bestiary_tab: c.thor_bestiary_tab,
             thor_crossbar_top: c.thor_crossbar_top,
@@ -235,6 +238,7 @@ impl Settings {
         c.thor_progress_tab = self.thor_progress_tab;
         c.thor_treasure_tab = self.thor_treasure_tab;
         c.thor_open_treasure = self.thor_open_treasure;
+        c.thor_treasure_at = self.thor_treasure_at.clamp(1, 10);
         c.thor_loot_bubbles = self.thor_loot_bubbles;
         c.thor_bestiary_tab = self.thor_bestiary_tab;
         c.thor_crossbar_top = self.thor_crossbar_top;
@@ -474,8 +478,10 @@ enum Val {
     ProgressTab,
     /// The companion's Treasure tab (config `thor_treasure_tab`).
     TreasureTab,
-    /// Open the Treasure tab when an item enters the pool (config `thor_open_treasure`).
+    /// Open the Treasure tab when enough items are still waiting (config `thor_open_treasure`).
     OpenTreasure,
+    /// How many of those items open it (config `thor_treasure_at`). 1 to 10.
+    TreasureAt,
     /// Lot and Pass above the bar while loot is waiting (config `thor_loot_bubbles`).
     LootBubbles,
     /// The companion's Bestiary tab (config `thor_bestiary_tab`).
@@ -623,6 +629,11 @@ pub enum Edit {
 }
 
 const OFF_ON: &[(u32, &str)] = &[(1, "ON"), (0, "OFF")];
+
+/// Open Treasure at N drops. Ten choices, so the row is a slider.
+#[cfg(target_os = "android")]
+const TREASURE_AT: &[(u32, &str)] =
+    &[(1, "1"), (2, "2"), (3, "3"), (4, "4"), (5, "5"), (6, "6"), (7, "7"), (8, "8"), (9, "9"), (10, "10")];
 /// Our mixer's sliders: 0..100% in 5% steps.
 const MIX: &[(u32, &str)] = &[
     (0, "0%"),
@@ -1036,9 +1047,17 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         #[cfg(target_os = "android")]
         row(
             "Open Treasure on new loot",
-            "Switches to the Treasure tab when an item enters the pool, and goes back to the tab you were on when the pool is empty, unless you picked another tab. It waits while you are typing or a list is open. Off, the tab stays where you left it. The Treasure tab has to be on.",
+            "Switches to the Treasure tab when enough items are still waiting for you, and goes back to the tab you were on when the pool is empty, unless you picked another tab. How many is Open Treasure at N drops. It waits while you are typing or a list is open. Off, the tab stays where you left it. The Treasure tab has to be on.",
             OpenTreasure,
             OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Open Treasure at N drops",
+            "How many items still waiting for you open the Treasure tab. Fewer leave you on the tab you are on, and Lot and Pass stay on the card above the bar. From 1 to 10. Open Treasure on new loot turns the switch off entirely. The Treasure tab has to be on.",
+            TreasureAt,
+            TREASURE_AT,
             Now,
         ),
         #[cfg(target_os = "android")]
@@ -2251,6 +2270,7 @@ impl SettingsUi {
             Val::ProgressTab => self.s.thor_progress_tab as u32,
             Val::TreasureTab => self.s.thor_treasure_tab as u32,
             Val::OpenTreasure => self.s.thor_open_treasure as u32,
+            Val::TreasureAt => u32::from(self.s.thor_treasure_at.clamp(1, 10)),
             Val::LootBubbles => self.s.thor_loot_bubbles as u32,
             Val::BestiaryTab => self.s.thor_bestiary_tab as u32,
             Val::CrossbarTop => self.s.thor_crossbar_top as u32,
@@ -2399,6 +2419,7 @@ impl SettingsUi {
             Val::ProgressTab => self.s.thor_progress_tab = x != 0,
             Val::TreasureTab => self.s.thor_treasure_tab = x != 0,
             Val::OpenTreasure => self.s.thor_open_treasure = x != 0,
+            Val::TreasureAt => self.s.thor_treasure_at = x.clamp(1, 10) as u8,
             Val::LootBubbles => self.s.thor_loot_bubbles = x != 0,
             Val::BestiaryTab => self.s.thor_bestiary_tab = x != 0,
             Val::CrossbarTop => self.s.thor_crossbar_top = x != 0,

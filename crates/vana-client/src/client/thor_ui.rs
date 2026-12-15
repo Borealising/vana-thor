@@ -252,6 +252,8 @@ enum Kind {
     Lot(u8),
     /// Floating Lot (0) or Pass (1), above the bar.
     Bubble(u8),
+    /// Lot (0) or Pass (1) on one treasure row. The first value is the pool slot.
+    RowBubble(u8, u8),
     /// The floating card, off the bubbles. Opens the Treasure tab.
     BubbleOpen,
     /// A Loot Rules switch, or 4 for Install loot-rules.
@@ -530,8 +532,11 @@ pub struct Model {
     /// The pool slot the last tap selected, with the item it showed. Lot and Pass send only
     /// while that slot still holds that item.
     pool_at: Option<PoolPick>,
-    /// Pool rows from the last paint, for the pad.
-    pool_rows: Vec<(u8, [f32; 4])>,
+    /// Pool rows from the last paint, for the pad. Lot and Pass are zero once that row has answered.
+    pool_rows: Vec<PoolRowHit>,
+    /// The item each pool row last drew. A row bubble acts on this, once, until the row is drawn again.
+    row_paint: [Option<PoolPick>; 10],
+    row_held: [bool; 10],
     /// Loot Rules' switches, read from its settings file while this tab is open.
     rules: super::thor_loot::Rules,
     rules_installed: bool,
@@ -914,6 +919,15 @@ struct PoolPick {
     start: u32,
 }
 
+/// One treasure row from the last paint. `lot` and `pass` are zero when the row shows its state.
+#[derive(Clone, Copy)]
+struct PoolRowHit {
+    slot: u8,
+    body: [f32; 4],
+    lot: [f32; 4],
+    pass: [f32; 4],
+}
+
 impl Drop for Model {
     fn drop(&mut self) {
         self.save_habitats();
@@ -1024,6 +1038,8 @@ impl Model {
             rules_open: false,
             pool_at: None,
             pool_rows: Vec::new(),
+            row_paint: [None; 10],
+            row_held: [false; 10],
             rules: super::thor_loot::Rules::defaults(),
             rules_installed: false,
             rules_enabled: false,
@@ -1626,7 +1642,7 @@ impl Model {
         self.take_cross(cfg, w.as_deref_mut());
         let held = self.tick_hold(now, w.as_deref_mut(), cfg);
         // After this frame's taps, so a press aimed at the page underneath is not retargeted onto Treasure.
-        self.note_pool_open(cfg.thor_open_treasure, w.as_deref_mut());
+        self.note_pool_open(cfg.thor_open_treasure, cfg.thor_treasure_at, w.as_deref_mut());
         // A lot, a pass, or a tab change in this batch moves or hides the card before the next paint.
         self.note_loot_card(cfg.thor_loot_bubbles, w.as_deref());
         held
@@ -2689,10 +2705,17 @@ impl Model {
             ) && matches!(
                 self.press,
                 None | Some(
-                    Kind::List | Kind::Pool(_) | Kind::Rule(_) | Kind::Cross(_) | Kind::CrossRow(_) | Kind::CrossBar(_)
+                    Kind::List
+                        | Kind::Pool(_)
+                        | Kind::RowBubble(_, _)
+                        | Kind::Rule(_)
+                        | Kind::Cross(_)
+                        | Kind::CrossRow(_)
+                        | Kind::CrossBar(_)
                 )
             ) {
-                // GM and Camps scroll in pixels. The item list below counts rows.
+                // GM and Camps scroll in pixels. A drag that starts on a row bubble scrolls the pool.
+                // A lift that moved is not a tap, so the bubble does not fire.
                 self.scroll = (self.scroll - dy).clamp(0.0, self.page_max);
             } else if matches!(self.press, Some(Kind::List | Kind::Item(_, _)))
                 && self.tab != super::thor_logic::CHAT_TAB
@@ -3421,6 +3444,11 @@ impl Model {
         self.pin_edit = None;
         self.draw_on = false;
         self.map_tools = false;
+        // The pool's last paint must not lot an item after the player has left Treasure.
+        if self.tab == super::thor_logic::TREASURE_TAB && t != super::thor_logic::TREASURE_TAB {
+            self.pool_rows.clear();
+            self.row_paint = [None; 10];
+        }
         self.tab = t;
         self.rules_open = false;
         self.cross_edit = 0;
@@ -3825,6 +3853,7 @@ impl Model {
             }
             Kind::Lot(i) => self.lot_press(w.as_deref_mut(), i),
             Kind::Bubble(i) => self.bubble_press(w, i == 1),
+            Kind::RowBubble(slot, which) => self.row_bubble_press(w, slot, which == 1),
             Kind::BubbleOpen => self.change_tab(super::thor_logic::TREASURE_TAB, w),
             Kind::Rule(i) => self.rule_press(w.as_deref_mut(), i),
             Kind::LootRules => {
@@ -4929,6 +4958,42 @@ impl Model {
         self.loot_snap_ok = false;
     }
 
+    /// Lot or Pass on one treasure row, for the item that row drew. A second press does nothing
+    /// until the row is drawn again. The row's selection is put back afterwards.
+    fn row_bubble_press(&mut self, w: Option<&mut super::World>, slot: u8, pass: bool) {
+        let owned = w.as_deref().map(pool_slots).unwrap_or_default();
+        self.row_bubble_on(slot, pass, &owned, w);
+    }
+
+    /// True when this lift would send Lot or Pass. False when the press is spent, or the pool no
+    /// longer holds the item the row drew.
+    fn row_bubble_on(
+        &mut self,
+        slot: u8,
+        pass: bool,
+        slots: &[super::thor_loot::PoolSlot],
+        w: Option<&mut super::World>,
+    ) -> bool {
+        let i = slot as usize;
+        if i >= self.row_paint.len() {
+            return false;
+        }
+        let Some(pick) = self.row_paint[i] else { return false };
+        if pick.slot != slot {
+            return false;
+        }
+        let hit = super::thor_loot::press_painted(&mut self.row_held[i], pick.slot, pick.item, pick.start, slots);
+        let kept = self.pool_at;
+        self.pool_at = Some(pick);
+        let send = hit.is_some();
+        if send {
+            self.lot_press(w, if pass { 1 } else { 0 });
+        }
+        self.pool_at = kept;
+        self.loot_snap_ok = false;
+        send
+    }
+
     /// The card's hash bits from the last [`Self::note_loot_card`]. The frame syncs that before the hash.
     pub(super) fn loot_card_bits(&self) -> u64 {
         self.loot_bits
@@ -5012,20 +5077,27 @@ impl Model {
         self.hits_stale = true;
     }
 
-    /// Opens Treasure when a drop arrives, and goes back when the pool is empty, unless the player
-    /// picked a tab. Typing, or a picker on another page, holds the switch until that closes.
-    fn note_pool_open(&mut self, open: bool, w: Option<&mut super::World>) {
+    /// Opens Treasure when enough drops are still waiting, and goes back when the pool is empty,
+    /// unless the player picked a tab. Typing, or a picker on another page, holds the switch until
+    /// that closes. `open_at` is Open Treasure at N drops.
+    fn note_pool_open(&mut self, open: bool, open_at: u8, w: Option<&mut super::World>) {
         let Some(world) = w.as_deref() else {
             // A logged-out watch must not carry the previous character's return tab.
             self.loot_watch = super::thor_logic::LootWatch::new();
+            self.row_paint = [None; 10];
+            self.row_held = [false; 10];
             return;
         };
         let mut drops = [super::thor_logic::PoolDrop { slot: 0, item: 0, start: 0 }; 10];
         let mut n = 0usize;
+        let mut waiting = 0usize;
         for (i, slot) in world.treasure.iter().enumerate().take(drops.len()) {
             if slot.state == 2 && slot.item != 0 {
                 drops[n] = super::thor_logic::PoolDrop { slot: i as u8, item: slot.item, start: slot.start };
                 n += 1;
+                if super::thor_loot::slot_waiting(slot.state, slot.item, slot.acted, slot.own_lot) {
+                    waiting += 1;
+                }
             }
         }
         let blocked = self.pool_blocked(Some(world));
@@ -5036,6 +5108,8 @@ impl Model {
             open,
             blocked,
             &drops[..n],
+            waiting,
+            open_at,
         );
         self.apply_loot_tab(step, w);
     }
@@ -6140,10 +6214,22 @@ impl Model {
         self.scroll = self.scroll.clamp(0.0, self.page_max);
     }
 
-    /// The pool: icon, name, quantity, time left, the high lot, and ours. A tap opens the item card.
-    /// Loot Rules is one button on the Lot row. Its switches and Loot Tracker live in the sheet.
+    /// The items this paint drew. A finger or a held button leaves the last draw alone, so the
+    /// lift still acts on that item and refuses a drop that took the slot.
+    fn paint_row_picks(&mut self, picks: &[Option<PoolPick>; 10]) {
+        if self.finger_down() || self.press.is_some() {
+            return;
+        }
+        self.row_paint = *picks;
+        self.row_held = [false; 10];
+    }
+
+    /// The pool: icon, name, quantity, time left, and the high lot. A waiting row has Lot and Pass
+    /// on the right; a row already answered shows that instead. A tap on the row body opens the item
+    /// card. Lot all, Pass all and Loot Rules stay on the bottom row.
     fn treasure_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         if self.rules_open {
+            self.paint_row_picks(&[None; 10]);
             self.paint_rules_sheet(gu, w, layout);
             return;
         }
@@ -6153,6 +6239,7 @@ impl Model {
         self.pool_rows.clear();
         self.rule_rows.clear();
         let Some(world) = w else {
+            self.paint_row_picks(&[None; 10]);
             gu.parts().0.set_clip(Some(list));
             if self.scroll < 4.0 {
                 gu.companion_text("Nothing in the treasure pool.", list[0] + 8.0, list[1] + 8.0, 0, WHITE);
@@ -6176,10 +6263,11 @@ impl Model {
         let shown = super::thor_loot::listed(&rows);
         gu.parts().0.set_clip(Some(list));
         let now = std::time::Instant::now();
-        let row_h = (layout.target * 1.15).max(28.0);
+        let row_h = (layout.target * 1.15).max(28.0).min(list[3].max(1.0));
         let icon = (row_h * 0.72).min(layout.target);
         let scroll = self.scroll;
         let mut cy = 4.0_f32;
+        let mut picks = [None; 10];
         if shown.is_empty() {
             if row_in(list, cy, row_h, scroll) {
                 let y = list[1] + cy - scroll + (row_h - 16.0).max(0.0) / 2.0;
@@ -6192,6 +6280,9 @@ impl Model {
             if row_in(list, cy, row_h, scroll) {
                 let y = list[1] + cy - scroll;
                 let rect = [list[0] + 2.0, y, (list[2] - 4.0).max(1.0), row_h];
+                let waiting = super::thor_loot::eligible(slot);
+                let lead = icon + 8.0;
+                let geom = super::thor_loot::pool_row(rect, layout.target, layout.gap, lead, waiting);
                 let picked = self.pool_at.is_some_and(|p| p.slot == slot.index && p.item == slot.item);
                 if picked {
                     gu.rect(rect[0], rect[1], rect[2], rect[3], [0.25, 0.28, 0.18, 0.55]);
@@ -6203,20 +6294,42 @@ impl Model {
                     Some(seen) => super::thor_loot::format_left(super::thor_loot::time_left_ms(seen, now)),
                     None => "—".to_string(),
                 };
-                let text = format!(
-                    "{name}{qty}  {left}  {}  {}",
-                    super::thor_loot::high_label(slot),
-                    super::thor_loot::mine_label(slot)
-                );
-                let label = fit_label(gu, &text, (rect[2] - icon - 12.0).max(1.0));
-                gu.companion_text(&label, rect[0] + icon + 8.0, y + (row_h - 16.0).max(0.0) / 2.0, 0, WHITE);
-                if let Some(hit) = clip_row(list, rect) {
-                    self.hits.push((hit, Kind::Pool(slot.index)));
-                    self.pool_rows.push((slot.index, hit));
+                let mine = if waiting { String::new() } else { format!("  {}", super::thor_loot::mine_label(slot)) };
+                let rest = format!("{qty}  {left}  {}{mine}", super::thor_loot::high_label(slot));
+                // The name is shortened into the room beside the bubbles. The bubbles shrink only
+                // when that room is already down to one glyph.
+                let room = geom.name[2].max(1.0);
+                let named = fit_label(gu, &name, room);
+                let spare = (room - gu.text_width(&named)).max(0.0);
+                let label = if spare > 8.0 {
+                    let tail = fit_label(gu, &rest, spare);
+                    if tail.is_empty() { named } else { format!("{named}{tail}") }
+                } else {
+                    named
+                };
+                let text_y = geom.name[1] + (geom.name[3] - 16.0).max(0.0) / 2.0;
+                gu.companion_text(&label, geom.name[0], text_y, 0, WHITE);
+                let body = clip_row(list, geom.body).unwrap_or([0.0; 4]);
+                let lot = if waiting { clip_row(list, geom.lot).unwrap_or([0.0; 4]) } else { [0.0; 4] };
+                let pass = if waiting { clip_row(list, geom.pass).unwrap_or([0.0; 4]) } else { [0.0; 4] };
+                if body[2] > 1.0 && body[3] > 1.0 {
+                    self.hits.push((body, Kind::Pool(slot.index)));
+                }
+                self.pool_rows.push(PoolRowHit { slot: slot.index, body, lot, pass });
+                if waiting {
+                    // The body hit is already pushed, so a point on a bubble hits the bubble.
+                    self.paint_loot_bubble(gu, lot, "Lot", Kind::RowBubble(slot.index, 0));
+                    self.paint_loot_bubble(gu, pass, "Pass", Kind::RowBubble(slot.index, 1));
+                    if (slot.index as usize) < picks.len() {
+                        picks[slot.index as usize] =
+                            Some(PoolPick { slot: slot.index, item: slot.item, start: slot.start });
+                    }
                 }
             }
             cy += row_h + 2.0;
         }
+        // After the rows, so a hold keeps the item the finger went down on.
+        self.paint_row_picks(&picks);
         gu.parts().0.set_clip(None);
         self.paint_lot_bar(gu, &chrome);
         self.page_max = (cy - list[3]).max(0.0);
@@ -6464,10 +6577,12 @@ impl Model {
             // The sheet and the pool are not on screen together. A row from the other one would
             // take a second tap in this batch.
             if !page.rules_open {
-                for &(index, rect) in &self.pool_rows {
-                    if rect[2] > 1.0 && rect[3] > 1.0 {
-                        ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Pool(index), rect });
-                    }
+                // The list rect contains the rows, so the pad would land on it and never on a bubble.
+                if !self.pool_rows.is_empty() {
+                    ws.retain(|w| w.id != super::thor_focus::Wid::List);
+                }
+                for row in &self.pool_rows {
+                    super::thor_focus::push_pool_row(&mut ws, row.slot, row.body, row.lot, row.pass);
                 }
             }
             if page.rules_open {
@@ -6932,15 +7047,23 @@ impl Model {
     fn draw_hand(&mut self, gu: &mut GameUi, layout: &thor_logic::ScreenLayout) {
         let spots = self.spot_hits();
         let ws = self.page_widgets(layout, &self.focus_in(), &spots);
-        let known = self.focus.is_some_and(|id| ws.iter().any(|w| w.id == id));
-        if !known {
-            self.focus = ws.first().map(|w| w.id);
-        }
+        self.place_hand(&ws);
         if let Some(id) = self.focus
             && let Some(w) = ws.iter().find(|w| w.id == id)
         {
             gu.cursor(w.rect[0] + 2.0, w.rect[1] + w.rect[3] * 0.5);
         }
+    }
+
+    /// Keep the pad on a control that is still drawn. A row Lot or Pass that has gone moves to
+    /// that row, or to the next row's Lot.
+    fn place_hand(&mut self, ws: &[super::thor_focus::Widget]) {
+        let known = self.focus.is_some_and(|id| ws.iter().any(|w| w.id == id));
+        if known {
+            return;
+        }
+        let landed = self.focus.and_then(|id| next_row_focus(id, ws));
+        self.focus = landed.or_else(|| ws.first().map(|w| w.id));
     }
 
     /// The floating bar. Labels are static strings. Widths use the glyph model, so the measure
@@ -11605,6 +11728,7 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Pool(i) => 52 << 16 | i as u64,
         Wid::Loot(i) => 53 << 16 | i as u64,
         Wid::Bubble(i) => 68 << 16 | i as u64,
+        Wid::RowBubble(slot, which) => 69 << 16 | (slot as u64) << 8 | which as u64,
         Wid::Rule(i) => 54 << 16 | i as u64,
         Wid::LootRules => 62 << 16,
         Wid::RulesBack => 63 << 16,
@@ -11613,6 +11737,29 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::CrossBar(i) => 57 << 16 | i as u64,
         Wid::CrossRow(i) => 58u64 << 16 | i as u64,
     }
+}
+
+/// Where the pad goes after a row Lot or Pass leaves the screen. The row's body, if it is still
+/// drawn; otherwise the next higher slot's Lot. When this was the last row, the first Lot still
+/// drawn.
+fn next_row_focus(gone: super::thor_focus::Wid, ws: &[super::thor_focus::Widget]) -> Option<super::thor_focus::Wid> {
+    use super::thor_focus::Wid;
+    let Wid::RowBubble(slot, _) = gone else { return None };
+    if ws.iter().any(|w| w.id == Wid::Pool(slot)) {
+        return Some(Wid::Pool(slot));
+    }
+    let mut first = None;
+    let mut next_slot = None;
+    for w in ws {
+        let Wid::RowBubble(s, 0) = w.id else { continue };
+        if first.is_none() {
+            first = Some(w.id);
+        }
+        if s > slot && next_slot.is_none_or(|n| s < n) {
+            next_slot = Some(s);
+        }
+    }
+    next_slot.map(|s| Wid::RowBubble(s, 0)).or(first)
 }
 
 fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
@@ -11684,6 +11831,7 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Bubble(0) => Kind::Bubble(0),
         Wid::Bubble(1) => Kind::Bubble(1),
         Wid::Bubble(_) => return None,
+        Wid::RowBubble(slot, which) => Kind::RowBubble(slot, which),
         Wid::Rule(i) => Kind::Rule(i),
         Wid::LootRules => Kind::LootRules,
         Wid::RulesBack => Kind::RulesBack,
@@ -11847,10 +11995,11 @@ mod tests {
     use super::super::thor_page;
     use super::thor_logic;
     use super::{
-        ImeLine, Kind, Mark, Model, PickAct, PickChoice, PoolPick, Touch, card_bits, dot_shown, menu_hit, nm_ink,
+        ImeLine, Kind, Mark, Model, PickAct, PickChoice, PoolPick, PoolRowHit, Touch, card_bits, dot_shown, menu_hit,
+        nm_ink,
     };
     use crate::client::swipe;
-    use crate::client::thor_focus::{self, Wid};
+    use crate::client::thor_focus::{self, Wid, Widget};
 
     #[test]
     fn progress_has_no_maps_section() {
@@ -12632,6 +12781,146 @@ mod tests {
         m.loot_painted = Some(PoolPick { slot: 2, item: 7, start: 6 });
         m.bubble_press(None, true);
         assert_eq!(m.pool_at, Some(kept), "the next press waits until the card is drawn again");
+    }
+
+    #[test]
+    fn a_row_bubble_press_keeps_the_treasure_selection() {
+        let mut m = Model::new();
+        let kept = PoolPick { slot: 4, item: 9, start: 3 };
+        let shown = PoolPick { slot: 1, item: 8, start: 2 };
+        m.pool_at = Some(kept);
+        m.row_paint[1] = Some(shown);
+        m.row_bubble_press(None, 1, false);
+        assert_eq!(m.pool_at, Some(kept), "a row bubble puts the Treasure selection back");
+        assert!(m.row_held[1]);
+        m.row_bubble_press(None, 1, true);
+        assert_eq!(m.pool_at, Some(kept), "the next press waits until the row is drawn again");
+        assert!(!m.row_held[0]);
+    }
+
+    #[test]
+    fn a_slot_replaced_while_pressed_refuses_on_lift() {
+        let mut m = Model::new();
+        let shown = PoolPick { slot: 1, item: 8, start: 2 };
+        let dropped = PoolPick { slot: 1, item: 9, start: 4 };
+        m.row_paint[1] = Some(shown);
+        m.row_held[1] = true;
+        m.down_at = Some(std::time::Instant::now());
+        m.press = Some(Kind::RowBubble(1, 0));
+        let layout = thor_logic::screen_layout([1240, 1080], 2.0);
+        let mut gu = super::super::game_ui::GameUi::with_font(crate::dat::font::Font::mono(8));
+        m.treasure_page(&mut gu, None, &layout);
+        assert_eq!(m.row_paint[1], Some(shown), "a paint during the hold keeps the item the row drew");
+        assert!(m.row_held[1], "the paint does not arm the row again while the finger is down");
+
+        // The press has not fired yet. The pool now holds a different drop in that slot.
+        m.row_held[1] = false;
+        let mut picks = [None; 10];
+        picks[1] = Some(dropped);
+        m.paint_row_picks(&picks);
+        assert_eq!(m.row_paint[1], Some(shown), "the new drop does not replace the item under the finger");
+        let slot = crate::client::thor_loot::PoolSlot {
+            index: 1,
+            state: 2,
+            item: dropped.item,
+            qty: 1,
+            start: dropped.start,
+            seen: None,
+            acted: 0,
+            own_lot: 0,
+            high_lot: 0,
+            high_name: String::new(),
+        };
+        assert!(!m.row_bubble_on(1, false, &[slot.clone()], None), "the lift refuses the item that replaced it");
+        let mut probe = Model::new();
+        probe.row_paint[1] = Some(dropped);
+        assert!(
+            probe.row_bubble_on(1, false, &[slot], None),
+            "that same drop would lot once a paint is allowed to draw it"
+        );
+
+        m.down_at = None;
+        m.press = None;
+        m.paint_row_picks(&picks);
+        assert_eq!(m.row_paint[1], Some(dropped), "once the finger is up, the next paint draws the new drop");
+        assert!(!m.row_held[1], "that paint arms the row again");
+    }
+
+    #[test]
+    fn leaving_treasure_drops_the_pool_rows() {
+        let mut m = Model::new();
+        m.tab = thor_logic::TREASURE_TAB;
+        m.pool_rows.push(PoolRowHit {
+            slot: 1,
+            body: [4.0, 40.0, 80.0, 24.0],
+            lot: [40.0, 40.0, 20.0, 20.0],
+            pass: [0.0; 4],
+        });
+        m.row_paint[1] = Some(PoolPick { slot: 1, item: 8, start: 2 });
+        m.change_tab(0, None);
+        assert_eq!(m.tab, 0);
+        assert!(m.pool_rows.is_empty(), "a row from Treasure is not a hit on the next tab");
+        assert!(m.row_paint.iter().all(|p| p.is_none()));
+        let slot = crate::client::thor_loot::PoolSlot {
+            index: 1,
+            state: 2,
+            item: 8,
+            qty: 1,
+            start: 2,
+            seen: None,
+            acted: 0,
+            own_lot: 0,
+            high_lot: 0,
+            high_name: String::new(),
+        };
+        assert!(!m.row_bubble_on(1, false, &[slot], None), "the lift cannot lot an item the player cannot see");
+    }
+
+    #[test]
+    fn a_drag_on_a_row_bubble_scrolls_and_a_moved_lift_does_not_lot() {
+        let mut m = Model::new();
+        m.tab = thor_logic::TREASURE_TAB;
+        m.page_max = 200.0;
+        m.scroll = 10.0;
+        m.press = Some(Kind::RowBubble(1, 0));
+        m.row_paint[1] = Some(PoolPick { slot: 1, item: 8, start: 2 });
+        m.scroll_by([0.0, -30.0], [200, 200], [200, 200]);
+        assert!(m.scroll > 10.0, "a drag that starts on a bubble scrolls the list: {}", m.scroll);
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        m.release_primary(
+            [0.0, 0.0],
+            true,
+            std::time::Instant::now(),
+            None,
+            &mut span,
+            [200, 200],
+            [200, 200],
+            &mut cfg,
+        );
+        assert!(m.press.is_none());
+        assert!(!m.row_held[1], "a moved lift never fires");
+    }
+
+    #[test]
+    fn a_row_lot_moves_focus_to_that_row_or_the_next_lot() {
+        let mut m = Model::new();
+        let lot_all = Widget { id: Wid::Loot(0), rect: [0.0, 400.0, 40.0, 24.0] };
+        let body = Widget { id: Wid::Pool(1), rect: [0.0, 40.0, 80.0, 24.0] };
+        let next_lot = Widget { id: Wid::RowBubble(2, 0), rect: [200.0, 80.0, 24.0, 24.0] };
+        m.focus = Some(Wid::RowBubble(1, 0));
+        m.place_hand(&[lot_all, body, next_lot]);
+        assert_eq!(m.focus, Some(Wid::Pool(1)), "the pad stays on the row that was lotted");
+
+        m.focus = Some(Wid::RowBubble(1, 1));
+        m.place_hand(&[lot_all, next_lot]);
+        assert_eq!(m.focus, Some(Wid::RowBubble(2, 0)), "a row that has left moves to the next row's Lot");
+
+        m.focus = Some(Wid::RowBubble(3, 0));
+        let earlier = Widget { id: Wid::RowBubble(0, 0), rect: [200.0, 20.0, 24.0, 24.0] };
+        m.place_hand(&[lot_all, earlier]);
+        assert_eq!(m.focus, Some(Wid::RowBubble(0, 0)), "the last row's Lot goes to a Lot that is still drawn");
+        assert_ne!(m.focus, Some(lot_all.id));
     }
 
     #[test]
@@ -14786,7 +15075,7 @@ mod tests {
         m.tab = thor_logic::TREASURE_TAB;
         m.rules_open = true;
         m.scroll = 24.0;
-        m.pool_rows.push((0, [0.0, 0.0, 40.0, 20.0]));
+        m.pool_rows.push(PoolRowHit { slot: 0, body: [0.0, 0.0, 40.0, 20.0], lot: [0.0; 4], pass: [0.0; 4] });
         assert!(m.system_back(None));
         assert!(!m.rules_open && m.scroll == 0.0 && m.pool_rows.is_empty(), "Back closes Loot Rules");
         assert!(!m.system_back(None));
@@ -14882,7 +15171,7 @@ mod tests {
     fn loot_rules_and_the_pool_do_not_share_hit_rows() {
         let mut m = Model::new();
         m.tab = thor_logic::TREASURE_TAB;
-        m.pool_rows.push((0, [4.0, 40.0, 80.0, 24.0]));
+        m.pool_rows.push(PoolRowHit { slot: 0, body: [4.0, 40.0, 80.0, 24.0], lot: [0.0; 4], pass: [0.0; 4] });
         m.rule_rows.push((1, [4.0, 80.0, 80.0, 24.0]));
         let layout = thor_logic::screen_for([1240, 1080], 2.5, m.shown());
         let open = |m: &Model| {
@@ -14903,7 +15192,7 @@ mod tests {
         assert!(m.pool_rows.is_empty() && m.rule_rows.is_empty());
         assert_eq!(m.scroll, 0.0);
 
-        m.pool_rows.push((0, [4.0, 40.0, 80.0, 24.0]));
+        m.pool_rows.push(PoolRowHit { slot: 0, body: [4.0, 40.0, 80.0, 24.0], lot: [0.0; 4], pass: [0.0; 4] });
         m.rule_rows.push((1, [4.0, 80.0, 80.0, 24.0]));
         m.scroll = 30.0;
         m.act(Kind::LootRules, None, &mut span);
@@ -14917,12 +15206,12 @@ mod tests {
         let mut m = Model::new();
         let drop = [thor_logic::PoolDrop { slot: 0, item: 9, start: 1 }];
         assert_eq!(
-            thor_logic::watch_loot(&mut m.loot_watch, 0, true, true, false, &drop).tab,
+            thor_logic::watch_loot(&mut m.loot_watch, 0, true, true, false, &drop, drop.len(), 1).tab,
             thor_logic::TREASURE_TAB
         );
-        m.note_pool_open(true, None);
+        m.note_pool_open(true, 3, None);
         assert_eq!(
-            thor_logic::watch_loot(&mut m.loot_watch, thor_logic::TREASURE_TAB, true, true, false, &[]).tab,
+            thor_logic::watch_loot(&mut m.loot_watch, thor_logic::TREASURE_TAB, true, true, false, &[], 0, 1).tab,
             thor_logic::TREASURE_TAB,
             "a logged-out watch does not carry the previous character's tab"
         );
@@ -14936,7 +15225,7 @@ mod tests {
         m.rules_open = true;
         m.scroll = 12.0;
         m.rule_rows.push((2, [0.0, 0.0, 10.0, 10.0]));
-        m.pool_rows.push((0, [0.0, 20.0, 10.0, 10.0]));
+        m.pool_rows.push(PoolRowHit { slot: 0, body: [0.0, 20.0, 10.0, 10.0], lot: [0.0; 4], pass: [0.0; 4] });
         m.cross_held = Some(thor_cross::Side::Lt);
         m.cross_cover = true;
         m.cross_cover_rect = Some([8.0, 12.0, 40.0, 30.0]);
