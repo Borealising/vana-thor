@@ -1034,8 +1034,9 @@ pub fn push_pool_row(out: &mut Vec<Widget>, slot: u8, body: [f32; 4], lot: [f32;
     push(out, Wid::RowBubble(slot, 1), pass);
 }
 
-/// Where the page stops for the pad: the loot card's top while that card is up, otherwise the nav pill.
-/// A button drawn under this line is clipped so it cannot sit inside the bar.
+/// Where the page stops for the pad: the loot card's top while that card is up, otherwise the nav pill,
+/// raised by `target_pad` so a row under the target strip is not a stop.
+/// A button drawn under this line is clipped so it cannot sit inside the bar or the strip.
 pub(super) fn page_stop(layout: &ScreenLayout, page: &FocusIn) -> f32 {
     let shown = thor_logic::Shown {
         gm: page.gm_tab,
@@ -1048,7 +1049,8 @@ pub(super) fn page_stop(layout: &ScreenLayout, page: &FocusIn) -> f32 {
     let bar = thor_logic::nav_geom(layout, &pins, pin_n, page.nav_shrunk, page.tab);
     let loot =
         (page.loot_card && page.tab != thor_logic::TREASURE_TAB).then(|| thor_logic::loot_card(layout, bar.pill));
-    loot.map(|c| c.card[1]).unwrap_or(bar.pill[1])
+    let base = loot.map(|c| c.card[1]).unwrap_or(bar.pill[1]);
+    (base - page.target_pad.max(0.0)).max(layout.body[1])
 }
 
 /// Shorten `rect` so its bottom stays on or above `stop`. A rect that starts at the stop loses its height.
@@ -1736,6 +1738,36 @@ mod tests {
             let bare_foot = bare.status[1] + bare.status[3];
             assert!(foot + 1.0 < bare_foot, "the card lifts the footer {status:?} vs {:?}", bare.status);
         }
+    }
+
+    /// Items, Time, Progress, and Crossbar stop the pad at the strip, not on a row hidden behind it.
+    #[test]
+    fn page_stop_honours_the_target_pad() {
+        for (px, density) in [([1240u32, 1080], 2.5), ([1080u32, 1920], 3.0), ([800u32, 480], 2.0)] {
+            let layout = thor_logic::screen_layout(px, density);
+            for tab in [3, thor_logic::TIME_TAB, thor_logic::PROGRESS_TAB, thor_logic::CROSSBAR_TAB] {
+                let open = FocusIn { tab, items: 40, ..FocusIn::default() };
+                let base = page_stop(&layout, &open);
+                let mut page = open;
+                page.target_pad = 70.0;
+                let stop = page_stop(&layout, &page);
+                assert!((stop - (base - 70.0)).abs() < 0.5, "the pad lifts the stop {px:?} tab {tab}");
+                let bare = widgets(&layout, &open);
+                let covered = bare.iter().any(|w| !nav_wid(w.id) && w.rect[1] + w.rect[3] > stop + 0.6);
+                assert!(covered, "a row sat under the strip before the pad {px:?} tab {tab}");
+                for w in widgets(&layout, &page) {
+                    if nav_wid(w.id) {
+                        continue;
+                    }
+                    let bottom = w.rect[1] + w.rect[3];
+                    assert!(bottom <= stop + 0.6, "focus {w:?} is behind the strip {px:?} tab {tab}");
+                }
+            }
+        }
+    }
+
+    fn nav_wid(id: Wid) -> bool {
+        matches!(id, Wid::Tab(_) | Wid::NavMore | Wid::NavShrink | Wid::NavClose)
     }
 
     #[test]

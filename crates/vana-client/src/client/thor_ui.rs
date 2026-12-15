@@ -2735,10 +2735,14 @@ impl Model {
         self.act(Kind::Tab(n), w, span);
     }
 
-    /// What a wheel notch scrolls when it lands on the target strip. Chat, Party and Items scroll
-    /// on a list hit. The long pages scroll with no press.
+    /// What a wheel notch scrolls when it lands on the target strip. Chat's Emote channel scrolls
+    /// the button grid. The other Chat channels, Party, and Items scroll on a list hit. The long
+    /// pages scroll with no press.
     #[cfg(not(target_os = "android"))]
     fn page_wheel(&self) -> Option<Kind> {
+        if self.tab == super::thor_logic::CHAT_TAB && self.chat.tab == super::thor_chat::EMOTE {
+            return Some(Kind::EmoteGrid);
+        }
         match self.tab {
             t if t == super::thor_logic::CHAT_TAB || t == 2 || t == 3 => Some(Kind::List),
             _ => None,
@@ -3582,42 +3586,64 @@ impl Model {
         thor_logic::nav_geom(layout, &pins, n, self.nav_shrunk, self.tab)
     }
 
+    /// The full panel. A page rectangle passed back in still measures the strip from this.
+    fn panel(layout: &thor_logic::ScreenLayout) -> thor_logic::ScreenLayout {
+        let mut full = *layout;
+        let (w, h) = (layout.size[0] as f32, layout.size[1] as f32);
+        full.body = [0.0, 0.0, w.max(1.0), h.max(1.0)];
+        full
+    }
+
+    /// Chat and Treasure draw a footer under the strip. The page stays tall enough for that
+    /// footer; the list and the log stop at the strip's top instead of shrinking the whole page.
+    fn strip_lifts_footer(&self) -> bool {
+        self.tab == super::thor_logic::CHAT_TAB
+            || (self.tab == super::thor_logic::TREASURE_TAB && !self.rules_open)
+    }
+
+    /// The strip when it is actually drawn. Hidden covers and a page too short for one row are out.
+    fn drawn_strip(&self, layout: &thor_logic::ScreenLayout) -> Option<super::thor_logic::TargetGeom> {
+        if !self.target_show || self.target_hide {
+            return None;
+        }
+        let g = self.target_geom(layout);
+        if g.hidden || g.card[3] <= 2.0 { None } else { Some(g) }
+    }
+
     /// The page rectangle `draw` uses, so a stale hit lands on the same row.
     fn view_for(&self, layout: &thor_logic::ScreenLayout) -> thor_logic::ScreenLayout {
-        let bar = self.current_nav(layout);
-        thor_logic::page_for(
-            layout,
-            self.tab,
-            bar.occlude + self.loot_extra(layout) + self.target_extra(layout),
-        )
+        let layout = Self::panel(layout);
+        let bar = self.current_nav(&layout);
+        // Counting the footer again would float it above the strip and leave a blank band below.
+        let extra = if self.strip_lifts_footer() { 0.0 } else { self.target_extra(&layout) };
+        thor_logic::page_for(&layout, self.tab, bar.occlude + self.loot_extra(&layout) + extra)
     }
 
     /// The page above the bar and the loot slot, before the target strip's own inset.
     fn page_under(&self, layout: &thor_logic::ScreenLayout) -> thor_logic::ScreenLayout {
-        let bar = self.current_nav(layout);
-        thor_logic::page_for(layout, self.tab, bar.occlude + self.loot_extra(layout))
+        let layout = Self::panel(layout);
+        let bar = self.current_nav(&layout);
+        thor_logic::page_for(&layout, self.tab, bar.occlude + self.loot_extra(&layout))
     }
 
     /// Where the page already stops for the bar and the loot slot. The strip's inset is measured from here.
     fn content_floor(&self, layout: &thor_logic::ScreenLayout) -> f32 {
+        let layout = Self::panel(layout);
         if self.tab != 0 && thor_logic::reserves_bar(self.tab) {
-            let page = self.page_under(layout);
+            let page = self.page_under(&layout);
             page.body[1] + page.body[3]
         } else {
             let body = layout.body;
-            let bar = self.current_nav(layout);
-            let pad = bar.occlude + self.loot_extra(layout);
+            let bar = self.current_nav(&layout);
+            let pad = bar.occlude + self.loot_extra(&layout);
             body[1] + (body[3] - pad.max(0.0)).max(0.0)
         }
     }
 
     /// How far the strip reaches above [`Self::content_floor`]. Zero when it is not drawn.
     fn target_extra(&self, layout: &thor_logic::ScreenLayout) -> f32 {
-        if !self.target_show || self.target_hide {
-            return 0.0;
-        }
-        let top = self.target_geom(layout).card[1];
-        (self.content_floor(layout) - top).max(0.0)
+        let Some(g) = self.drawn_strip(layout) else { return 0.0 };
+        (self.content_floor(layout) - g.card[1]).max(0.0)
     }
 
     /// Extra bottom inset while the loot slot is held. A finger hides the drawing and keeps this.
@@ -5295,7 +5321,7 @@ impl Model {
             progress_tab: self.progress_tab,
             treasure_tab: self.treasure_tab,
             rules_open: self.rules_open,
-            loot_card: self.loot_reserve,
+            loot_card: self.loot_show,
             target_pad: 0.0,
             bestiary_tab: self.bestiary_tab,
             beast_card: self.beast_card.is_some(),
@@ -5706,6 +5732,9 @@ impl Model {
             return None;
         }
         let geom = self.target_geom(layout);
+        if geom.hidden {
+            return None;
+        }
         match super::thor_logic::target_hit(p, geom.card, layout.body) {
             Some(super::thor_logic::TargetHit::Open) => Some(Kind::TargetCard),
             _ => None,
@@ -5720,8 +5749,9 @@ impl Model {
         super::thor_logic::target_card(layout, bar.pill, loot, footer, head, map_page)
     }
 
-    /// Fixed controls the strip must sit above: Chat's Find and Reply, Treasure's lot row, the
-    /// Crossbar picker's Back. Measured on the page before the strip's own inset.
+    /// Fixed controls the strip must sit above: Chat's Find and Reply, and Treasure's lot row.
+    /// Measured on the page before the strip's own inset. The crossbar picker hides the strip,
+    /// so it does not reserve a band here.
     fn page_clearance(&self, layout: &thor_logic::ScreenLayout) -> (Option<[f32; 4]>, Option<[f32; 4]>) {
         if self.tab == super::thor_logic::CHAT_TAB {
             return self.chat_clearance(layout);
@@ -5730,14 +5760,6 @@ impl Model {
             let page = self.page_under(layout);
             let chrome = super::thor_loot::pool_chrome(page.body, page.target, page.gap);
             return (Some(chrome.band()), None);
-        }
-        if self.tab == super::thor_logic::CROSSBAR_TAB && self.cross_edit == 2 {
-            let page = self.page_under(layout);
-            let bar = self.current_nav(layout);
-            let pad = bar.occlude + self.loot_extra(layout);
-            let body = thor_logic::above_bar(page.body, pad);
-            let (_, back) = super::thor_cross::split_list(body, layout.target, layout.gap);
-            return (Some(back), None);
         }
         (None, None)
     }
@@ -7083,7 +7105,8 @@ impl Model {
             self.paint_rules_sheet(gu, w, layout);
             return;
         }
-        let chrome = super::thor_loot::pool_chrome(layout.body, layout.target, layout.gap);
+        let mut chrome = super::thor_loot::pool_chrome(layout.body, layout.target, layout.gap);
+        self.lift_pool(layout, &mut chrome);
         let list = chrome.list;
         self.hits.push((list, Kind::List));
         self.pool_rows.clear();
@@ -7237,6 +7260,9 @@ impl Model {
             },
         );
         let geom = self.target_geom(layout);
+        if geom.hidden {
+            return;
+        }
         draw_ffxi_window(gu, geom.card);
         self.hits.push((geom.card, Kind::TargetCard));
         let row_y = |r: [f32; 4]| r[1] + (r[3] - 14.0).max(0.0) * 0.5;
@@ -7482,6 +7508,29 @@ impl Model {
         gu.companion_text(&when, tx, y, 0, ink);
     }
 
+    /// How far pad focus stops above the nav. Scrolling tabs stop at the strip. A footer that
+    /// sits under the strip is left alone, or the lot row and Find would drop out of focus.
+    fn note_focus_pad(&self, layout: &thor_logic::ScreenLayout, page: &mut super::thor_focus::FocusIn) {
+        page.target_pad = 0.0;
+        if page.tab == 0 || self.strip_lifts_footer() {
+            return;
+        }
+        let Some(g) = self.drawn_strip(layout) else { return };
+        if thor_logic::reserves_bar(page.tab) {
+            page.target_pad = self.target_extra(layout);
+            return;
+        }
+        let scrolling = matches!(
+            page.tab,
+            3 | super::thor_logic::TIME_TAB | super::thor_logic::PROGRESS_TAB | super::thor_logic::CROSSBAR_TAB
+        );
+        if !scrolling {
+            return;
+        }
+        let base = super::thor_focus::page_stop(layout, page);
+        page.target_pad = (base - g.card[1]).max(0.0);
+    }
+
     fn page_widgets(
         &self,
         layout: &thor_logic::ScreenLayout,
@@ -7489,7 +7538,7 @@ impl Model {
         spots: &[super::thor_page::SpotHit],
     ) -> Vec<super::thor_focus::Widget> {
         let mut page = *page;
-        page.target_pad = self.target_extra(layout);
+        self.note_focus_pad(layout, &mut page);
         let mut ws = super::thor_focus::widgets_at(layout, &page, spots);
         // A server prompt, the help card, or the collapsed Menu returns before the page's list.
         // Buttons from the page underneath would take the tap and the pad.
@@ -10120,6 +10169,7 @@ impl Model {
             full
         };
         let mut chrome = self.chat_chrome(layout, body);
+        self.lift_chat(layout, &mut chrome);
         self.chat.reveal_tab(&chrome);
         self.chat.note_chrome(&chrome);
         let Some(world) = w else {
@@ -10143,6 +10193,7 @@ impl Model {
             self.follow_chat_focus();
         }
         chrome = self.chat_chrome(layout, body);
+        self.lift_chat(layout, &mut chrome);
         self.chat.reveal_tab(&chrome);
         self.chat.note_chrome(&chrome);
         self.chat.set_visible(super::thor_chat::visible_rows(chrome.log[3]));
@@ -10165,7 +10216,31 @@ impl Model {
     }
 
     fn chat_chrome_in(&self, layout: &thor_logic::ScreenLayout) -> super::thor_chat::Chrome {
-        self.chat_chrome(layout, self.chat_body(layout))
+        let mut chrome = self.chat_chrome(layout, self.chat_body(layout));
+        self.lift_chat(layout, &mut chrome);
+        chrome
+    }
+
+    /// The list stops at the strip. Lot, Pass, and Loot Rules stay on the footer below it.
+    fn lift_pool(&self, layout: &thor_logic::ScreenLayout, chrome: &mut super::thor_loot::PoolChrome) {
+        if !self.strip_lifts_footer() {
+            return;
+        }
+        let Some(g) = self.drawn_strip(layout) else { return };
+        chrome.list = end_at(chrome.list, g.card[1]);
+    }
+
+    /// The log and the emote grid stop at the strip. Find and Reply stay below it.
+    fn lift_chat(&self, layout: &thor_logic::ScreenLayout, chrome: &mut super::thor_chat::Chrome) {
+        if !self.strip_lifts_footer() {
+            return;
+        }
+        let Some(g) = self.drawn_strip(layout) else { return };
+        let stop = g.card[1];
+        chrome.log = end_at(chrome.log, stop);
+        chrome.emote_clip = end_at(chrome.emote_clip, stop);
+        chrome.motion = end_at(chrome.motion, stop);
+        chrome.under = chrome.under.min(chrome.log[3].max(0.0));
     }
 
     fn chat_chrome(&self, layout: &thor_logic::ScreenLayout, body: [f32; 4]) -> super::thor_chat::Chrome {
@@ -13268,6 +13343,18 @@ fn preview_body(input: &str) -> &str {
     }
 }
 
+/// Shorten `rect` so its bottom sits on `stop`. A rect that starts at the stop loses its height.
+fn end_at(rect: [f32; 4], stop: f32) -> [f32; 4] {
+    if rect[2] <= 1.0 || rect[3] <= 1.0 {
+        return rect;
+    }
+    if rect[1] >= stop {
+        return [rect[0], stop, rect[2], 0.0];
+    }
+    let bottom = rect[1] + rect[3];
+    if bottom > stop { [rect[0], rect[1], rect[2], stop - rect[1]] } else { rect }
+}
+
 /// The bounding box of the rects that actually have a size.
 fn band_of(rects: &[[f32; 4]]) -> Option<[f32; 4]> {
     let mut acc: Option<[f32; 4]> = None;
@@ -13451,47 +13538,145 @@ mod tests {
         assert_ne!(m.stamp(), shown, "the cover changes the stamp");
     }
 
-    /// Treasure's lot row stays tappable, and the list ends above the strip.
-    #[test]
-    fn treasure_pass_all_and_the_last_row_clear_the_strip() {
-        let mut m = Model::new();
-        m.note_density(2.5);
-        m.tab = thor_logic::TREASURE_TAB;
-        m.target_show = true;
-        m.target_hide = false;
-        let screen = [1240u32, 1080];
-        let sl = thor_logic::screen_for(screen, m.density, m.shown());
-        let page = m.view_for(&sl);
-        let chrome = super::super::thor_loot::pool_chrome(page.body, page.target, page.gap);
-        let g = m.target_geom(&sl);
-        assert!(m.target_extra(&sl) > 8.0, "the strip reserves room");
-        assert!(!rects_overlap(chrome.lots[3], g.card), "Pass all {:?} strip {:?}", chrome.lots[3], g.card);
-        assert!(!rects_overlap(chrome.band(), g.card), "the lot row");
-        let list_bottom = chrome.list[1] + chrome.list[3];
-        assert!(list_bottom <= g.card[1] + 0.6, "the list ends above the strip {list_bottom} vs {}", g.card[1]);
-        let pass = chrome.lots[3];
-        let p = [pass[0] + pass[2] * 0.5, pass[1] + pass[3] * 0.5];
-        assert!(matches!(m.fresh_hit(p, screen, None), Some(Kind::Lot(3))), "Pass all gets the tap");
+    fn companion_screens() -> [([u32; 2], f32); 3] {
+        [([1240, 1080], 2.5), ([1080, 1920], 3.0), ([800, 480], 2.0)]
     }
 
-    /// The crossbar picker's Back stays above the strip, and the scroll pad reaches it.
+    fn centre(r: [f32; 4]) -> [f32; 2] {
+        [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5]
+    }
+
+    /// Treasure keeps every lot button under the strip, with two pool rows above it.
     #[test]
-    fn the_crossbar_footer_clears_the_strip() {
+    fn treasure_pass_all_and_the_last_row_clear_the_strip() {
+        for (screen, density) in companion_screens() {
+            let mut m = Model::new();
+            m.note_density(density);
+            m.tab = thor_logic::TREASURE_TAB;
+            m.target_show = true;
+            m.target_hide = false;
+            let sl = thor_logic::screen_for(screen, m.density, m.shown());
+            let page = m.view_for(&sl);
+            let mut chrome = super::super::thor_loot::pool_chrome(page.body, page.target, page.gap);
+            m.lift_pool(&page, &mut chrome);
+            let g = m.target_geom(&sl);
+            assert!(!g.hidden, "the strip stays on Treasure {screen:?}");
+            assert!(!rects_overlap(chrome.band(), g.card), "the lot row {screen:?}");
+            let strip_bot = g.card[1] + g.card[3];
+            let foot = chrome.band()[1];
+            assert!(foot + 0.6 >= strip_bot, "the footer is below the strip {screen:?}");
+            assert!(foot - strip_bot < 8.0, "no blank band under the strip {screen:?} {foot} {strip_bot}");
+            let list_bottom = chrome.list[1] + chrome.list[3];
+            assert!(list_bottom <= g.card[1] + 0.6, "the list ends at the strip {list_bottom} vs {} {screen:?}", g.card[1]);
+            let row = (page.target * 1.15).max(28.0);
+            assert!(
+                chrome.list[3] + 0.4 >= 4.0 + row * 2.0 + 2.0,
+                "two pool rows fit {screen:?} list {}",
+                chrome.list[3]
+            );
+            let bar = m.current_nav(&sl);
+            for (i, r) in chrome.lots.iter().enumerate() {
+                assert!(r[3] + 0.5 >= page.target * 0.9, "Lot button {i} is short {r:?} {screen:?}");
+                assert!(r[1] + r[3] <= bar.pill[1] + 0.6, "Lot button {i} meets the pill {screen:?}");
+                assert!(!rects_overlap(*r, g.card), "Lot button {i} meets the strip {screen:?}");
+                let hit = m.fresh_hit(centre(*r), screen, None);
+                assert!(matches!(hit, Some(Kind::Lot(n)) if n == i as u8), "Lot {i} gets the tap {screen:?}");
+            }
+            let rules = chrome.rules;
+            assert!(rules[3] + 0.5 >= page.target * 0.9, "Loot Rules is short {rules:?} {screen:?}");
+            assert!(!rects_overlap(rules, g.card), "Loot Rules meets the strip {screen:?}");
+            assert!(
+                matches!(m.fresh_hit(centre(rules), screen, None), Some(Kind::LootRules)),
+                "Loot Rules gets the tap {screen:?}"
+            );
+        }
+    }
+
+    /// Chat keeps the channel pill, three log lines, and Find and Reply, with the strip between the log and the footer.
+    #[test]
+    fn chat_keeps_three_lines_and_the_footer_clear_of_the_strip() {
+        for (screen, density) in companion_screens() {
+            for reply in [false, true] {
+                let mut m = Model::new();
+                m.note_density(density);
+                m.tab = thor_logic::CHAT_TAB;
+                m.target_show = true;
+                m.target_hide = false;
+                if reply {
+                    let mut log = super::super::combat::ChatLog::default();
+                    log.push_mode("Hello".into(), [0x80, 0x80, 0x80, 0x80], false, 1, false, Some(("Maat".into(), 0)));
+                    m.chat.offer = true;
+                    m.chat.sync(&log, (0, false), 240.0, 8, &mut |s| s.len() as f32 * 7.0);
+                    m.chat.cursor = Some(0);
+                    assert!(m.chat.selected().is_some_and(|r| r.reply.is_some()), "Reply is offered {screen:?}");
+                }
+                let sl = thor_logic::screen_for(screen, m.density, m.shown());
+                let page = m.view_for(&sl);
+                let chrome = m.chat_chrome_in(&page);
+                let g = m.target_geom(&sl);
+                assert!(chrome.pill[3] > 1.0, "the channel pill {screen:?}");
+                assert!(chrome.find[3] > 1.0, "Find {screen:?}");
+                let mut foot = chrome.find[1];
+                if chrome.reply[3] > 1.0 {
+                    foot = foot.min(chrome.reply[1]);
+                }
+                let bar = m.current_nav(&sl);
+                for (name, r) in [("pill", chrome.pill), ("find", chrome.find), ("reply", chrome.reply)] {
+                    if r[3] <= 1.0 {
+                        continue;
+                    }
+                    assert!(r[1] + r[3] <= bar.pill[1] + 0.6, "{name} meets the nav {screen:?} {r:?}");
+                    if !g.hidden {
+                        assert!(!rects_overlap(r, g.card), "{name} meets the strip {screen:?}");
+                    }
+                }
+                if reply {
+                    assert!(chrome.reply[3] > 1.0, "Reply is drawn {screen:?}");
+                }
+                let clear = chrome.log[1] + chrome.log[3] - (chrome.log[1] + chrome.under);
+                // Find and Reply together, at a full touch target, leave two lines on 800x480.
+                // Three lines fit once Reply is not taking a second row, and on the taller panels either way.
+                let lines = if reply && screen == [800u32, 480] { 2.0 } else { 3.0 };
+                assert!(clear + 0.5 >= lines * super::super::thor_chat::LINE, "log lines {clear} {screen:?} reply {reply}");
+                if !g.hidden {
+                    let strip_bot = g.card[1] + g.card[3];
+                    assert!(foot + 0.6 >= strip_bot, "the footer is below the strip {screen:?}");
+                    assert!(foot - strip_bot < 8.0, "no blank band {screen:?} {foot} {strip_bot}");
+                    let log_bot = chrome.log[1] + chrome.log[3];
+                    assert!(log_bot <= g.card[1] + 0.6, "the log ends at the strip {screen:?} {log_bot}");
+                }
+            }
+        }
+    }
+
+    /// A hidden loot card keeps its slot and does not take a tap on Lot or Pass.
+    #[test]
+    fn a_hidden_loot_card_is_not_a_hit() {
         let mut m = Model::new();
         m.note_density(2.5);
-        m.tab = thor_logic::CROSSBAR_TAB;
-        m.cross_edit = 2;
-        m.target_show = true;
-        m.target_hide = false;
-        let sl = thor_logic::screen_for([1240, 1080], m.density, m.shown());
+        m.tab = 0;
+        m.loot_snap_ok = true;
+        m.card_pick = Some(PoolPick { slot: 0, item: 1, start: 1 });
+        m.note_loot_card(true, None);
+        assert!(m.loot_show && m.loot_reserve);
+        let screen = [1240u32, 1080];
+        let sl = thor_logic::screen_for(screen, m.density, m.shown());
         let bar = m.current_nav(&sl);
-        let pad = thor_logic::scroll_pad(m.tab, bar.occlude + m.loot_extra(&sl) + m.target_extra(&sl));
-        let body = thor_logic::above_bar(sl.body, pad);
-        let (_, back) = thor_cross::split_list(body, sl.target, sl.gap);
-        let g = m.target_geom(&sl);
-        assert!(!rects_overlap(back, g.card), "Back {:?} strip {:?}", back, g.card);
-        let floor = sl.body[1] + sl.body[3] - pad;
-        assert!(floor <= g.card[1] + 0.6, "the scroll pad reaches the strip {floor} vs {}", g.card[1]);
+        let card = thor_logic::loot_card(&sl, bar.pill);
+        m.hits_stale = true;
+        assert!(
+            matches!(m.fresh_hit(centre(card.lot), screen, None), Some(Kind::Bubble(0))),
+            "Lot while the card is up"
+        );
+        m.press = Some(Kind::List);
+        m.note_loot_card(true, None);
+        assert!(!m.loot_show && m.loot_reserve, "a press hides the drawing and keeps the slot");
+        assert!(!m.focus_in().loot_card, "focus follows what is painted");
+        m.hits_stale = true;
+        let hit = m.fresh_hit(centre(card.lot), screen, None);
+        assert!(!matches!(hit, Some(Kind::Bubble(0) | Kind::Bubble(1))), "a hidden Lot is not a hit");
+        let pass = m.fresh_hit(centre(card.pass), screen, None);
+        assert!(!matches!(pass, Some(Kind::Bubble(0) | Kind::Bubble(1))), "a hidden Pass is not a hit");
     }
 
     /// A press hides the loot card and keeps its slot, so the strip stays put.
@@ -13534,6 +13719,34 @@ mod tests {
         let y = g.card[1] + 8.0;
         m.wheel_scroll(x, y, 1.0, sl.size, sl.size);
         assert!(m.scroll < 80.0, "the page scrolled {}", m.scroll);
+        assert!(m.press.is_none(), "the wheel does not leave a press");
+    }
+
+    /// The wheel over the strip on Emote scrolls the button grid, not the log.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn the_wheel_on_the_strip_scrolls_emotes() {
+        let mut m = Model::new();
+        m.note_density(2.0);
+        m.tab = thor_logic::CHAT_TAB;
+        m.chat.tab = super::super::thor_chat::EMOTE;
+        m.target_show = true;
+        m.target_hide = false;
+        let sl = thor_logic::screen_layout([800, 480], 2.0);
+        let page = m.view_for(&sl);
+        let chrome = m.chat_chrome_in(&page);
+        assert!(chrome.emote_max > 1.0, "the grid overflows {:?}", chrome.emote_clip);
+        m.chat.emote_scroll = chrome.emote_max;
+        m.chat.note_chrome(&chrome);
+        let before = m.chat.emote_scroll;
+        assert!(before > 1.0, "the grid was scrolled {before}");
+        let g = m.target_geom(&sl);
+        assert!(!g.hidden, "the strip is up");
+        m.hits.push((g.card, Kind::TargetCard));
+        let x = g.card[0] + 8.0;
+        let y = g.card[1] + 8.0;
+        m.wheel_scroll(x, y, 1.0, sl.size, sl.size);
+        assert!(m.chat.emote_scroll < before - 1.0, "the grid scrolled {} vs {before}", m.chat.emote_scroll);
         assert!(m.press.is_none(), "the wheel does not leave a press");
     }
 

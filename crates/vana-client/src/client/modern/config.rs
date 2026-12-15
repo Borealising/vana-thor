@@ -144,9 +144,11 @@ const PAGES: [(&str, &str, &[Item]); 17] = [
             Ours("Guide line"),
             Ours("Pad focus"),
             Ours("Swipe typing"),
+            #[cfg(target_os = "android")]
             Ours("Keyboard"),
             Ours("Update check"),
             Ours("Test builds"),
+            #[cfg(target_os = "android")]
             Ours("Export diagnostics"),
             Ours("GPU"),
             Ours("Frame Limit"),

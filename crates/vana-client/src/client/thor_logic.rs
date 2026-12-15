@@ -3362,9 +3362,10 @@ impl TargetCover {
 pub const TARGET_ROW: f32 = 14.0;
 
 /// The compact card. A strip across the body, just above the nav pill and above the loot card
-/// when that is showing. On Chat it sits above Find and Reply, and drops to one line when the
-/// full strip would cover that footer. On the map it also sits above the note band and clear of
-/// the zoom readout.
+/// when that is showing. On Chat and Treasure it sits directly above Find, Reply, and the lot
+/// row: the list ends at the strip's top and that footer is drawn below the strip. A short page
+/// uses one line so one row of the page still fits; if that row still will not fit, the strip
+/// is hidden. On the map it also sits above the note band and clear of the zoom readout.
 #[derive(Clone, Copy, Debug)]
 pub struct TargetGeom {
     pub card: [f32; 4],
@@ -3374,9 +3375,11 @@ pub struct TargetGeom {
     pub stats: [f32; 4],
     pub drops: [f32; 4],
     pub drop_h: f32,
-    /// Drop lines that fit in `drops`. At least one, unless `one_line`.
+    /// Drop lines that fit in `drops`. At least one, unless `one_line` or `hidden`.
     pub drop_n: u8,
     pub one_line: bool,
+    /// No room for the strip and one row of the page. Nothing is drawn.
+    pub hidden: bool,
 }
 
 pub fn target_card(
@@ -3416,18 +3419,38 @@ pub fn target_card(
         ceiling = ceiling.max(h[1] + h[3] + gap);
     }
     let avail = (floor - ceiling).max(0.0);
-    // Chat keeps the full strip when it fits above Find and Reply. Otherwise one line.
-    let one_line = foot.is_some() && avail + 0.5 < full_h(1);
+    // One row of the page stays above the strip. A pool row is a little taller than the touch
+    // target; Chat's lines are shorter, so the same reserve still leaves several of them.
+    let keep = (layout.target * 1.15).max(28.0);
+    let room = (avail - keep).max(0.0);
+    if foot.is_some() && room + 0.5 < one_h {
+        let empty = [0.0; 4];
+        return TargetGeom {
+            card: empty,
+            title: empty,
+            bar: empty,
+            hp: empty,
+            stats: empty,
+            drops: empty,
+            drop_h: row,
+            drop_n: 0,
+            one_line: false,
+            hidden: true,
+        };
+    }
+    // The full strip when one row still fits above the footer. Otherwise one line.
+    let one_line = foot.is_some() && room + 0.5 < full_h(1);
+    let cap = if foot.is_some() { room } else { avail };
     let (want_drops, height) = if one_line {
-        (0u8, one_h.min(avail.max(row)))
+        (0u8, one_h.min(cap.max(row)))
     } else {
         let mut n = 1u8;
         let mut h = full_h(1);
-        while n < 4 && full_h(n + 1) <= avail {
+        while n < 4 && full_h(n + 1) <= cap {
             n += 1;
             h = full_h(n);
         }
-        (n, h.min(avail.max(row)))
+        (n, h.min(cap.max(row)))
     };
     let mut top = floor - height;
     if top < ceiling {
@@ -3468,6 +3491,7 @@ pub fn target_card(
             drop_h: row,
             drop_n: 0,
             one_line: true,
+            hidden: false,
         };
     }
     let mut y = title[1] + title[3] + row_gap;
@@ -3492,7 +3516,7 @@ pub fn target_card(
         }
     }
     let drops = [inner_x, y, inner_w, used.max(2.0)];
-    TargetGeom { card, title, bar, hp, stats, drops, drop_h: row, drop_n, one_line: false }
+    TargetGeom { card, title, bar, hp, stats, drops, drop_h: row, drop_n, one_line: false, hidden: false }
 }
 
 pub fn target_hit(p: [f32; 2], card: [f32; 4], page: [f32; 4]) -> Option<TargetHit> {
@@ -5710,10 +5734,8 @@ mod tests {
         let short_bar = nav_geom(&short, &DEFAULT_NAV_PINS, 5, false, 0);
         let tight = [0.0, 48.0, short.size[0] as f32, (short_bar.pill[1] - 48.0).max(20.0)];
         let line = target_card(&short, short_bar.pill, None, Some(tight), None, false);
-        assert!(line.one_line, "a footer that leaves no room shrinks to one line {line:?}");
-        assert_eq!(line.drop_n, 0);
-        assert!(!overlaps(line.card, tight), "the one line stays off the footer");
-        assert!(!overlaps(line.card, short_bar.pill), "the one line stays off the pill");
+        assert!(line.hidden, "a footer that leaves no row hides the strip {line:?}");
+        assert!(line.card[3] <= 1.0, "a hidden strip takes no space");
         let mut cover = TargetCover::clear();
         assert!(!cover.hides());
         cover.party = true;

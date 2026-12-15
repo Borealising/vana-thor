@@ -1120,6 +1120,7 @@ const COMPANION_ROWS: &[SRow] = &[
             OFF_ON,
             When::Now,
         ),
+        #[cfg(target_os = "android")]
         row(
             "Keyboard",
             "The companion's Keyboard tab. Companion draws its own keys. Android shows a text box for the phone's keyboard (Gboard or another); Enter on that keyboard sends the line. Android's keyboard opens on the bottom screen only after a one-time setup on the device; otherwise it opens on the top screen.",
@@ -1141,6 +1142,7 @@ const COMPANION_ROWS: &[SRow] = &[
             OFF_ON,
             When::Now,
         ),
+        #[cfg(target_os = "android")]
         row(
             "Export diagnostics",
             "Writes a file in Download. Diagnostics is displays, inputs and recent logs (vana-thor-diagnostics.txt). Config is the settings without passwords, tokens, logins or server addresses (vana-thor-config.json).",
@@ -4978,6 +4980,8 @@ mod tests {
         assert!(ui.item("Bestiary tab").is_some());
         assert!(ui.item("Treasure tab").is_some());
         assert!(ui.item("Second screen").is_none());
+        assert!(ui.item("Keyboard").is_none(), "the Android keyboard row stays on the device");
+        assert!(ui.item("Export diagnostics").is_none(), "export stays on the device");
     }
 
     /// Turning Companion window on and back off in one visit stores both. After the window was closed this
