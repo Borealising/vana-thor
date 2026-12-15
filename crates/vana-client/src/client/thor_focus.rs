@@ -1320,22 +1320,20 @@ fn chat_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
     };
     let emotes = page.chat_channel == super::thor_chat::EMOTE;
     let chrome = super::thor_chat::chat_layout(layout, area, page.chat_reply, page.chat_jump, emotes);
-    for (id, r) in super::thor_chat::visible_tabs(&chrome, page.chat_tab_scroll) {
-        push(out, Wid::ChatTab(id), r);
-    }
+    // The log starts under the pill, the same way the Time list starts under its chips.
+    // Channel tabs are pushed after the log so a stale hit on the pill is a tab, not a line.
+    let clear_top = chrome.log[1] + chrome.under;
+    let log_bottom = chrome.log[1] + chrome.log[3];
     if chrome.motion[3] > 1.0 {
         push(out, Wid::EmoteMotion, chrome.motion);
     }
     for (id, r) in super::thor_chat::visible_emotes(&chrome, page.chat_emote_scroll) {
         push(out, Wid::Emote(id), r);
     }
-    if chrome.find[3] > 1.0 {
-        push(out, Wid::Search, chrome.find);
-    }
     let vis = super::thor_chat::visible_rows(chrome.log[3]);
     let n = (page.chat_lines as usize).min(vis);
     if n == 0 || chrome.log[3] < super::thor_chat::LINE {
-        push(out, Wid::List, chrome.log);
+        push(out, Wid::List, [chrome.log[0], clear_top, chrome.log[2], (log_bottom - clear_top).max(0.0)]);
     } else {
         let shift = page.chat_clear as f32 * super::thor_chat::LINE;
         let mut y = chrome.log[1] + chrome.log[3] - n as f32 * super::thor_chat::LINE + shift;
@@ -1345,13 +1343,26 @@ fn chat_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
         for i in 0..n {
             let idx = page.chat_line0 as usize + i;
             let Some(id) = u16::try_from(idx).ok() else { continue };
-            let h = (super::thor_chat::LINE - 1.0).min(chrome.log[3]).max(1.0);
-            let rect = [chrome.log[0], y, chrome.log[2], h];
-            if rect[1] + 1.0 < chrome.log[1] + chrome.log[3] {
-                push(out, Wid::ChatLine(id), rect);
+            let mut top = y;
+            let mut h = (super::thor_chat::LINE - 1.0).min(chrome.log[3]).max(1.0);
+            if top < clear_top {
+                h -= clear_top - top;
+                top = clear_top;
+            }
+            if top + h > log_bottom {
+                h = log_bottom - top;
+            }
+            if h > 1.0 && top + 1.0 < log_bottom {
+                push(out, Wid::ChatLine(id), [chrome.log[0], top, chrome.log[2], h]);
             }
             y += super::thor_chat::LINE;
         }
+    }
+    for (id, r) in super::thor_chat::visible_tabs(&chrome, page.chat_tab_scroll) {
+        push(out, Wid::ChatTab(id), r);
+    }
+    if chrome.find[3] > 1.0 {
+        push(out, Wid::Search, chrome.find);
     }
     if chrome.jump[3] > 1.0 {
         push(out, Wid::ChatJump, chrome.jump);
@@ -1594,6 +1605,63 @@ mod tests {
             let bare_foot = bare.status[1] + bare.status[3];
             assert!(foot + 1.0 < bare_foot, "the card lifts the footer {status:?} vs {:?}", bare.status);
         }
+    }
+
+    #[test]
+    fn the_channel_pill_is_reachable_from_the_log_and_the_bar() {
+        let cases = [
+            (0u16, super::super::thor_chat::ALL, "empty"),
+            (40, super::super::thor_chat::ALL, "full"),
+            (3, super::super::thor_chat::EMOTE, "emote"),
+        ];
+        for (lines, channel, name) in cases {
+            for density in [2.0_f32, 3.0] {
+                for px in sizes() {
+                    let layout = thor_logic::screen_layout(px, density);
+                    let page = FocusIn {
+                        tab: thor_logic::CHAT_TAB,
+                        chat_lines: lines,
+                        chat_line0: 0,
+                        chat_clear: 0,
+                        chat_channel: channel,
+                        ..FocusIn::default()
+                    };
+                    let ws = widgets(&layout, &page);
+                    assert!(
+                        reaches(&ws, 0, |id| matches!(id, Wid::ChatTab(_))),
+                        "{name} from the first widget {px:?} d={density}"
+                    );
+                    let nav = ws.iter().position(|w| matches!(w.id, Wid::Tab(_))).expect("nav bar");
+                    assert!(
+                        reaches(&ws, nav, |id| matches!(id, Wid::ChatTab(_))),
+                        "{name} from the bar {px:?} d={density}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn reaches(ws: &[Widget], from: usize, pred: impl Fn(Wid) -> bool) -> bool {
+        if ws.is_empty() {
+            return false;
+        }
+        let mut seen = vec![false; ws.len()];
+        let mut q = vec![from];
+        seen[from] = true;
+        while let Some(i) = q.pop() {
+            if pred(ws[i].id) {
+                return true;
+            }
+            for d in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
+                if let Some(n) = step(ws, i, d)
+                    && !seen[n]
+                {
+                    seen[n] = true;
+                    q.push(n);
+                }
+            }
+        }
+        false
     }
 
     fn assert_moves_forward(ws: &[Widget], label: &str) {

@@ -563,7 +563,13 @@ impl Board {
             return;
         }
         self.drag -= steps as f32 * LINE;
+        let saved = self.follow;
         self.scroll_rows(-steps);
+        // Nowhere to go (a short log). scroll_rows would turn following back on because
+        // back stays 0; a picked line has to stay picked.
+        if self.follow.back == saved.back {
+            self.follow = saved;
+        }
         self.offer = false;
     }
 
@@ -589,6 +595,19 @@ impl Board {
     /// A finger-up after a drag on the pill. The open tab is not pulled back; the row stops on a label.
     pub fn snap_tabs(&mut self) {
         self.tab_scroll = snap_offset(self.tab_scroll, &self.label_at, self.tab_max);
+    }
+
+    /// Scroll the emote grid so a button's home rect sits inside `clip`.
+    pub fn reveal_emote(&mut self, home: [f32; 4], clip: [f32; 4], max: f32) {
+        self.emote_max = max.max(0.0);
+        let top = home[1] - self.emote_scroll;
+        let bottom = top + home[3];
+        if top < clip[1] {
+            self.emote_scroll = (home[1] - clip[1]).max(0.0);
+        } else if bottom > clip[1] + clip[3] {
+            self.emote_scroll = (home[1] + home[3] - (clip[1] + clip[3])).max(0.0);
+        }
+        self.emote_scroll = self.emote_scroll.clamp(0.0, self.emote_max);
     }
 
     /// Finger drag on the emote grid. Positive `dy` (finger moved down) reveals the rows above.
@@ -664,13 +683,34 @@ impl Board {
 
     fn reveal_row(&mut self, index: usize) {
         let total = self.rows.len();
+        if total == 0 || index >= total {
+            return;
+        }
         let vis = self.visible.max(1);
-        let first = first_row(&self.follow, total, vis);
-        let last = first + vis - 1;
-        if index < first {
-            scroll_rows(&mut self.follow, -((first - index) as i32), total, vis, self.pad);
-        } else if index > last {
-            scroll_rows(&mut self.follow, (index - last) as i32, total, vis, self.pad);
+        // The pill covers `pad` rows at the top of a full window. clear_rows() shifts that
+        // window down, which uncovers the top and clips the same number off the bottom.
+        // A row has to land in the band that is actually on screen.
+        for _ in 0..total + self.pad + 2 {
+            let first = first_row(&self.follow, total, vis);
+            let n = vis.min(total - first);
+            if n == 0 {
+                break;
+            }
+            let clear = self.follow.back.saturating_sub(total.saturating_sub(vis));
+            let cover = self.pad.saturating_sub(clear).saturating_sub(vis.saturating_sub(n));
+            let vis_first = first + cover;
+            let vis_last = first + n - 1 - clear.min(n - 1);
+            let before = self.follow.back;
+            if index < vis_first {
+                scroll_rows(&mut self.follow, -((vis_first - index) as i32), total, vis, self.pad);
+            } else if index > vis_last {
+                scroll_rows(&mut self.follow, (index - vis_last) as i32, total, vis, self.pad);
+            } else {
+                break;
+            }
+            if self.follow.back == before {
+                break;
+            }
         }
     }
 
@@ -703,9 +743,11 @@ impl Board {
         h ^= (self.follow.follow as u64) << 8;
         h ^= (self.follow.fresh as u64) << 16;
         h ^= self.cursor.unwrap_or(0) as u64 ^ ((self.find as u64) << 40) ^ ((self.offer as u64) << 41);
-        h ^= self.tab_scroll.to_bits() as u64;
-        h ^= self.emote_scroll.to_bits() as u64;
         h ^= (self.motion as u64) << 42;
+        h ^= (self.battle_in_all as u64) << 43;
+        // Mixed apart so equal pill and emote offsets do not cancel.
+        h = h.wrapping_mul(0x9E37_79B9).wrapping_add(self.tab_scroll.to_bits() as u64);
+        h = h.wrapping_mul(0x9E37_79B9).wrapping_add(self.emote_scroll.to_bits() as u64);
         h = h.wrapping_mul(0x1000_0000_01b3).wrapping_add(self.query.len() as u64);
         for b in self.query.bytes().take(48) {
             h = h.wrapping_mul(0x1000_0000_01b3).wrapping_add(b as u64);
@@ -946,7 +988,9 @@ fn note_append(s: &mut Follow, added: usize) {
 }
 
 fn max_back(total: usize, visible: usize, pad: usize) -> usize {
-    total.saturating_sub(visible.max(1)).saturating_add(pad)
+    // Extra scroll only for rows that actually sit under the pill. A short log has none,
+    // or a downward drag pushes every line off the bottom.
+    total.saturating_add(pad).saturating_sub(visible.max(1))
 }
 
 fn clamp_follow(s: &mut Follow, total: usize, visible: usize, pad: usize) {
@@ -988,40 +1032,13 @@ pub fn chat_layout(layout: &ScreenLayout, area: [f32; 4], reply: bool, jump: boo
     let g = layout.gap.max(0.0);
     let margin = g.max(4.0);
     let pill_h = t.min(area[3]);
-    let pill = [
-        area[0] + margin,
-        area[1] + (margin * 0.35).min(6.0),
-        (area[2] - margin * 2.0).max(t),
-        pill_h,
-    ];
+    let pill = [area[0] + margin, area[1] + (margin * 0.35).min(6.0), (area[2] - margin * 2.0).max(t), pill_h];
     let inset = (pill_h * 0.28).min(10.0);
     let tab_clip = [pill[0] + inset, pill[1], (pill[2] - inset * 2.0).max(1.0), pill[3]];
     let (tabs, tab_max) = place_tabs(false, tab_clip, t, g);
-    let mut y = area[1] + area[3];
-    let reply_h = if reply { t.min(area[3]) } else { 0.0 };
-    let jump_h = if jump { t.min((area[3] - reply_h).max(0.0)) } else { 0.0 };
-    let find_h = t.min((area[3] - reply_h - jump_h).max(1.0));
-    let reply_r = if reply_h > 1.0 {
-        y -= reply_h;
-        let r = [area[0], y, area[2], reply_h];
-        y -= g;
-        r
-    } else {
-        [0.0; 4]
-    };
     // Full width, same as Reply: a short button on the right is skipped by the d-pad, which
     // steps from the log line onto the wider control below it.
-    let jump_r = if jump_h > 1.0 {
-        y -= jump_h;
-        let r = [area[0], y, area[2], jump_h];
-        y -= g;
-        r
-    } else {
-        [0.0; 4]
-    };
-    y -= find_h;
-    let find = [area[0], y, area[2], find_h];
-    let log_bottom = (y - g).max(area[1] + 1.0);
+    let (reply_r, jump_r, find, log_bottom) = place_footer(area, pill, t, g, reply, jump);
     let (emote_list, emote_clip, emote_max, motion, content_top) = if emotes {
         place_emotes(area[0], area[2], pill[1] + pill[3] + g, log_bottom, t, g)
     } else {
@@ -1048,6 +1065,85 @@ pub fn chat_layout(layout: &ScreenLayout, area: [f32; 4], reply: bool, jump: boo
     }
 }
 
+/// Reply, jump and find, from the bottom. They share the room under the pill: a short page
+/// shrinks them instead of laying Find over the pill or above `area`.
+fn place_footer(
+    area: [f32; 4],
+    pill: [f32; 4],
+    t: f32,
+    g: f32,
+    reply: bool,
+    jump: bool,
+) -> ([f32; 4], [f32; 4], [f32; 4], f32) {
+    let bottom = area[1] + area[3];
+    let reply_h = if reply { t.min(area[3]) } else { 0.0 };
+    let jump_h = if jump { t.min((area[3] - reply_h).max(0.0)) } else { 0.0 };
+    let find_h = t.min((area[3] - reply_h - jump_h).max(1.0));
+    let stacked = stack_footer(area, bottom, g, reply_h, jump_h, find_h);
+    let pill_bottom = pill[1] + pill[3];
+    let legal = footer_inside(&stacked, area, pill_bottom);
+    if legal {
+        return stacked;
+    }
+    // The room under the pill, after one gap. Optional rows drop before Find overlaps it.
+    let ceiling = pill_bottom.max(area[1]);
+    let room = (bottom - ceiling - g).max(0.0);
+    for (use_reply, use_jump) in [(reply, jump), (reply, false), (false, false)] {
+        let rows = 1 + usize::from(use_reply) + usize::from(use_jump);
+        let gaps = g * rows.saturating_sub(1) as f32;
+        if room <= gaps + 1.0 {
+            continue;
+        }
+        let each = ((room - gaps) / rows as f32).min(t);
+        if each <= 1.0 {
+            continue;
+        }
+        let stacked =
+            stack_footer(area, bottom, g, if use_reply { each } else { 0.0 }, if use_jump { each } else { 0.0 }, each);
+        if footer_inside(&stacked, area, pill_bottom) {
+            return stacked;
+        }
+    }
+    ([0.0; 4], [0.0; 4], [0.0; 4], bottom.max(area[1] + 1.0))
+}
+
+fn footer_inside(stacked: &([f32; 4], [f32; 4], [f32; 4], f32), area: [f32; 4], pill_bottom: f32) -> bool {
+    let (reply, jump, find, _) = stacked;
+    let row_ok = |r: [f32; 4]| r[3] <= 1.0 || r[1] >= area[1] - 0.5;
+    row_ok(*reply) && row_ok(*jump) && row_ok(*find) && (find[3] <= 1.0 || find[1] + 0.5 >= pill_bottom)
+}
+
+fn stack_footer(
+    area: [f32; 4],
+    bottom: f32,
+    g: f32,
+    reply_h: f32,
+    jump_h: f32,
+    find_h: f32,
+) -> ([f32; 4], [f32; 4], [f32; 4], f32) {
+    let mut y = bottom;
+    let reply_r = if reply_h > 1.0 {
+        y -= reply_h;
+        let r = [area[0], y, area[2], reply_h];
+        y -= g;
+        r
+    } else {
+        [0.0; 4]
+    };
+    let jump_r = if jump_h > 1.0 {
+        y -= jump_h;
+        let r = [area[0], y, area[2], jump_h];
+        y -= g;
+        r
+    } else {
+        [0.0; 4]
+    };
+    y -= find_h;
+    let find = if find_h > 1.0 { [area[0], y, area[2], find_h] } else { [0.0; 4] };
+    let log_bottom = (y - g).max(area[1] + 1.0);
+    (reply_r, jump_r, find, log_bottom)
+}
+
 /// The motion chip and the button grid between the pill and the log. At most three rows show; the rest scroll.
 fn place_emotes(
     x: f32,
@@ -1063,21 +1159,13 @@ fn place_emotes(
     // A button row comes before a full-height chip. A short page shrinks both so one row still fits.
     let btn_want = (t * 0.92).clamp(24.0, 52.0).min(width.max(1.0));
     let chip_want = t * 0.72;
-    let (chip_h, btn) = if band + 0.5 >= chip_want + g + btn_want {
-        (chip_want, btn_want)
-    } else if band >= 28.0 {
-        let scale = (band / (chip_want + g + btn_want)).clamp(0.45, 1.0);
-        (chip_want * scale, (btn_want * scale).max(18.0))
-    } else if band >= 18.0 {
-        (0.0, band.min(btn_want))
-    } else {
-        (band, 0.0)
-    };
+    let (chip_h, btn) = fit_emote_band(band, g, chip_want, btn_want);
     let grid_top = top + chip_h + if chip_h > 1.0 { g } else { 0.0 };
     let grid_room = (top + band - grid_top).max(0.0);
     let cols = if btn > 1.0 { ((width + g) / (btn + g)).floor().max(1.0) as usize } else { 1 };
     let row_pitch = btn + g;
-    let shown = ((grid_room + g) / row_pitch).floor().clamp(0.0, 3.0) as usize;
+    // The fitted row is `btn` tall. A float short of one pitch must still count as a row.
+    let shown = if row_pitch > 1.0 { ((grid_room + g) / row_pitch + 1e-3).floor().clamp(0.0, 3.0) as usize } else { 0 };
     let clip_h = if shown == 0 { 0.0 } else { shown as f32 * btn + shown.saturating_sub(1) as f32 * g };
     let clip = [x, grid_top, width, clip_h];
     let mut emotes = Vec::new();
@@ -1196,19 +1284,55 @@ pub fn badge_text(n: u32) -> Option<String> {
     }
 }
 
-/// The line a tap sends. `motion` is the client's word and has to come before the target, or the
-/// parser treats it as a name and still posts the text.
-pub fn emote_command(index: u8, target: Option<&str>, motion: bool) -> Option<String> {
+/// The line a tap sends. `motion` is the client's word and has to come before `<t>`, or the
+/// parser treats it as a name and still posts the text. Sit is packet 0x0EA, not an emote:
+/// it takes neither a target nor "motion".
+pub fn emote_command(index: u8, targeted: bool, motion: bool) -> Option<String> {
     let verb = EMOTES.get(index as usize)?.1;
+    if verb == "sit" {
+        return Some("/sit".to_string());
+    }
     let mut line = format!("/{verb}");
     if motion {
         line.push_str(" motion");
     }
-    if let Some(name) = target.map(str::trim).filter(|n| !n.is_empty()) {
-        line.push(' ');
-        line.push_str(name);
+    if targeted {
+        line.push_str(" <t>");
     }
     Some(line)
+}
+
+/// Chip and button heights for `band` px under the pill. The gap is taken out before the
+/// scale, and the chip shrinks or drops before a button goes below 18.
+fn fit_emote_band(band: f32, g: f32, chip_want: f32, btn_want: f32) -> (f32, f32) {
+    if !band.is_finite() || band <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let g = g.max(0.0);
+    if band >= chip_want + g + btn_want {
+        return (chip_want, btn_want);
+    }
+    if band < 18.0 {
+        return (band, 0.0);
+    }
+    let avail = (band - g).max(0.0);
+    let sum = (chip_want + btn_want).max(1.0);
+    let scale = (avail / sum).min(1.0);
+    let mut btn = btn_want * scale;
+    let mut chip = chip_want * scale;
+    if btn < 18.0 {
+        btn = 18.0_f32.min(band);
+        chip = (avail - btn).max(0.0);
+    }
+    // A pair that overruns the band by a fraction still floors to zero rows.
+    if chip + g + btn > band {
+        chip = (band - g - btn).max(0.0);
+    }
+    if chip <= 1.0 {
+        chip = 0.0;
+        btn = band.min(btn_want).max(18.0).min(band);
+    }
+    (chip, btn)
 }
 
 /// The keyboard band under the log while Find is open. Same height the wiki search uses.
@@ -1870,19 +1994,18 @@ mod tests {
         assert!(EMOTES.iter().any(|e| e.0 == "Sit" && e.1 == "sit"));
         for (i, (_, verb)) in EMOTES.iter().enumerate() {
             let i = i as u8;
-            assert_eq!(emote_command(i, None, false).as_deref(), Some(format!("/{verb}")).as_deref());
-            assert_eq!(
-                emote_command(i, Some("Tarutaru"), false).as_deref(),
-                Some(format!("/{verb} Tarutaru")).as_deref()
-            );
-            assert_eq!(emote_command(i, Some("  "), false).as_deref(), Some(format!("/{verb}")).as_deref());
-            assert_eq!(emote_command(i, None, true).as_deref(), Some(format!("/{verb} motion")).as_deref());
-            assert_eq!(
-                emote_command(i, Some("Tarutaru"), true).as_deref(),
-                Some(format!("/{verb} motion Tarutaru")).as_deref()
-            );
+            if *verb == "sit" {
+                assert_eq!(emote_command(i, false, false).as_deref(), Some("/sit"));
+                assert_eq!(emote_command(i, true, false).as_deref(), Some("/sit"));
+                assert_eq!(emote_command(i, true, true).as_deref(), Some("/sit"));
+                continue;
+            }
+            assert_eq!(emote_command(i, false, false).as_deref(), Some(format!("/{verb}")).as_deref());
+            assert_eq!(emote_command(i, true, false).as_deref(), Some(format!("/{verb} <t>")).as_deref());
+            assert_eq!(emote_command(i, false, true).as_deref(), Some(format!("/{verb} motion")).as_deref());
+            assert_eq!(emote_command(i, true, true).as_deref(), Some(format!("/{verb} motion <t>")).as_deref());
         }
-        assert!(emote_command(u8::MAX, Some("Tarutaru"), true).is_none());
+        assert!(emote_command(u8::MAX, true, true).is_none());
     }
 
     #[test]
@@ -1916,7 +2039,8 @@ mod tests {
                     assert!(chrome.emote_clip[3] + 0.5 >= 18.0, "grid shows a row {px:?} {:?}", chrome.emote_clip);
                     assert_eq!(chrome.emotes.len(), EMOTES.len(), "{px:?}");
                     let btn = r_h(&chrome);
-                    let shown_rows = if btn > 1.0 { (chrome.emote_clip[3] + layout.gap) / (btn + layout.gap) } else { 0.0 };
+                    let shown_rows =
+                        if btn > 1.0 { (chrome.emote_clip[3] + layout.gap) / (btn + layout.gap) } else { 0.0 };
                     assert!(shown_rows <= 3.05, "too many rows {shown_rows} {px:?}");
                     assert!(shown_rows >= 0.9, "no row {shown_rows} {px:?}");
                 }
@@ -1934,6 +2058,132 @@ mod tests {
                 for (_, r) in visible_tabs(&chrome, 0.0) {
                     assert!(holds(r, chrome.pill), "label {r:?} outside the pill {px:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn battle_in_all_and_the_two_scrolls_change_the_stamp() {
+        let mut board = Board::new();
+        let base = board.bits();
+        board.set_battle_in_all(true);
+        assert_ne!(board.bits(), base, "toggling battle in All has to repaint");
+        board.set_battle_in_all(false);
+        assert_eq!(board.bits(), base);
+        // The same offset on both strips used to XOR to the base stamp.
+        board.tab_scroll = 40.0;
+        let tabs = board.bits();
+        board.tab_scroll = 0.0;
+        board.emote_scroll = 40.0;
+        let emotes = board.bits();
+        assert_ne!(tabs, emotes, "one scroll matched the other");
+        board.tab_scroll = 40.0;
+        assert_ne!(board.bits(), base, "equal scrolls cancelled");
+    }
+
+    #[test]
+    fn a_short_log_cannot_scroll_off_the_page() {
+        assert_eq!(max_back(2, 20, 3), 0);
+        assert_eq!(max_back(40, 20, 3), 23);
+        assert_eq!(max_back(20, 20, 3), 3);
+        let mut board = Board::new();
+        let mut log = ChatLog::default();
+        let mut measure = measure_chars;
+        log.push_mode("one".into(), [0x80; 4], false, 1, false, None);
+        log.push_mode("two".into(), [0x80; 4], false, 1, false, None);
+        board.sync(&log, (0, false), 400.0, 20, &mut measure);
+        let mut chrome =
+            chat_layout(&thor_logic::screen_layout([1920, 1080], 2.0), [0.0, 0.0, 800.0, 400.0], false, false, false);
+        chrome.under = LINE * 3.0;
+        board.note_chrome(&chrome);
+        board.cursor = Some(0);
+        board.follow.follow = false;
+        board.drag(LINE * 8.0);
+        assert_eq!(board.follow.back, 0, "a short log scrolled off");
+        assert!(!board.follow.follow, "the drag turned following back on");
+        assert_eq!(board.cursor, Some(0));
+    }
+
+    #[test]
+    fn the_top_row_scrolls_clear_of_the_pill() {
+        let mut board = Board::new();
+        let mut log = ChatLog::default();
+        let mut measure = measure_chars;
+        for i in 0..40 {
+            log.push_mode(format!("line {i}"), [0x80; 4], false, 1, false, None);
+        }
+        board.sync(&log, (0, false), 400.0, 10, &mut measure);
+        let mut chrome =
+            chat_layout(&thor_logic::screen_layout([1920, 1080], 2.0), [0.0, 0.0, 800.0, 400.0], false, false, false);
+        chrome.under = LINE * 3.0;
+        board.note_chrome(&chrome);
+        assert_eq!(board.clear_rows(), 0);
+        while board.step_line(-1) {}
+        assert_eq!(board.cursor, Some(0));
+        assert!(board.clear_rows() >= 3, "clear {}", board.clear_rows());
+        let (first, n) = board.window();
+        let clear = board.clear_rows();
+        let vis_last = first + n - 1 - clear.min(n.saturating_sub(1));
+        assert!(board.cursor.unwrap() <= vis_last, "cursor on a clipped row");
+        assert!(board.step_line(1));
+        let (first, n) = board.window();
+        let clear = board.clear_rows();
+        let c = board.cursor.unwrap();
+        let cover = 3usize.saturating_sub(clear);
+        let vis_first = first + cover;
+        let vis_last = first + n - 1 - clear.min(n.saturating_sub(1));
+        assert!(c >= vis_first && c <= vis_last, "cursor {c} outside {vis_first}..={vis_last} clear {clear}");
+    }
+
+    #[test]
+    fn emotes_keep_a_row_on_the_short_screen_under_the_bar() {
+        let layout = thor_logic::screen_layout([800, 480], 2.0);
+        let bar = thor_logic::nav_geom(&layout, &thor_logic::DEFAULT_NAV_PINS, 5, false, thor_logic::CHAT_TAB);
+        let page = thor_logic::page_for(&layout, thor_logic::CHAT_TAB, bar.occlude);
+        let chrome = chat_layout(&page, page.body, false, false, true);
+        assert!(chrome.emote_clip[3] + 0.5 >= 18.0, "grid {:?}", chrome.emote_clip);
+        assert_eq!(chrome.emotes.len(), EMOTES.len());
+        assert!(!visible_emotes(&chrome, 0.0).is_empty(), "no emote on 800x480 under the bar");
+        let btn = chrome.emotes[0].1[3];
+        assert!(btn + 0.01 >= 18.0, "button {btn}");
+    }
+
+    #[test]
+    fn the_footer_stays_under_the_pill_on_a_short_screen() {
+        let layout = thor_logic::screen_layout([800, 480], 2.0);
+        let bar = thor_logic::nav_geom(&layout, &thor_logic::DEFAULT_NAV_PINS, 5, false, thor_logic::CHAT_TAB);
+        let page = thor_logic::page_for(&layout, thor_logic::CHAT_TAB, bar.occlude);
+        for (reply, jump, find_keys_on) in
+            [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (true, true, true)]
+        {
+            let area = if find_keys_on {
+                let band = find_keys(page.body, page.target);
+                [page.body[0], page.body[1], page.body[2], (band[1] - page.body[1]).max(1.0)]
+            } else {
+                page.body
+            };
+            let chrome = chat_layout(&page, area, reply, jump, false);
+            for (name, r) in [
+                ("pill", chrome.pill),
+                ("find", chrome.find),
+                ("jump", chrome.jump),
+                ("reply", chrome.reply),
+                ("log", chrome.log),
+            ] {
+                if r[3] > 1.0 {
+                    assert!(
+                        r[1] + 0.5 >= area[1],
+                        "{name} above the area {r:?} reply {reply} jump {jump} find {find_keys_on}"
+                    );
+                }
+            }
+            if chrome.find[3] > 1.0 {
+                assert!(
+                    chrome.find[1] + 0.5 >= chrome.pill[1] + chrome.pill[3],
+                    "find overlaps the pill {:?} pill {:?} reply {reply} jump {jump} find {find_keys_on}",
+                    chrome.find,
+                    chrome.pill
+                );
             }
         }
     }
