@@ -372,10 +372,10 @@ draws it, in both interfaces: turned pieces, added and subtracted pieces, and th
 evenly. One difference remains: the modern interface cannot subtract colours, so a subtracted piece darkens what is
 under it there instead (close over light backgrounds, lighter over dark ones).
 
-A game sprite can only be set in the mod phase: while the mod loads, in an event handler, a command handler or a
-coroutine. Code the client runs inline has no UI data to read it from (a chat, battle or typed-line filter, a packet
-hook, an input filter or a bind's function, a `when_done` callback), and `game` raises there, as `res.status_info`
-and `game.map` do. From such a place, note what to show and make the image in the next `frame` event, or make it
+A game sprite can only be set in the mod phase: while the mod loads, in an event handler, a command handler, a
+bind's function or a coroutine, with a character in the world. Code the client runs inline has no UI data to read it
+from (a chat, battle or typed-line filter, a packet hook, an input filter, a `when_done` callback), nor does a
+handler in the lobby, and `game` raises there, as `res.status_info` and `game.map` do. From such a place, note what to show and make the image in the next `frame` event, or make it
 up front and switch `visible`. A `path` works anywhere.
 
 **Parameters**
@@ -405,7 +405,7 @@ up front and switch `visible`. A `path` works anywhere.
 - `game` without `index`: `game needs index: the sprite's number in the library`.
 - `index` without `game`: `index needs game: the sprite library the number is in`.
 - A library or sprite the game's menus do not have: `no game sprite N in "..."`.
-- `game` outside the mod phase (a filter, a packet hook, an input filter, a `when_done` callback): `the game's UI data is not available here (only in the mod phase)`.
+- `game` outside the mod phase (a filter, a packet hook, an input filter, a `when_done` callback, the lobby): `the game's UI data is not available here (only in the mod phase)`.
 - A path that would leave the mod's folder: `"...": outside the mod's folder`.
 - A file that cannot be read: the path and the system's reason.
 - A file that is not a PNG: the path, the reason and `(a PNG)`.

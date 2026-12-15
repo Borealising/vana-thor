@@ -26,7 +26,9 @@ Nothing of retail's is claimed: the game has no mods.
   stale as a changed PNG's do (`GameUi::image`; `hud_sprite_key_has_its_texels`). A sprite left without `w` / `h`
   takes the current style's size on that axis.
 - It needs the game's UI data, which mods have from load on but only in the mod phase (`api::GuRef`, lent in
-  `lua::frame`): in a filter, a packet hook or an input filter it raises, as `res.status_info` and `game.map` do.
+  `lua::frame`): in a filter, a packet hook, an input filter or the lobby (`lobby_frame` lends none) it raises, as
+  `res.status_info` and `game.map` do. A bind's function has it: `input::run_binds` runs inside `lua::frame` while it
+  is lent.
 - `index` without `game` raises ("index needs game"), in `hud.image` and in `hud.set` on any element: `hud.set` with
   `index` alone would otherwise change nothing and say nothing. `game` without `index` raises too.
 - The errors are tested (`hud_image_names_its_picture_one_way`), and the bake (`bake_*`).
