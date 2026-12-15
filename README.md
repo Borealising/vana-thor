@@ -41,6 +41,8 @@ like the game's own menus. Taps on the bottom screen stay there: they never move
 
 The top screen is the game; the bottom screen is the companion. These are from a Thor running 0.6.4.
 
+<p align="center"><img src="docs/screenshots/thor/064-grid.jpg" alt="All 0.6.4 screenshots in one grid: three top-screen game shots, then every companion page" width="100%"><br><sub>Everything at a glance; each picture is below at full size</sub></p>
+
 The **GM** tab is off until Companion settings → GM tab is turned on, including on an install that already used it.
 **Camps** is not in this build. It is a development tool (see Building).
 
