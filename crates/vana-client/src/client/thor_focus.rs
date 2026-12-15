@@ -2265,15 +2265,16 @@ mod tests {
             let (pins, pin_n) = thor_logic::visible_pins(&page.nav_pins, page.nav_n, shown);
             let bar = thor_logic::nav_geom(&layout, &pins, pin_n, false, 0);
             let loot = thor_logic::loot_card(&layout, bar.pill);
-            let card = thor_logic::target_card(&layout, bar.pill, Some(loot.card));
+            let card = thor_logic::target_card(&layout, bar.pill, Some(loot.card), None, None);
             let ws = widgets(&layout, &page);
             assert!(ws.iter().all(|w| w.rect != card.card), "pad focus does not land on the card {px:?}");
-            let bare = FocusIn { tab: 0, ..FocusIn::default() };
-            let without = widgets(&layout, &bare);
-            let with_loot = widgets(&layout, &page);
-            assert_eq!(with_loot.len(), widgets(&layout, &page).len());
-            assert!(without.len() <= with_loot.len(), "the loot card may add stops; the target card adds none");
-            let _ = card;
+            assert!(ws.iter().any(|w| w.id == Wid::MapTools), "the tools button is still a stop {px:?}");
+            let from = ws.iter().position(|w| w.id == Wid::MapTools).unwrap();
+            for dir in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
+                if let Some(next) = step(&ws, from, dir) {
+                    assert_ne!(ws[next].rect, card.card, "stepping from tools landed on the card {px:?}");
+                }
+            }
         }
     }
 }

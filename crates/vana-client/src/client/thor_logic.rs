@@ -3266,57 +3266,197 @@ pub enum TargetHit {
     Page,
 }
 
-/// The compact card. Docked at the top of the body, left of the map tools.
-/// The loot card and the nav pill own the bottom edge, so this card stays above them.
+/// Why the compact target card is hidden. The same covers as the loot card, plus the Party tab,
+/// which already shows the target. A finger on the page does not hide it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetCover {
+    pub beast: bool,
+    pub help: bool,
+    pub gear: bool,
+    pub map_tools: bool,
+    pub pins: bool,
+    pub popup: bool,
+    pub rules: bool,
+    /// The More sheet.
+    pub sheet: bool,
+    pub chip: bool,
+    /// The collapsed tab menu.
+    pub collapsed: bool,
+    pub server_menu: bool,
+    /// The crossbar slot list, or the held-trigger overlay.
+    pub cross: bool,
+    /// The Keyboard tab, or the software keyboard.
+    pub keyboard: bool,
+    /// A text field, including Find.
+    pub text: bool,
+    /// The Party tab already draws the target.
+    pub party: bool,
+}
+
+impl TargetCover {
+    pub const fn clear() -> Self {
+        Self {
+            beast: false,
+            help: false,
+            gear: false,
+            map_tools: false,
+            pins: false,
+            popup: false,
+            rules: false,
+            sheet: false,
+            chip: false,
+            collapsed: false,
+            server_menu: false,
+            cross: false,
+            keyboard: false,
+            text: false,
+            party: false,
+        }
+    }
+
+    pub fn hides(self) -> bool {
+        self.beast
+            || self.help
+            || self.gear
+            || self.map_tools
+            || self.pins
+            || self.popup
+            || self.rules
+            || self.sheet
+            || self.chip
+            || self.collapsed
+            || self.server_menu
+            || self.cross
+            || self.keyboard
+            || self.text
+            || self.party
+    }
+}
+
+/// One text row on the compact card. The health percent uses a row this tall.
+pub const TARGET_ROW: f32 = 14.0;
+
+/// The compact card. A strip across the body, just above the nav pill and above the loot card
+/// when that is showing. On Chat it sits above Find and Reply, and drops to one line when the
+/// full strip would cover that footer.
 #[derive(Clone, Copy, Debug)]
 pub struct TargetGeom {
     pub card: [f32; 4],
     pub title: [f32; 4],
     pub bar: [f32; 4],
     pub hp: [f32; 4],
-    pub body: [f32; 4],
+    pub stats: [f32; 4],
+    pub drops: [f32; 4],
+    pub drop_h: f32,
+    /// Drop lines that fit in `drops`. At least one, unless `one_line`.
+    pub drop_n: u8,
+    pub one_line: bool,
 }
 
-fn fit_in(r: [f32; 4], card: [f32; 4]) -> [f32; 4] {
-    let x = r[0].clamp(card[0], card[0] + card[2] - 1.0);
-    let y = r[1].clamp(card[1], card[1] + card[3] - 1.0);
-    let w = r[2].min(card[0] + card[2] - x).max(2.0);
-    let h = r[3].min(card[1] + card[3] - y).max(2.0);
-    let w = w.min((card[0] + card[2] - x).max(2.0));
-    let h = h.min((card[1] + card[3] - y).max(2.0));
-    [x, y, w, h]
-}
-
-pub fn target_card(layout: &ScreenLayout, pill: [f32; 4], loot: Option<[f32; 4]>) -> TargetGeom {
+pub fn target_card(
+    layout: &ScreenLayout,
+    pill: [f32; 4],
+    loot: Option<[f32; 4]>,
+    footer: Option<[f32; 4]>,
+    head: Option<[f32; 4]>,
+) -> TargetGeom {
     let margin = (10.0 * nav_factor(layout)).max(4.0);
     let gap = layout.gap.max(4.0);
-    let lw = layout.size[0] as f32;
-    let top = margin;
-    let stop = loot.map(|c| c[1]).unwrap_or(pill[1]);
-    let avail = (stop - gap - top).max(12.0);
-    // Name, level, a thin bar, and a few lines. Never tall enough to meet the loot card.
-    let want: f32 = 16.0 + 10.0 + 15.0 * 6.0 + 16.0;
-    let h = want.min(avail).min(layout.size[1] as f32 * 0.38).max(12.0).min(avail);
-    let tools = map_layout(layout).tools;
-    let right_limit = (tools[0] - gap).max(margin + 24.0);
-    let w = (lw * 0.46).min(right_limit - margin).max(24.0).min((lw - margin * 2.0).max(24.0));
-    let w = w.min((tools[0] - gap - margin).max(24.0));
-    let card_h = h.min((stop - gap - top).max(12.0));
-    let card = [margin, top, w, card_h];
+    let body = layout.body;
+    let map = map_layout(layout);
+    let (letters, numbers) = legend_gutters(map.map);
+    let row = TARGET_ROW;
+    let row_gap = 2.0_f32;
     let pad = 4.0_f32;
+    // Title, health, stats, then one row per drop. A gap between every row.
+    let full_h = |drops: u8| pad * 2.0 + row * (3.0 + f32::from(drops)) + row_gap * (2.0 + f32::from(drops));
+    let one_h = pad * 2.0 + row;
+    let mut floor = pill[1] - gap;
+    if let Some(card) = loot {
+        floor = floor.min(card[1] - gap);
+    }
+    let foot = footer.filter(|r| r[3] > 1.0 && r[2] > 1.0);
+    if let Some(f) = foot {
+        floor = floor.min(f[1] - gap);
+    }
+    let mut ceiling = (letters[1] + letters[3] + gap).max(body[1] + margin);
+    if let Some(h) = head.filter(|r| r[3] > 1.0) {
+        ceiling = ceiling.max(h[1] + h[3] + gap);
+    }
+    let avail = (floor - ceiling).max(0.0);
+    // Chat keeps the full strip when it fits above Find and Reply. Otherwise one line.
+    let one_line = foot.is_some() && avail + 0.5 < full_h(1);
+    let (want_drops, height) = if one_line {
+        (0u8, one_h.min(avail.max(row)))
+    } else {
+        let mut n = 1u8;
+        let mut h = full_h(1);
+        while n < 4 && full_h(n + 1) <= avail {
+            n += 1;
+            h = full_h(n);
+        }
+        (n, h.min(avail.max(row)))
+    };
+    let mut top = floor - height;
+    if top < ceiling {
+        top = ceiling;
+    }
+    let height = (floor - top).max(2.0).min(height.max(2.0));
+    let left = (body[0] + margin).max(numbers[0] + numbers[2]);
+    let mut right = body[0] + body[2] - margin;
+    let meets = |y: f32, h: f32, r: [f32; 4]| {
+        h > 0.0 && r[3] > 1.0 && r[2] > 1.0 && y < r[1] + r[3] && y + h > r[1]
+    };
+    for obstacle in [map.tools, map.done] {
+        if meets(top, height, obstacle) {
+            right = right.min(obstacle[0] - gap);
+        }
+    }
+    if right - left < GLYPH * 8.0 {
+        right = (left + GLYPH * 8.0).min(body[0] + body[2] - margin);
+    }
+    let card = [left, top, (right - left).max(2.0), height.max(2.0)];
+    let inner_x = card[0] + pad;
     let inner_w = (card[2] - pad * 2.0).max(2.0);
-    let title_h = 16.0_f32.min((card[3] * 0.34).max(2.0));
-    let title = fit_in([card[0] + pad, card[1] + pad, inner_w, title_h], card);
-    let bar_y = (title[1] + title[3] + 2.0).min(card[1] + card[3] - 6.0);
-    let bar_h = 6.0_f32.min((card[1] + card[3] - pad - bar_y).max(2.0)).max(2.0);
-    let hp_w = (inner_w * 0.28).clamp(16.0, 48.0);
-    let bar_w = (inner_w - hp_w - 4.0).max(2.0);
-    let bar = fit_in([card[0] + pad, bar_y, bar_w, bar_h], card);
-    let hp = fit_in([bar[0] + bar[2] + 4.0, bar_y, hp_w, bar_h], card);
-    let body_y = (bar[1] + bar[3] + 2.0).min(card[1] + card[3] - pad - 2.0);
-    let body_h = (card[1] + card[3] - pad - body_y).max(2.0);
-    let body = fit_in([card[0] + pad, body_y, inner_w, body_h], card);
-    TargetGeom { card, title, bar, hp, body }
+    let title_h = row.min((card[3] - pad).max(2.0));
+    let title = [inner_x, card[1] + pad.min(card[3] * 0.25), inner_w, title_h];
+    if one_line {
+        let empty = [inner_x, title[1], inner_w, 2.0];
+        return TargetGeom {
+            card,
+            title,
+            bar: empty,
+            hp: empty,
+            stats: empty,
+            drops: empty,
+            drop_h: row,
+            drop_n: 0,
+            one_line: true,
+        };
+    }
+    let mut y = title[1] + title[3] + row_gap;
+    let pct_w = (inner_w * 0.28).clamp(36.0, 56.0);
+    let bar_w = (inner_w - pct_w - 4.0).max(2.0);
+    let bar_h = 6.0_f32;
+    let bar = [inner_x, y + (row - bar_h) * 0.5, bar_w, bar_h];
+    let hp = [inner_x + bar_w + 4.0, y, (inner_w - bar_w - 4.0).max(2.0), row];
+    y += row + row_gap;
+    let stats = [inner_x, y, inner_w, row];
+    y += row + row_gap;
+    let room = (card[1] + card[3] - pad - y).max(0.0);
+    let mut drop_n = 0u8;
+    let mut used = 0.0_f32;
+    while drop_n < want_drops {
+        let next = if drop_n == 0 { row } else { used + row_gap + row };
+        if next <= room + 0.5 {
+            drop_n += 1;
+            used = next;
+        } else {
+            break;
+        }
+    }
+    let drops = [inner_x, y, inner_w, used.max(2.0)];
+    TargetGeom { card, title, bar, hp, stats, drops, drop_h: row, drop_n, one_line: false }
 }
 
 pub fn target_hit(p: [f32; 2], card: [f32; 4], page: [f32; 4]) -> Option<TargetHit> {
@@ -5462,19 +5602,30 @@ mod tests {
 
     #[test]
     fn the_target_card_sits_clear_of_the_nav_and_the_loot_card() {
-        // Landscape Thor, a portrait panel, and a narrow one. The card is docked at the top.
+        // Landscape Thor, a portrait panel, and a narrow one. The card is a strip above the pill.
+        let level = label_width("Lv ~100-199 (est.)");
         for (px, density) in [([1240u32, 1080], 2.5), ([1080u32, 1920], 3.0), ([800u32, 480], 2.0)] {
             let l = screen_layout(px, density);
             let panel = [0.0, 0.0, l.size[0] as f32, l.size[1] as f32];
+            let map = map_layout(&l);
+            let (letters, numbers) = legend_gutters(map.map);
             for shrunk in [false, true] {
                 let bar = nav_geom(&l, &DEFAULT_NAV_PINS, 5, shrunk, 0);
                 let loot = loot_card(&l, bar.pill);
-                let g = target_card(&l, bar.pill, Some(loot.card));
+                let g = target_card(&l, bar.pill, Some(loot.card), None, None);
                 assert!(fully_inside(g.card, panel), "card {:?} on {px:?} shrunk={shrunk}", g.card);
-                for r in [g.title, g.bar, g.hp, g.body] {
+                assert!(!g.one_line, "the map keeps the lines {px:?}");
+                assert!(g.drop_n >= 1, "at least one drop line on {px:?} {g:?}");
+                assert!(g.title[2] + 0.5 >= level, "the level is not cut {px:?} title {:?}", g.title);
+                assert!(g.hp[3] + 0.5 >= TARGET_ROW, "the percent has its own row {px:?}");
+                for r in [g.title, g.bar, g.hp, g.stats, g.drops] {
                     assert!(fully_inside(r, g.card), "piece {r:?} leaves the card on {px:?}");
                     assert!(r[2] > 1.0 && r[3] > 1.0, "clipped {r:?}");
                 }
+                assert!(!overlaps(g.title, g.hp), "name over the percent {px:?}");
+                assert!(!overlaps(g.bar, g.stats), "bar over the stats {px:?}");
+                assert!(!overlaps(g.hp, g.stats), "percent over the stats {px:?}");
+                assert!(!overlaps(g.stats, g.drops), "stats over the drops {px:?}");
                 assert!(!overlaps(g.card, bar.pill), "the nav bar {px:?} shrunk={shrunk}");
                 assert!(!overlaps(g.card, loot.card), "the floating loot card {px:?}");
                 assert!(!overlaps(g.card, loot.lot), "Lot {px:?}");
@@ -5484,14 +5635,52 @@ mod tests {
                     "a gap above the loot card {g:?} {:?}",
                     loot.card
                 );
-                assert!(g.card[2] + 8.0 < panel[2], "the card leaves the page usable {g:?}");
-                let tools = map_layout(&l).tools;
-                assert!(!overlaps(g.card, tools), "map tools stay tappable {px:?}");
-                let mid = [g.card[0] + g.card[2] * 0.5, g.card[1] + g.card[3] * 0.5];
+                assert!(!overlaps(g.card, letters), "legend letters {px:?}");
+                assert!(!overlaps(g.card, numbers), "legend numbers {px:?}");
+                assert!(!overlaps(g.card, map.tools), "map tools stay tappable {px:?}");
+                assert!(!overlaps(g.card, map.done), "Drawing - Done stays tappable {px:?}");
+                let mid = [g.card[0] + g.card[2] * 0.5, g.card[1] + 4.0];
                 assert_eq!(target_hit(mid, g.card, panel), Some(TargetHit::Open));
-                assert_eq!(target_hit([panel[2] - 2.0, g.card[1] + 2.0], g.card, panel), Some(TargetHit::Page));
+                let above = g.card[1] - 6.0;
+                if above > 1.0 {
+                    assert_eq!(target_hit([g.card[0] + 4.0, above], g.card, panel), Some(TargetHit::Page));
+                }
             }
         }
+        let l = screen_layout([1080, 1920], 3.0);
+        let bar = nav_geom(&l, &DEFAULT_NAV_PINS, 5, false, 0);
+        let page = page_for(&l, CHAT_TAB, bar.occlude);
+        let chrome = crate::client::thor_chat::chat_layout(&page, page.body, true, false, false);
+        let footer = {
+            let mut y0 = chrome.find[1];
+            let mut y1 = chrome.find[1] + chrome.find[3];
+            if chrome.reply[3] > 1.0 {
+                y0 = y0.min(chrome.reply[1]);
+                y1 = y1.max(chrome.reply[1] + chrome.reply[3]);
+            }
+            [chrome.find[0], y0, chrome.find[2], (y1 - y0).max(1.0)]
+        };
+        let g = target_card(&l, bar.pill, None, Some(footer), Some(chrome.pill));
+        assert!(!g.one_line, "a tall chat page keeps the drop line");
+        assert!(g.drop_n >= 1);
+        assert!(!overlaps(g.card, footer), "Find and Reply {g:?} {footer:?}");
+        assert!(!overlaps(g.card, chrome.pill), "the chat pill");
+        assert!(!overlaps(g.card, bar.pill), "the nav pill on chat");
+        let short = screen_layout([800, 480], 2.0);
+        let short_bar = nav_geom(&short, &DEFAULT_NAV_PINS, 5, false, 0);
+        let tight = [0.0, 48.0, short.size[0] as f32, (short_bar.pill[1] - 48.0).max(20.0)];
+        let line = target_card(&short, short_bar.pill, None, Some(tight), None);
+        assert!(line.one_line, "a footer that leaves no room shrinks to one line {line:?}");
+        assert_eq!(line.drop_n, 0);
+        assert!(!overlaps(line.card, tight), "the one line stays off the footer");
+        assert!(!overlaps(line.card, short_bar.pill), "the one line stays off the pill");
+        let mut cover = TargetCover::clear();
+        assert!(!cover.hides());
+        cover.party = true;
+        assert!(cover.hides());
+        cover = TargetCover::clear();
+        cover.text = true;
+        assert!(cover.hides());
         let idle = target_bits(true, 1, 10, 80, 4);
         assert_eq!(idle, target_bits(true, 1, 10, 80, 4), "an idle card does not change the stamp");
         assert_ne!(idle, target_bits(true, 1, 10, 79, 4), "health");

@@ -802,6 +802,15 @@ const MODERN_SCALES: &[(u32, &str)] = &[
     (150, "150%"),
 ];
 
+/// The Target card row. The tap sentence is only there while the Bestiary tab itself is on.
+const fn target_card_help(bestiary_tab: bool) -> &'static str {
+    if bestiary_tab {
+        "Shows a card while a monster is targeted: its name, level, health, and what the Bestiary has recorded. A tap opens the Bestiary card. Off, that card stays hidden."
+    } else {
+        "Shows a card while a monster is targeted: its name, level, health, and what the Bestiary has recorded. Off, that card stays hidden."
+    }
+}
+
 const fn row(
     label: &'static str,
     help: &'static str,
@@ -1099,7 +1108,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         #[cfg(target_os = "android")]
         row(
             "Target card",
-            "Shows a card while a monster is targeted: its name, level, health, and what the Bestiary has recorded. A tap opens the Bestiary card. Off, that card stays hidden.",
+            target_card_help(true),
             TargetCard,
             OFF_ON,
             Now,
@@ -2165,6 +2174,11 @@ impl SettingsUi {
             neural_row(r, self.s.modern_ui);
         }
         out.iter_mut().for_each(|r| self.own_stop(r));
+        if !self.s.thor_bestiary_tab {
+            for r in out.iter_mut().filter(|r| matches!(r.val, Val::TargetCard)) {
+                r.help = target_card_help(false).to_string();
+            }
+        }
         out
     }
 
@@ -4161,6 +4175,12 @@ pub(super) fn marker(gu: &mut GameUi, x: f32, y: f32, w: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_card_help_mentions_a_tap_only_while_the_bestiary_tab_is_on() {
+        assert!(target_card_help(true).contains("A tap opens the Bestiary card."));
+        assert!(!target_card_help(false).contains("A tap opens"));
+    }
 
     /// Upscaling offers FSR 3.1, External and DLSS only where they run; FSR 1 and Off always.
     #[test]

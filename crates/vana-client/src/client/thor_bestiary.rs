@@ -111,6 +111,17 @@ pub struct Book {
     episode: u64,
     /// When set, drop timing uses this instead of [`Instant::now`]. Tests move it.
     clock: Option<Instant>,
+    /// Levels from `/check`. Not saved. A newer check replaces the row for that id.
+    checks: Vec<MobCheck>,
+    check_seq: u64,
+}
+
+#[derive(Clone, Debug)]
+struct MobCheck {
+    id: u32,
+    index: u16,
+    level: u8,
+    seq: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -175,6 +186,24 @@ impl Book {
 
     pub fn defeated_count(&self) -> usize {
         self.kinds.iter().filter(|k| k.defeats > 0).count()
+    }
+
+    /// Remember a `/check` level for this mob. Not written to the record. A later check replaces it.
+    pub fn note_check(&mut self, id: u32, index: u16, level: u8) {
+        if level == 0 {
+            return;
+        }
+        self.check_seq = self.check_seq.wrapping_add(1).max(1);
+        self.checks.retain(|c| c.id != id);
+        if self.checks.len() >= 8 {
+            self.checks.remove(0);
+        }
+        self.checks.push(MobCheck { id, index, level, seq: self.check_seq });
+    }
+
+    /// `(level, seq)` for the last check of this id and index. `seq` moves when a new check arrives.
+    pub fn check_of(&self, id: u32, index: u16) -> Option<(u8, u64)> {
+        self.checks.iter().rev().find(|c| c.id == id && c.index == index && c.level > 0).map(|c| (c.level, c.seq))
     }
 
     fn find(&self, zone: u16, name: &str) -> Option<&Kind> {
@@ -818,15 +847,32 @@ fn claim_ours(w: &World, claim: u32) -> bool {
 
 /// A defeat message. Message 6 counts when the actor is us and the target is still that mob.
 /// Message 20 counts when the mob itself is the actor and the target, and the claim is ours.
-/// Message 97 is our death and does not count.
-pub fn on_battle(w: &mut World, actor: u32, actor_index: u16, target: u32, message: u16) {
+/// Message 97 is our death and does not count. A `/check` (messages 170..=178) stores `param`
+/// as that mob's level. It is not a defeat.
+pub fn on_battle(
+    w: &mut World,
+    actor: u32,
+    actor_index: u16,
+    target: u32,
+    target_index: u16,
+    message: u16,
+    param: i32,
+) {
     #[cfg(not(any(test, target_os = "android")))]
     {
-        let _ = (w, actor, actor_index, target, message);
+        let _ = (w, actor, actor_index, target, target_index, message, param);
         return;
     }
     #[cfg(any(test, target_os = "android"))]
     {
+        if let Some(level) = check_level(message, param) {
+            let ent = w.entities.get(&target);
+            let mob = ent.is_none_or(|e| e.mob);
+            if mob {
+                let index = ent.map(|e| e.index).unwrap_or(target_index);
+                w.bestiary.note_check(target, index, level);
+            }
+        }
         if !matches!(message, 6 | 20) || w.name.is_empty() || w.pos_zone == 0 {
             return;
         }
@@ -1314,7 +1360,7 @@ pub fn card_layout(
 
 /// How long the compact card stays after the mob dies. A drop often arrives with the defeat line,
 /// and the treasure pool keeps that drop for the same five minutes. A despawn clears the card sooner.
-pub const DROP_WINDOW: Duration = Duration::from_millis(super::thor_loot::POOL_MS as u64);
+const CARD_HOLD: Duration = Duration::from_millis(super::thor_loot::POOL_MS as u64);
 
 /// The targeted actor, as the compact card needs it. Not a copy of the whole entity.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1325,7 +1371,8 @@ pub struct MobSnap {
     pub mob: bool,
     pub hpp: u8,
     pub despawned: bool,
-    /// Motion status. 2 is despawning, 3 is dead.
+    /// Motion status (`net.rs` MotionState). 2 and 3 are dead, not despawned. The despawn
+    /// flag, or the mob bit going false, is what takes the card down at once.
     pub status: u8,
 }
 
@@ -1339,28 +1386,64 @@ struct Hold {
     closed: bool,
 }
 
+#[derive(Clone, Debug)]
+struct Life {
+    id: u32,
+    index: u16,
+    generation: u64,
+    /// The last look saw this entity despawned. The next live look is a new life.
+    down: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ScanTie {
+    id: u32,
+    index: u16,
+    life: u64,
+    scan_gen: u64,
+    /// False once this life has despawned. A later life does not inherit the row.
+    live: bool,
+}
+
+#[derive(Clone, Debug)]
+struct SpentCheck {
+    id: u32,
+    index: u16,
+    seq: u64,
+}
+
 /// Which mob the compact card is following. The key is the entity id and its index, not the name.
 #[derive(Clone, Debug, Default)]
 pub struct TargetWatch {
     hold: Option<Hold>,
+    lives: Vec<Life>,
+    ties: Vec<ScanTie>,
+    spent: Vec<SpentCheck>,
 }
 
 impl TargetWatch {
     pub const fn new() -> Self {
-        Self { hold: None }
+        Self { hold: None, lives: Vec::new(), ties: Vec::new(), spent: Vec::new() }
     }
 
     pub fn held_key(&self) -> Option<(u32, u16)> {
         self.hold.as_ref().map(|h| (h.id, h.index))
     }
 
-    /// `target` is the current target. `corpse` is the entity the card was holding, if it is still
-    /// listed. A corpse that is not that entity is ignored. `None` when the card should be hidden.
+    /// Drop the card without forgetting which scan row and check belong to which life.
+    pub fn clear_hold(&mut self) {
+        self.hold = None;
+    }
+
+    /// `target` is the entity for the current target id. `aimed` is that id being set: an id
+    /// with no entity is not the corpse the card was holding. `corpse` is the entity the card
+    /// was holding, and only when nothing is targeted. `None` when the card should be hidden.
     pub fn follow(
         &mut self,
         now: Instant,
         zone: u16,
         target: Option<&MobSnap>,
+        aimed: bool,
         corpse: Option<&MobSnap>,
         enabled: bool,
     ) -> Option<MobSnap> {
@@ -1375,17 +1458,23 @@ impl TargetWatch {
             }
             return self.keep(now, zone, mob, true);
         }
+        // A target id that is not in the entity list is a different actor, not this corpse.
+        if aimed {
+            self.hold = None;
+            return None;
+        }
         let held = self.hold.as_ref()?;
         let Some(body) = corpse.filter(|e| e.id == held.id && e.index == held.index && e.mob) else {
             self.hold = None;
             return None;
         };
-        if body.despawned || body.status == 2 || held.zone != zone {
+        if body.despawned || held.zone != zone {
             self.hold = None;
             return None;
         }
         // The target is gone. Only a corpse still inside the drop window stays on screen.
-        let dead = body.status == 3 || body.hpp == 0;
+        // Status 2 and 3 are both dead (net.rs MotionState).
+        let dead = matches!(body.status, 2 | 3) || body.hpp == 0;
         if !dead {
             self.hold = None;
             return None;
@@ -1394,11 +1483,11 @@ impl TargetWatch {
     }
 
     fn keep(&mut self, now: Instant, zone: u16, snap: &MobSnap, targeted: bool) -> Option<MobSnap> {
-        if snap.despawned || snap.status == 2 {
+        if snap.despawned || !snap.mob {
             self.hold = None;
             return None;
         }
-        let dead = snap.status == 3 || (!targeted && snap.hpp == 0);
+        let dead = matches!(snap.status, 2 | 3) || (!targeted && snap.hpp == 0);
         let same = self.hold.as_ref().is_some_and(|h| h.id == snap.id && h.index == snap.index && h.zone == zone);
         if !same {
             self.hold = Some(Hold { id: snap.id, index: snap.index, zone, died: dead.then_some(now), closed: false });
@@ -1410,7 +1499,7 @@ impl TargetWatch {
         }
         if dead {
             let at = *hold.died.get_or_insert(now);
-            if now.saturating_duration_since(at) >= DROP_WINDOW {
+            if now.saturating_duration_since(at) >= CARD_HOLD {
                 hold.closed = true;
                 return None;
             }
@@ -1420,10 +1509,87 @@ impl TargetWatch {
         }
         Some(snap.clone())
     }
+
+    /// The spawn generation for this id and index. It moves when a despawned entity is alive again.
+    pub fn life(&mut self, id: u32, index: u16, despawned: bool) -> u64 {
+        if let Some(row) = self.lives.iter_mut().find(|l| l.id == id && l.index == index) {
+            if despawned {
+                row.down = true;
+            } else if row.down {
+                row.generation = row.generation.wrapping_add(1);
+                row.down = false;
+            }
+            return row.generation;
+        }
+        if self.lives.len() >= 32 {
+            self.lives.remove(0);
+        }
+        self.lives.push(Life { id, index, generation: 1, down: despawned });
+        1
+    }
+
+    /// A `/check` level, or else a Wide Scan level tied to this life. A despawn spends both.
+    /// An estimate is the caller's job when this returns `None`.
+    pub fn shown_level(
+        &mut self,
+        scan: &super::widescan::Scan,
+        snap: &MobSnap,
+        checked: Option<(u8, u64)>,
+    ) -> Option<u8> {
+        let life = self.life(snap.id, snap.index, snap.despawned);
+        let from_check = checked.filter(|&(lv, seq)| lv > 0 && self.accept_check(snap, seq)).map(|(lv, _)| lv);
+        from_check.or_else(|| self.scan_level(scan, snap, life))
+    }
+
+    fn accept_check(&mut self, snap: &MobSnap, seq: u64) -> bool {
+        if snap.despawned || !snap.mob {
+            self.spend_check(snap.id, snap.index, seq);
+            return false;
+        }
+        !self.spent.iter().any(|s| s.id == snap.id && s.index == snap.index && s.seq == seq)
+    }
+
+    fn spend_check(&mut self, id: u32, index: u16, seq: u64) {
+        if self.spent.iter().any(|s| s.id == id && s.index == index && s.seq == seq) {
+            return;
+        }
+        if self.spent.len() >= 32 {
+            self.spent.remove(0);
+        }
+        self.spent.push(SpentCheck { id, index, seq });
+    }
+
+    /// Wide Scan's level, only while the row is tied to this entity's life and it has not despawned.
+    fn scan_level(&mut self, scan: &super::widescan::Scan, snap: &MobSnap, life: u64) -> Option<u8> {
+        let row = scan_row(scan, snap.index, &snap.name)?;
+        let stamp = scan.generation;
+        if let Some(t) = self.ties.iter_mut().find(|t| t.scan_gen == stamp && t.index == snap.index) {
+            if snap.despawned || !snap.mob {
+                t.live = false;
+                return None;
+            }
+            if t.live && t.id == snap.id && t.life == life {
+                return Some(row);
+            }
+            return None;
+        }
+        if self.ties.len() >= 32 {
+            self.ties.remove(0);
+        }
+        let live = !snap.despawned && snap.mob;
+        self.ties.push(ScanTie { id: snap.id, index: snap.index, life, scan_gen: stamp, live });
+        live.then_some(row)
+    }
 }
 
-/// Wide Scan's level for this monster. A row whose name does not match is an older mob in that slot.
-pub fn known_level(scan: &super::widescan::Scan, index: u16, name: &str) -> Option<u8> {
+/// LSB `/check` on a monster. `MsgBasic::CheckDefault` is 174; defence and evasion shift it
+/// through 170..=178. The first parameter is the mob's level. 249 has no level.
+pub fn check_level(message: u16, param: i32) -> Option<u8> {
+    if (170..=178).contains(&message) && (1..=99).contains(&param) { Some(param as u8) } else { None }
+}
+
+/// The Wide Scan row's level when the name and kind match. Tying it to one life is [`TargetWatch::shown_level`].
+fn scan_row(scan: &super::widescan::Scan, index: u16, name: &str) -> Option<u8> {
     let row = scan.entries.get(&index)?;
     if row.kind != 2 || row.level == 0 || !row.name.eq_ignore_ascii_case(name) {
         return None;
@@ -1432,58 +1598,73 @@ pub fn known_level(scan: &super::widescan::Scan, index: u16, name: &str) -> Opti
 }
 
 /// A real level when the client has one. Otherwise the Bestiary range, labelled as an estimate.
+/// A range with one level is `Lv ~a (est.)`, not `Lv ~a-a`.
 pub fn level_text(known: Option<u8>, estimate: Option<(u16, u16)>) -> String {
     if let Some(lv) = known.filter(|n| *n > 0) {
         return format!("Lv {lv}");
     }
     if let Some((lo, hi)) = estimate.filter(|(lo, hi)| *lo > 0 || *hi > 0) {
-        return format!("Lv ~{lo}-{hi} (est.)");
+        if lo == hi {
+            return format!("Lv ~{lo} (est.)");
+        }
+        let span = gmdata::level_span(lo, hi);
+        if span.is_empty() || span == "?" {
+            return "Lv ?".into();
+        }
+        return format!("Lv ~{span} (est.)");
     }
     "Lv ?".into()
 }
 
-/// Seen and defeated, the family, and the NM tag. A targeted mob counts as seen.
-pub fn compact_lines(family: &str, nm: bool, defeats: u32) -> Vec<String> {
-    let mut lines = Vec::new();
-    if defeats > 0 {
-        lines.push(format!("Seen · Defeated x{defeats}"));
-    } else {
-        lines.push("Seen".into());
-    }
-    if !family.is_empty() {
-        lines.push(format!("Family {family}"));
-    }
+/// Seen, defeated, and the NM tag, on one line. The family stays on the full card.
+pub fn stat_line(defeats: u32, nm: bool) -> String {
+    let mut line = format!("Seen · Defeated {defeats}");
     if nm {
-        lines.push("NM".into());
+        line.push_str(" · NM");
     }
-    lines
+    line
 }
 
-/// At most four drops, most frequent first, as `name  k / N (p%)`.
-pub fn compact_drops(defeats: u32, drops: &[(u16, u32)], mut name_of: impl FnMut(u16) -> String) -> Vec<String> {
+/// One drop on the compact card. `tail` is `k / N (p%)`. It is empty when `name` is the whole line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DropLine {
+    pub name: String,
+    pub tail: String,
+}
+
+/// At most four drops, most frequent first. The name is truncated; the rate is not.
+pub fn compact_drops(defeats: u32, drops: &[(u16, u32)], mut name_of: impl FnMut(u16) -> String) -> Vec<DropLine> {
     if defeats == 0 {
-        return vec!["Not defeated yet".into()];
+        return vec![DropLine { name: "Not defeated yet".into(), tail: String::new() }];
     }
     let rows = sorted_drops(drops);
     if rows.is_empty() {
-        return vec!["No drops seen yet".into()];
+        return vec![DropLine { name: "No drops seen yet".into(), tail: String::new() }];
     }
     rows.into_iter()
         .take(4)
-        .map(|(item, count)| format!("{}  {count} / {defeats} ({}%)", name_of(item), percent(count, defeats)))
+        .map(|(item, count)| DropLine {
+            name: name_of(item),
+            tail: format!("{count} / {defeats} ({}%)", percent(count, defeats)),
+        })
         .collect()
 }
 
-/// Mixed into the frame stamp. A new drop, a learned level, or a zone change moves it. Health does not.
-pub fn card_generation(book_gen: u64, known: Option<u8>, zone: u16) -> u64 {
-    book_gen
+/// Mixed into the frame stamp. A new drop, a learned level, a late name, the gm-data file, or
+/// item names arriving moves it. Health does not.
+pub fn card_generation(book_gen: u64, known: Option<u8>, zone: u16, name: &str, catalog: u64, items: bool) -> u64 {
+    let mut h = book_gen
         .wrapping_mul(0x100000001b3)
         .wrapping_add(u64::from(known.unwrap_or(0)))
         .wrapping_mul(0x100000001b3)
-        .wrapping_add(u64::from(zone))
+        .wrapping_add(u64::from(zone));
+    for b in name.bytes() {
+        h = h.wrapping_mul(0x100000001b3).wrapping_add(u64::from(b));
+    }
+    h.wrapping_mul(0x100000001b3).wrapping_add(catalog).wrapping_mul(0x100000001b3).wrapping_add(u64::from(items))
 }
 
-fn catalog_facts(cat: Option<&Catalog>, zone: u16, name: &str) -> (String, bool, Option<(u16, u16)>) {
+pub(super) fn catalog_facts(cat: Option<&Catalog>, zone: u16, name: &str) -> (String, bool, Option<(u16, u16)>) {
     let Some(cat) = cat else { return (String::new(), false, None) };
     let Some(mob) = cat.all_mobs().iter().find(|m| m.zone == zone && m.name.eq_ignore_ascii_case(name)) else {
         return (String::new(), false, None);
@@ -1496,8 +1677,9 @@ pub struct Brief {
     pub name: String,
     pub level: String,
     pub hpp: u8,
-    pub lines: Vec<String>,
-    pub drops: Vec<String>,
+    /// Seen, defeated, and NM, one line.
+    pub stats: String,
+    pub drops: Vec<DropLine>,
     pub generation: u64,
 }
 
@@ -1505,11 +1687,13 @@ pub fn brief(
     snap: &MobSnap,
     zone: u16,
     book: &Book,
-    cat: Option<&Catalog>,
+    nm: bool,
+    estimate: Option<(u16, u16)>,
     known: Option<u8>,
+    catalog: u64,
+    items: bool,
     name_of: impl FnMut(u16) -> String,
 ) -> Brief {
-    let (family, nm, estimate) = catalog_facts(cat, zone, &snap.name);
     let defeats = book.defeats(zone, &snap.name);
     let drops = book.drop_rows(zone, &snap.name);
     let name = if snap.name.is_empty() { "???".into() } else { snap.name.clone() };
@@ -1517,9 +1701,9 @@ pub fn brief(
         name,
         level: level_text(known, estimate),
         hpp: snap.hpp,
-        lines: compact_lines(&family, nm, defeats),
+        stats: stat_line(defeats, nm),
         drops: compact_drops(defeats, &drops, name_of),
-        generation: card_generation(book.generation(), known, zone),
+        generation: card_generation(book.generation(), known, zone, &snap.name, catalog, items),
     }
 }
 
@@ -2181,14 +2365,14 @@ mod tests {
         let t0 = std::time::Instant::now();
         let mut watch = TargetWatch::new();
         let mob = hare(1, 10, 80);
-        let shown = watch.follow(t0, 100, Some(&mob), None, true).unwrap();
+        let shown = watch.follow(t0, 100, Some(&mob), true, None, true).unwrap();
         assert_eq!((shown.id, shown.index, shown.hpp), (1, 10, 80));
         let player = MobSnap { mob: false, name: "Tylenol".into(), ..hare(2, 11, 100) };
-        assert!(watch.follow(t0, 100, Some(&player), None, true).is_none(), "a player");
+        assert!(watch.follow(t0, 100, Some(&player), true, None, true).is_none(), "a player");
         let npc = MobSnap { mob: false, name: "A.M.A.N.".into(), ..hare(3, 12, 100) };
-        assert!(watch.follow(t0, 100, Some(&npc), None, true).is_none(), "an NPC");
-        assert!(watch.follow(t0, 100, None, None, true).is_none(), "no target");
-        assert!(watch.follow(t0, 100, Some(&mob), None, false).is_none(), "the setting is off");
+        assert!(watch.follow(t0, 100, Some(&npc), true, None, true).is_none(), "an NPC");
+        assert!(watch.follow(t0, 100, None, false, None, true).is_none(), "no target");
+        assert!(watch.follow(t0, 100, Some(&mob), true, None, false).is_none(), "the setting is off");
     }
 
     #[test]
@@ -2197,8 +2381,8 @@ mod tests {
         let mut watch = TargetWatch::new();
         let a = hare(1, 10, 90);
         let b = hare(2, 11, 40);
-        assert_eq!(watch.follow(t0, 100, Some(&a), None, true).unwrap().hpp, 90);
-        let shown = watch.follow(t0, 100, Some(&b), Some(&a), true).unwrap();
+        assert_eq!(watch.follow(t0, 100, Some(&a), true, None, true).unwrap().hpp, 90);
+        let shown = watch.follow(t0, 100, Some(&b), true, Some(&a), true).unwrap();
         assert_eq!((shown.id, shown.index, shown.hpp), (2, 11, 40), "the other Hare, not the first one's health");
     }
 
@@ -2207,19 +2391,21 @@ mod tests {
         let t0 = std::time::Instant::now();
         let mut watch = TargetWatch::new();
         let mut mob = hare(1, 10, 70);
-        assert!(watch.follow(t0, 100, Some(&mob), None, true).is_some());
+        assert!(watch.follow(t0, 100, Some(&mob), true, None, true).is_some());
         mob.despawned = true;
-        assert!(watch.follow(t0, 100, Some(&mob), None, true).is_none(), "despawn");
+        assert!(watch.follow(t0, 100, Some(&mob), true, None, true).is_none(), "despawn");
         let mut watch = TargetWatch::new();
         let mob = hare(1, 10, 70);
-        assert!(watch.follow(t0, 100, Some(&mob), None, true).is_some());
+        assert!(watch.follow(t0, 100, Some(&mob), true, None, true).is_some());
         let fading = MobSnap { status: 2, ..mob.clone() };
-        assert!(watch.follow(t0, 100, Some(&fading), None, true).is_none(), "status 2 is the despawn");
+        assert!(watch.follow(t0, 100, Some(&fading), true, None, true).is_some(), "status 2 is dead, not a despawn");
+        let unmob = MobSnap { mob: false, ..mob.clone() };
+        assert!(watch.follow(t0, 100, Some(&unmob), true, None, true).is_none(), "the mob bit going false clears it");
         let mut watch = TargetWatch::new();
-        assert!(watch.follow(t0, 100, Some(&mob), None, true).is_some());
-        assert!(watch.follow(t0, 200, None, Some(&mob), true).is_none(), "the old zone's mob does not follow");
+        assert!(watch.follow(t0, 100, Some(&mob), true, None, true).is_some());
+        assert!(watch.follow(t0, 200, None, false, Some(&mob), true).is_none(), "the old zone's mob does not follow");
         let bee = MobSnap { id: 8, index: 1, name: "Bee".into(), ..hare(8, 1, 100) };
-        assert_eq!(watch.follow(t0, 200, Some(&bee), Some(&mob), true).unwrap().id, 8);
+        assert_eq!(watch.follow(t0, 200, Some(&bee), true, Some(&mob), true).unwrap().id, 8);
     }
 
     #[test]
@@ -2227,21 +2413,26 @@ mod tests {
         let t0 = std::time::Instant::now();
         let mut watch = TargetWatch::new();
         let dead = MobSnap { status: 3, hpp: 0, ..hare(1, 10, 0) };
-        assert!(watch.follow(t0, 100, Some(&dead), None, true).is_some(), "the drop can still arrive");
+        assert!(watch.follow(t0, 100, Some(&dead), true, None, true).is_some(), "the drop can still arrive");
         assert!(
-            watch.follow(t0, 100, None, Some(&dead), true).is_some(),
+            watch.follow(t0, 100, None, false, Some(&dead), true).is_some(),
             "losing the target does not hide the corpse yet"
         );
-        let later = t0 + DROP_WINDOW;
-        assert!(watch.follow(later, 100, None, Some(&dead), true).is_none(), "the window has closed");
+        let later = t0 + CARD_HOLD;
+        assert!(watch.follow(later, 100, None, false, Some(&dead), true).is_none(), "the window has closed");
         assert!(
-            watch.follow(later + std::time::Duration::from_secs(1), 100, Some(&dead), None, true).is_none(),
+            watch.follow(later + std::time::Duration::from_secs(1), 100, Some(&dead), true, None, true).is_none(),
             "the same corpse stays hidden"
         );
         let mut watch = TargetWatch::new();
-        assert!(watch.follow(t0, 100, Some(&dead), None, true).is_some());
+        assert!(watch.follow(t0, 100, Some(&dead), true, None, true).is_some());
         let gone = MobSnap { despawned: true, ..dead };
-        assert!(watch.follow(t0, 100, Some(&gone), None, true).is_none(), "a despawn does not wait for the window");
+        assert!(watch.follow(t0, 100, Some(&gone), true, None, true).is_none(), "a despawn does not wait for the window");
+        let mut watch = TargetWatch::new();
+        let down = MobSnap { status: 2, hpp: 0, ..hare(4, 7, 0) };
+        assert!(watch.follow(t0, 100, Some(&down), true, None, true).is_some(), "status 2 stays for the drop window");
+        assert!(watch.follow(t0 + CARD_HOLD, 100, None, false, Some(&down), true).is_none());
+        assert!(watch.follow(t0, 100, None, true, Some(&down), true).is_none(), "an id with no entity is not this corpse");
     }
 
     #[test]
@@ -2250,52 +2441,75 @@ mod tests {
         let mut watch = TargetWatch::new();
         let a = hare(1, 10, 80);
         let stale = hare(9, 10, 5);
-        let shown = watch.follow(t0, 100, Some(&a), Some(&stale), true).unwrap();
+        let shown = watch.follow(t0, 100, Some(&a), true, Some(&stale), true).unwrap();
         assert_eq!((shown.id, shown.hpp), (1, 80));
         assert!(
-            watch.follow(t0, 100, None, Some(&stale), true).is_none(),
+            watch.follow(t0, 100, None, false, Some(&stale), true).is_none(),
             "that entity is not the one the card was holding"
         );
         let mut watch = TargetWatch::new();
-        assert!(watch.follow(t0, 100, Some(&a), None, true).is_some());
+        assert!(watch.follow(t0, 100, Some(&a), true, None, true).is_some());
         let reused = MobSnap { index: 99, ..a.clone() };
-        assert!(watch.follow(t0, 100, None, Some(&reused), true).is_none(), "the slot's new index is not the held mob");
+        assert!(watch.follow(t0, 100, None, false, Some(&reused), true).is_none(), "the slot's new index is not the held mob");
     }
 
     #[test]
     fn level_text_uses_a_known_level_and_labels_an_estimate() {
         assert_eq!(level_text(Some(25), Some((37, 41))), "Lv 25");
         assert_eq!(level_text(None, Some((37, 41))), "Lv ~37-41 (est.)");
+        assert_eq!(level_text(None, Some((50, 50))), "Lv ~50 (est.)");
         assert_eq!(level_text(Some(0), Some((2, 4))), "Lv ~2-4 (est.)");
         assert_eq!(level_text(None, None), "Lv ?");
+        assert_eq!(check_level(174, 12), Some(12));
+        assert_eq!(check_level(170, 3), Some(3));
+        assert_eq!(check_level(178, 99), Some(99));
+        assert_eq!(check_level(249, 0), None, "impossible to gauge has no level");
+        assert_eq!(check_level(174, 0), None);
+        assert_eq!(check_level(6, 12), None, "a defeat is not a check");
         let mut scan = super::super::widescan::Scan::default();
+        scan.generation = 7;
         scan.entries.insert(
             10,
             super::super::widescan::Entry { index: 10, level: 25, kind: 2, dx: 0, dz: 0, name: "Hare".into() },
         );
-        assert_eq!(known_level(&scan, 10, "Hare"), Some(25));
-        assert_eq!(known_level(&scan, 10, "hare"), Some(25));
-        assert_eq!(known_level(&scan, 10, "Bee"), None, "this index was a different monster");
+        let mut watch = TargetWatch::new();
+        let hare = hare(1, 10, 80);
+        assert_eq!(watch.shown_level(&scan, &hare, None), Some(25));
+        assert_eq!(watch.shown_level(&scan, &hare, Some((12, 1))), Some(12), "a check wins over the scan");
+        let other = MobSnap { name: "Bee".into(), ..hare.clone() };
+        assert_eq!(watch.shown_level(&scan, &other, None), None, "this index was a different monster");
+        let mut gone = hare.clone();
+        gone.despawned = true;
+        assert_eq!(watch.shown_level(&scan, &gone, Some((12, 1))), None, "a despawn spends the check and the scan");
+        let again = hare.clone();
+        assert_eq!(watch.shown_level(&scan, &again, Some((12, 1))), None, "the same life does not come back");
+        assert_eq!(watch.shown_level(&scan, &again, Some((40, 2))), Some(40), "a new check is a new level");
         scan.entries.get_mut(&10).unwrap().kind = 0;
-        assert_eq!(known_level(&scan, 10, "Hare"), None, "a player on that index is not a mob level");
+        let mut fresh = TargetWatch::new();
+        assert_eq!(fresh.shown_level(&scan, &hare, None), None, "a player on that index is not a mob level");
     }
 
     #[test]
     fn drop_text_is_the_top_rows_or_the_empty_lines() {
-        assert_eq!(compact_drops(0, &[], |_| "X".into()), vec!["Not defeated yet".to_string()]);
-        assert_eq!(compact_drops(3, &[], |_| "X".into()), vec!["No drops seen yet".to_string()]);
+        assert_eq!(
+            compact_drops(0, &[], |_| "X".into()),
+            vec![DropLine { name: "Not defeated yet".into(), tail: String::new() }]
+        );
+        assert_eq!(
+            compact_drops(3, &[], |_| "X".into()),
+            vec![DropLine { name: "No drops seen yet".into(), tail: String::new() }]
+        );
         let rows = [(9, 1u32), (4, 8), (2, 4), (7, 2), (3, 1)];
         let lines = compact_drops(10, &rows, |id| format!("I{id}"));
         assert_eq!(lines.len(), 4, "the fifth drop stays off the compact card");
-        assert_eq!(lines[0], "I4  8 / 10 (80%)");
-        assert_eq!(lines[1], "I2  4 / 10 (40%)");
-        let stats = compact_lines("Rabbit", true, 2);
-        assert!(stats.iter().any(|l| l.contains("Defeated x2")));
-        assert!(stats.iter().any(|l| l.contains("Seen")));
-        assert!(stats.iter().any(|l| l.contains("Rabbit")));
-        assert!(stats.iter().any(|l| l == "NM"));
-        let fresh = compact_lines("", false, 0);
-        assert!(fresh.iter().any(|l| l.contains("Seen")));
-        assert!(!fresh.iter().any(|l| l.contains("NM")));
+        assert_eq!(lines[0], DropLine { name: "I4".into(), tail: "8 / 10 (80%)".into() });
+        assert_eq!(lines[1], DropLine { name: "I2".into(), tail: "4 / 10 (40%)".into() });
+        assert_eq!(stat_line(2, true), "Seen · Defeated 2 · NM");
+        assert_eq!(stat_line(0, false), "Seen · Defeated 0");
+        let mut h = card_generation(1, Some(4), 100, "", 0, false);
+        assert_ne!(h, card_generation(1, Some(4), 100, "Hare", 0, false), "a late name moves the stamp");
+        assert_ne!(h, card_generation(1, Some(4), 100, "", 9, false), "gm-data arriving moves the stamp");
+        h = card_generation(1, Some(4), 100, "Hare", 9, false);
+        assert_ne!(h, card_generation(1, Some(4), 100, "Hare", 9, true), "item names arriving move the stamp");
     }
 }
