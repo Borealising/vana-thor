@@ -510,8 +510,9 @@ pub struct Model {
     gm_tab: bool,
     /// Config `thor_time_tab`. Off, the Time tab is not in the row.
     time_tab: bool,
-    /// Config `thor_time_group`. Which departure chip is on. The clock minute is not in [`Self::stamp`]:
-    /// other tabs must not redraw when it ticks. The open Time tab mixes that minute in on its own.
+    /// Config `thor_time_group`. Which departure chip is on. The countdown is not in [`Self::stamp`]:
+    /// other tabs must not redraw when it ticks. The open Time tab mixes the shown text in on its own,
+    /// once a real second, and only when that text changes.
     time_group: u8,
     /// Set when a filter chip is tapped, so the choice is written once.
     time_group_tapped: bool,
@@ -6653,7 +6654,9 @@ impl Model {
         self.hits.push((r, kind));
     }
 
-    /// Vana'diel time in a card, then departures soonest first. The list scrolls clear of the pill.
+    /// Vana'diel time in a card, then departures soonest first. Waits are Earth seconds from the
+    /// exact timestamp, so the column moves once a real second while this tab is up. The list
+    /// scrolls clear of the pill.
     fn time_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         let body = layout.body;
         let now = time_now(w);
@@ -6662,11 +6665,9 @@ impl Model {
         let labels: Vec<&str> = chips.iter().map(|(_, s)| *s).collect();
         let geom = super::thor_time::time_geom(body, layout.target, &labels, full);
         let card = super::thor_time::clock_card(&now);
-        let rows = super::thor_time::vana_minute(&now)
-            .map(|m| super::thor_time::departures(m, self.time_group))
-            .unwrap_or_default();
+        let rows = now.vana.map(|t| super::thor_time::departures(t, self.time_group)).unwrap_or_default();
         let guilds = if full && self.time_group == super::thor_time::GROUP_ALL {
-            super::thor_time::guild_lines(&now)
+            super::thor_time::guild_rows(&now)
         } else {
             Vec::new()
         };
@@ -6688,7 +6689,7 @@ impl Model {
             if row_in(geom.list, cy, row, scroll) {
                 let y = geom.list[1] + cy - scroll + (row - 16.0).max(0.0) / 2.0;
                 let ink = if i == 0 { YELLOW } else { WHITE };
-                self.paint_departure(gu, &geom, row_d.name, super::thor_time::wait_text(row_d.wait), y, ink);
+                self.paint_departure(gu, &geom, row_d.name, row_d.at, row_d.wait, y, ink);
             }
         }
         if !guilds.is_empty() {
@@ -6697,8 +6698,7 @@ impl Model {
                 let cy = origin + i as f32 * row;
                 if row_in(geom.list, cy, row, scroll) {
                     let y = geom.list[1] + cy - scroll + (row - 16.0).max(0.0) / 2.0;
-                    let label = fit_label(gu, &line.text, (geom.list[2] - 8.0).max(1.0));
-                    gu.companion_text(&label, geom.list[0] + 4.0, y, 0, line.ink);
+                    self.paint_guild(gu, &geom, line, y);
                 }
             }
         }
@@ -6748,21 +6748,52 @@ impl Model {
         }
     }
 
+    /// Place on the left, status on the right. Only the place is shortened. The status stays whole,
+    /// and a holiday line drops "today  opens" when the long form does not fit.
+    fn paint_guild(
+        &mut self,
+        gu: &mut GameUi,
+        geom: &super::thor_time::TimeGeom,
+        row: &super::thor_time::GuildRow,
+        y: f32,
+    ) {
+        let room = super::thor_time::guild_room(geom.list[2]);
+        if row.heading {
+            let label = fit_label(gu, &row.status, room);
+            gu.companion_text(&label, geom.list[0] + 4.0, y, 0, row.ink);
+            return;
+        }
+        let status = super::thor_time::guild_label(row, room, |s| gu.text_width(s)).to_string();
+        let sw = gu.text_width(&status);
+        let place_room = (room - 4.0 - sw).max(0.0);
+        let place = fit_label(gu, row.place, place_room);
+        if !place.is_empty() {
+            gu.companion_text(&place, geom.list[0] + 4.0, y, 0, row.ink);
+        }
+        // Right edge of the list. A status wider than the row hangs left, so the countdown stays inside the clip.
+        let tx = geom.list[0] + geom.list[2] - sw - 4.0;
+        gu.companion_text(&status, tx, y, 0, row.ink);
+    }
+
     fn paint_departure(
         &mut self,
         gu: &mut GameUi,
         geom: &super::thor_time::TimeGeom,
         name: &str,
-        when: String,
+        at: u16,
+        wait: u32,
         y: f32,
         ink: [u8; 4],
     ) {
         let name = fit_label(gu, name, geom.name_w);
         gu.companion_text(&name, geom.name_x, y, 0, ink);
-        let room = (geom.time_w - 4.0).max(1.0);
-        let when = if gu.text_width(&when) <= room { when } else { fit_label(gu, &when, room) };
-        let tx = geom.time_x + geom.time_w - gu.text_width(&when) - 4.0;
-        gu.companion_text(&when, tx.max(geom.time_x), y, 0, ink);
+        let room = super::thor_time::depart_room(geom.time_w);
+        let when = super::thor_time::depart_label(at, wait, room, |s| gu.text_width(s));
+        let tw = gu.text_width(&when);
+        // The column is the right edge of the list. Hanging a too-wide label to the left keeps the
+        // countdown inside the clip; clamping it would cut the digits off the right.
+        let tx = geom.time_x + geom.time_w - tw - 4.0;
+        gu.companion_text(&when, tx, y, 0, ink);
     }
 
     fn page_widgets(

@@ -1,7 +1,8 @@
 //! The Time tab. Vana'diel time, the day's element, the moon and the zone weather come from the
 //! clock and the zone packet. The client is not sent a boat, airship or guild timetable, so the
 //! departures and guild hours below are the fixed times (numbers only). Airship minutes are the
-//! clock minute when LandSandBoat starts that run's departing phase.
+//! clock minute when LandSandBoat starts that run's departing phase. A wait is Earth time: one
+//! Vana'diel minute is 2.4 seconds. The departure clock time stays Vana'diel.
 
 use crate::dat::msgfmt::VanaParts;
 
@@ -53,14 +54,46 @@ const WEATHERS: [&str; 20] = [
 ];
 
 const DAY_MIN: u16 = 24 * 60;
+/// One Vana'diel day, in Earth seconds. One Vana hour is 144 s, so a day is 3456 s.
+const DAY_EARTH: u32 = 24 * 144;
 
 /// The minute `VanaParts` shows at `earth` seconds past a Vana'diel midnight.
 /// One Vana hour is 144 Earth seconds. The minute truncates, as `(t % 144) * 60 / 144`.
 const fn clock_minute(earth: u32) -> u16 {
-    let sec = earth % 3456;
+    let sec = earth % DAY_EARTH;
     let hour = (sec / 144) as u16;
     let minute = ((sec % 144) * 60 / 144) as u16;
     hour * 60 + minute
+}
+
+/// Earth-second offset of the first second on which the clock shows `minute`.
+/// The displayed minute is `(sec * 60) / 144`, so minute `m` starts at the smallest such second.
+const fn minute_earth(minute: u16) -> u32 {
+    let minute = minute % DAY_MIN;
+    let hour = (minute / 60) as u32;
+    let m = (minute % 60) as u32;
+    hour * 144 + (m * 144 + 59) / 60
+}
+
+/// Earth seconds until the clock shows `minute`. Zero while it already does.
+fn seconds_until(now: u64, minute: u16) -> u32 {
+    let minute = minute % DAY_MIN;
+    let day = (now % DAY_EARTH as u64) as u32;
+    if clock_minute(day) == minute {
+        return 0;
+    }
+    let target = minute_earth(minute);
+    if target > day { target - day } else { DAY_EARTH - day + target }
+}
+
+/// Earth seconds until `minute`, `days` Vana days ahead (0 is today).
+fn seconds_until_day(now: u64, days: u32, minute: u16) -> u32 {
+    if days == 0 {
+        return seconds_until(now, minute);
+    }
+    let day = (now % DAY_EARTH as u64) as u32;
+    let target = minute_earth(minute % DAY_MIN);
+    (DAY_EARTH - day) + (days - 1) * DAY_EARTH + target
 }
 
 /// Four departures, one every six Vana hours, from the first clock minute.
@@ -191,32 +224,66 @@ pub fn moon_name(phase: usize) -> &'static str {
     MOONS.get(phase).copied().unwrap_or("Moon")
 }
 
-/// Minutes until the next departure. Zero when `now` is a departure. Wraps past midnight.
-pub fn next_wait(now: u16, at: &[u16]) -> Option<u16> {
-    let now = now % DAY_MIN;
-    let mut best: Option<u16> = None;
+/// The next departure's clock minute and the Earth seconds until the clock shows it.
+/// Zero seconds while the clock already shows that minute (boarding, "now"). Wraps past midnight.
+/// `now` is Earth seconds since the Vana'diel epoch, so a second inside the current minute counts.
+pub fn next_departure(now: u64, at: &[u16]) -> Option<(u16, u32)> {
+    let mut best: Option<(u16, u32)> = None;
     for &m in at {
         let m = m % DAY_MIN;
-        let wait = if m >= now { m - now } else { DAY_MIN - now + m };
-        best = Some(best.map_or(wait, |b| b.min(wait)));
+        let wait = seconds_until(now, m);
+        match best {
+            Some((_, w)) if wait >= w => {}
+            _ => best = Some((m, wait)),
+        }
     }
     best
 }
 
-/// The departure column. Zero is boarding ("now"). Under an hour the unit stays ("45 min").
-/// Hours and minutes are "2 h 23", with no leading "in".
-pub fn wait_text(mins: u16) -> String {
-    if mins == 0 {
+/// Earth seconds until the next departure. See [`next_departure`].
+pub fn next_wait(now: u64, at: &[u16]) -> Option<u32> {
+    next_departure(now, at).map(|(_, wait)| wait)
+}
+
+/// A wait in Earth time. Zero is "now". Under a minute, "45 s". Under an hour, "3:25".
+/// An hour or more is "1 h 12 m" (the minutes of that hour; the seconds wait for the next minute).
+pub fn wait_text(secs: u32) -> String {
+    if secs == 0 {
         return "now".into();
     }
-    let (h, m) = (mins / 60, mins % 60);
-    if h == 0 {
-        format!("{m} min")
-    } else if m == 0 {
-        format!("{h} h")
-    } else {
-        format!("{h} h {m}")
+    if secs < 60 {
+        return format!("{secs} s");
     }
+    if secs < 3600 {
+        return format!("{}:{:02}", secs / 60, secs % 60);
+    }
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    format!("{h} h {m} m")
+}
+
+/// The Vana'diel departure ("Departs 06:00") and the real-time wait beside it.
+pub fn depart_text(at: u16, wait: u32) -> String {
+    let at = at % DAY_MIN;
+    format!("Departs {:02}:{:02} {}", at / 60, at % 60, wait_text(wait))
+}
+
+/// Width left inside the departure column after the pad that keeps the glyphs off its edge.
+pub fn depart_room(time_w: f32) -> f32 {
+    (time_w - 4.0).max(1.0)
+}
+
+/// The departure label that fits in `room`. "Departs" goes first, then the clock time.
+/// The countdown is returned whole rather than cut off the right.
+pub fn depart_label(at: u16, wait: u32, room: f32, width: impl Fn(&str) -> f32) -> String {
+    let full = depart_text(at, wait);
+    if width(&full) <= room {
+        return full;
+    }
+    let at = at % DAY_MIN;
+    let wait = wait_text(wait);
+    let clock = format!("{:02}:{:02} {wait}", at / 60, at % 60);
+    if width(&clock) <= room { clock } else { wait }
 }
 
 /// Filter chips. All is 0. A saved value that is not one of these is All.
@@ -267,15 +334,17 @@ pub fn normalize_group(id: u8) -> u8 {
 }
 
 /// One departure, soonest first. `group` is [`GROUP_ALL`] or one chip.
+/// `at` is the Vana'diel minute. `wait` is Earth seconds until the clock shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Departure {
     pub name: &'static str,
-    pub wait: u16,
+    pub at: u16,
+    pub wait: u32,
     pub group: u8,
 }
 
-/// Soonest first. Equal waits keep the order the routes are defined in, so the row does not jump.
-pub fn departures(minute: u16, group: u8) -> Vec<Departure> {
+/// Soonest first, from the exact timestamp. Equal waits keep route order, so the row does not jump.
+pub fn departures(now: u64, group: u8) -> Vec<Departure> {
     let group = normalize_group(group);
     let mut rows: Vec<(usize, Departure)> = ROUTES
         .iter()
@@ -285,8 +354,8 @@ pub fn departures(minute: u16, group: u8) -> Vec<Departure> {
             if group != GROUP_ALL && g != group {
                 return None;
             }
-            let wait = next_wait(minute, r.at)?;
-            Some((i, Departure { name: r.name, wait, group: g }))
+            let (at, wait) = next_departure(now, r.at)?;
+            Some((i, Departure { name: r.name, at, wait, group: g }))
         })
         .collect();
     rows.sort_by(|a, b| a.1.wait.cmp(&b.1.wait).then(a.0.cmp(&b.0)));
@@ -349,9 +418,9 @@ pub fn row_h(target: f32) -> f32 {
     (target * 0.72).max(LINE)
 }
 
-/// "23 h 59" is the longest column, plus a pad so the glyphs sit inside it.
+/// "Departs 23:59 59:59" is the longest column, plus a pad so the glyphs sit inside it.
 pub fn time_column_w() -> f32 {
-    7.0 * super::thor_logic::GLYPH + 8.0
+    19.0 * super::thor_logic::GLYPH + 8.0
 }
 
 /// Where the guild block starts, under the departure rows.
@@ -478,11 +547,84 @@ pub fn shop_state(open: u8, shut: u8, holiday: u8, weekday: u8, hour: u8) -> Sho
     }
 }
 
-pub fn shop_text(g: &Guild, weekday: u8, hour: u8) -> String {
-    match shop_state(g.open, g.shut, g.holiday, weekday, hour) {
-        Shop::Holiday => format!("{}  closed today", g.place),
-        Shop::Open => format!("{}  open until {}:00", g.place, g.shut),
-        Shop::Closed => format!("{}  opens {}:00", g.place, g.open),
+/// Days ahead and the clock minute of the next opening. Today when it is still before `open`
+/// and today is not the holiday; otherwise the next day that is not the holiday.
+fn next_open(weekday: u8, hour: u8, open: u8, holiday: u8) -> (u32, u16) {
+    let at = (open as u16) * 60;
+    if weekday != holiday && hour < open {
+        return (0, at);
+    }
+    let tomorrow = (weekday + 1) % 8;
+    if tomorrow == holiday { (2, at) } else { (1, at) }
+}
+
+/// Place, the full status, and the holiday status with "today  opens" left out.
+struct ShopRow {
+    place: &'static str,
+    status: String,
+    brief: String,
+    wait: String,
+}
+
+/// The shop's place and its status. The clock time stays Vana'diel. The wait is Earth seconds from `now`.
+fn shop_row(g: &Guild, now: u64) -> ShopRow {
+    let p = VanaParts::of(now);
+    let day = p.weekday.min(7) as u8;
+    let hour = p.hour.clamp(0, 23) as u8;
+    match shop_state(g.open, g.shut, g.holiday, day, hour) {
+        Shop::Holiday => {
+            let (days, at) = next_open(day, hour, g.open, g.holiday);
+            let wait = wait_text(seconds_until_day(now, days, at));
+            let status = format!("closed today  opens {:02}:00  {wait}", g.open);
+            // "closed  03:00": the same clock time, without "today  opens".
+            let brief = format!("closed  {:02}:00  {wait}", g.open);
+            ShopRow { place: g.place, status, brief, wait }
+        }
+        Shop::Open => {
+            let wait = wait_text(seconds_until(now, (g.shut as u16) * 60));
+            let status = format!("closes {:02}:00  {wait}", g.shut);
+            ShopRow { place: g.place, brief: status.clone(), status, wait }
+        }
+        Shop::Closed => {
+            let (days, at) = next_open(day, hour, g.open, g.holiday);
+            let wait = wait_text(seconds_until_day(now, days, at));
+            let status = format!("opens {:02}:00  {wait}", g.open);
+            ShopRow { place: g.place, brief: status.clone(), status, wait }
+        }
+    }
+}
+
+/// The shop line. The clock time stays Vana'diel. The wait beside it is Earth seconds from `now`.
+pub fn shop_text(g: &Guild, now: u64) -> String {
+    let row = shop_row(g, now);
+    format!("{}  {}", row.place, row.status)
+}
+
+/// One guild row. The heading has no place. `brief` is the holiday status once "today  opens" is gone.
+#[derive(Debug)]
+pub struct GuildRow {
+    pub heading: bool,
+    pub place: &'static str,
+    pub status: String,
+    pub brief: String,
+    pub wait: String,
+    pub ink: [u8; 4],
+}
+
+/// Width the guild status may use. The place is drawn in whatever is left of the row.
+pub fn guild_room(list_w: f32) -> f32 {
+    (list_w - 8.0).max(1.0)
+}
+
+/// Status text that fits in `room`. A holiday line shortens before the countdown would be cut,
+/// and the countdown itself is never returned as a prefix.
+pub fn guild_label<'a>(row: &'a GuildRow, room: f32, width: impl Fn(&str) -> f32) -> &'a str {
+    if row.heading || width(&row.status) <= room {
+        &row.status
+    } else if width(&row.brief) <= room {
+        &row.brief
+    } else {
+        &row.wait
     }
 }
 
@@ -505,19 +647,20 @@ const GREY: [u8; 4] = [0x60, 0x60, 0x60, 0x80];
 const YELLOW: [u8; 4] = [0x30, 0x78, 0x80, 0x80];
 const OPEN: [u8; 4] = [0x30, 0x70, 0x40, 0x80];
 
-/// Changes once a Vana'diel minute and once a local minute, and when the weather changes.
-/// Seconds are not part of it, so a frame does not redraw the tab.
+fn mix_text(mut k: u64, text: &str) -> u64 {
+    k = k.wrapping_mul(0x100000001b3).wrapping_add(text.len() as u64);
+    for b in text.bytes() {
+        k = k.wrapping_mul(0x100000001b3).wrapping_add(b as u64);
+    }
+    k
+}
+
+/// Hash of the lines the page shows. A second that leaves every line the same keeps the key,
+/// so the tab does not repaint. Under an hour the countdown text moves once a real second.
 pub fn minute_key(now: &Now) -> u64 {
-    let mut k = (now.weather as u64) << 48;
-    k |= (now.local_hour as u64 & 31) << 40;
-    k |= (now.local_minute as u64 & 63) << 32;
-    if let Some(t) = now.vana {
-        let p = VanaParts::of(t);
-        k |= 1 << 63;
-        k |= (p.weekday as u64 & 15) << 24;
-        k |= (p.hour as u64 & 31) << 16;
-        k |= (p.minute as u64 & 63) << 8;
-        k |= (p.day as u64) & 0xff;
+    let mut k = 0u64;
+    for line in lines(now) {
+        k = mix_text(k, &line.text);
     }
     k
 }
@@ -526,17 +669,41 @@ fn head(text: &str) -> Line {
     Line { text: text.into(), ink: YELLOW }
 }
 
-/// Guild heading and each shop. Empty until the clock is in. The page draws this under All.
+/// Guild heading and each shop, one line each. Empty until the clock is in.
+/// The page paints [`guild_rows`]: the place can be shortened without cutting the wait.
 pub fn guild_lines(now: &Now) -> Vec<Line> {
+    guild_rows(now)
+        .into_iter()
+        .map(|r| Line { text: if r.heading { r.status } else { format!("{}  {}", r.place, r.status) }, ink: r.ink })
+        .collect()
+}
+
+/// Heading plus each shop, split so the page can keep the countdown on the right.
+pub fn guild_rows(now: &Now) -> Vec<GuildRow> {
     let Some(t) = now.vana else { return Vec::new() };
     let p = VanaParts::of(t);
     let day = p.weekday.min(7) as u8;
     let hour = p.hour.clamp(0, 23) as u8;
     let mut out = Vec::with_capacity(1 + GUILDS.len());
-    out.push(head("Guilds"));
+    out.push(GuildRow {
+        heading: true,
+        place: "",
+        status: "Guilds".into(),
+        brief: "Guilds".into(),
+        wait: String::new(),
+        ink: YELLOW,
+    });
     for g in GUILDS {
         let ink = if shop_state(g.open, g.shut, g.holiday, day, hour) == Shop::Open { OPEN } else { GREY };
-        out.push(Line { text: shop_text(g, day, hour), ink });
+        let row = shop_row(g, t);
+        out.push(GuildRow {
+            heading: false,
+            place: row.place,
+            status: row.status,
+            brief: row.brief,
+            wait: row.wait,
+            ink,
+        });
     }
     out
 }
@@ -546,7 +713,7 @@ pub fn lines(now: &Now) -> Vec<Line> {
     let mut out = Vec::with_capacity(16 + ROUTES.len() + GUILDS.len());
     out.push(head("Vana'diel"));
     let card = clock_card(now);
-    let Some(minute) = vana_minute(now) else {
+    let Some(t) = now.vana else {
         out.push(Line { text: card.when, ink: GREY });
         out.push(Line { text: card.local, ink: WHITE });
         return out;
@@ -558,14 +725,14 @@ pub fn lines(now: &Now) -> Vec<Line> {
     out.push(Line { text: card.local, ink: WHITE });
     out.push(head("Departures"));
     for r in ROUTES {
-        let Some(wait) = next_wait(minute, r.at) else { continue };
-        out.push(Line { text: format!("{}   {}", r.name, wait_text(wait)), ink: WHITE });
+        let Some((at, wait)) = next_departure(t, r.at) else { continue };
+        out.push(Line { text: format!("{}   {}", r.name, depart_text(at, wait)), ink: WHITE });
     }
     out.extend(guild_lines(now));
     out
 }
 
-/// Local hour and minute. Seconds are dropped so the tab does not redraw every second.
+/// Local hour and minute. Seconds are dropped so the local clock does not redraw every second.
 pub fn local_hm() -> (i32, i32) {
     let unix =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
@@ -594,11 +761,14 @@ mod tests {
     }
 
     #[test]
-    fn the_key_changes_on_a_vana_minute_not_within_one() {
+    fn the_key_follows_the_shown_text() {
         let base = Now { vana: Some(782_991_912), local_hour: 19, local_minute: 45, weather: 6 };
-        let same = Now { vana: Some(782_991_912 + 1), ..base };
-        assert_eq!(minute_key(&base), minute_key(&same), "one Earth second is still the same Vana minute");
-        // This timestamp sits at remainder 120 of 144. Three seconds later the minute field steps.
+        assert_eq!(minute_key(&base), minute_key(&base), "the same second does not repaint");
+        // One Earth second later the clock still reads 3:50, and the countdown text has moved.
+        let stepped = Now { vana: Some(782_991_912 + 1), ..base };
+        assert_ne!(lines(&base), lines(&stepped));
+        assert_ne!(minute_key(&base), minute_key(&stepped));
+        // Remainder 120 of 144. Three seconds later the Vana minute itself steps.
         let next = Now { vana: Some(782_991_912 + 3), ..base };
         assert_ne!(minute_key(&base), minute_key(&next));
         let rain = Now { weather: 7, ..base };
@@ -607,21 +777,80 @@ mod tests {
         assert_ne!(minute_key(&base), minute_key(&later));
     }
 
+    /// "1 h 12 m" holds for the whole real minute. The key is the text, so that minute does not repaint.
+    #[test]
+    fn no_repaint_when_the_text_has_not_changed() {
+        assert_eq!(wait_text(3600 + 12 * 60), "1 h 12 m");
+        assert_eq!(wait_text(3600 + 12 * 60 + 59), "1 h 12 m");
+        let row = |s: &str| Line { text: s.into(), ink: WHITE };
+        let held = row("1 h 12 m");
+        let still = row(&wait_text(3600 + 12 * 60 + 59));
+        assert_eq!(mix_text(0, &held.text), mix_text(0, &still.text));
+        // A second that changes the text does repaint.
+        assert_ne!(wait_text(59), wait_text(60));
+        assert_ne!(mix_text(0, "59 s"), mix_text(0, "1:00"));
+        // No clock: nothing is counting, so the key has no second in it.
+        let waiting = Now { vana: None, local_hour: 8, local_minute: 5, weather: 1 };
+        assert_eq!(minute_key(&waiting), minute_key(&waiting));
+        assert!(lines(&waiting).iter().all(|l| !l.text.contains('s') || l.text.contains("Waiting")));
+    }
+
+    /// 25 Vana minutes is 60 real seconds from every minute start. 60 Vana minutes is 2:24.
+    #[test]
+    fn vana_minutes_convert_to_real_time() {
+        for start in 0..DAY_MIN {
+            let a = minute_earth(start);
+            let b = minute_earth((start + 25) % DAY_MIN);
+            let span = if b >= a { b - a } else { DAY_EARTH - a + b };
+            assert_eq!(span, 60, "25 Vana'diel minutes = 60 s at {start}");
+            let c = minute_earth((start + 60) % DAY_MIN);
+            let hour = if c >= a { c - a } else { DAY_EARTH - a + c };
+            assert_eq!(hour, 144, "60 Vana'diel minutes at {start}");
+        }
+        assert_eq!(minute_earth(25), 60);
+        assert_eq!(wait_text(minute_earth(25)), "1:00");
+        assert_eq!(wait_text(minute_earth(60)), "2:24", "60 Vana'diel minutes = 2:24");
+    }
+
+    #[test]
+    fn wait_text_uses_each_band() {
+        assert_eq!(wait_text(0), "now");
+        assert_eq!(wait_text(45), "45 s");
+        assert_eq!(wait_text(59), "59 s");
+        assert_eq!(wait_text(60), "1:00");
+        assert_eq!(wait_text(3 * 60 + 25), "3:25");
+        assert_eq!(wait_text(144), "2:24");
+        assert_eq!(wait_text(3599), "59:59");
+        assert_eq!(wait_text(3600), "1 h 0 m");
+        assert_eq!(wait_text(3600 + 12 * 60), "1 h 12 m");
+        assert_eq!(wait_text(3600 + 12 * 60 + 59), "1 h 12 m");
+    }
+
+    /// One second into 3:50 is still that minute on the clock. The countdown has already moved.
+    #[test]
+    fn a_fractional_minute_counts_the_real_second() {
+        let t = 782_991_912;
+        assert_eq!(clock_minute((t % DAY_EARTH as u64) as u32), 230);
+        assert_eq!(clock_minute(((t + 1) % DAY_EARTH as u64) as u32), 230);
+        let (_, at_start) = next_departure(t, &SANDORIA_JEUNO).unwrap();
+        let (_, inside) = next_departure(t + 1, &SANDORIA_JEUNO).unwrap();
+        assert_eq!(at_start, 60, "25 Vana'diel minutes = 60 s on the minute");
+        assert_eq!(inside, 59, "one real second later, still showing 3:50");
+        assert_eq!(wait_text(inside), "59 s");
+        let rows = lines(&Now { vana: Some(t + 1), local_hour: 0, local_minute: 0, weather: 0 });
+        assert!(rows.iter().any(|l| l.text == "San d'Oria → Jeuno   Departs 04:15 59 s"));
+    }
+
     #[test]
     fn next_departure_wraps_the_day() {
-        assert_eq!(next_wait(230, &[0, 360, 720, 1080]), Some(130));
-        assert_eq!(next_wait(230, &[0, 480, 960]), Some(250));
-        assert_eq!(next_wait(480, &[0, 480, 960]), Some(0));
-        assert_eq!(next_wait(1400, &[0, 480, 960]), Some(40));
-        assert_eq!(next_wait(1000, &[0, 480, 960]), Some(440));
-        assert_eq!(wait_text(0), "now");
-        assert_eq!(wait_text(45), "45 min");
-        assert_eq!(wait_text(143), "2 h 23");
-        assert_eq!(wait_text(130), "2 h 10");
-        assert_eq!(wait_text(40), "40 min");
-        assert_eq!(wait_text(120), "2 h");
+        let at = |m: u16| minute_earth(m) as u64;
+        assert_eq!(next_wait(at(230), &[0, 360, 720, 1080]), Some(312));
+        assert_eq!(next_wait(at(230), &[0, 480, 960]), Some(600));
+        assert_eq!(next_wait(at(480), &[0, 480, 960]), Some(0));
+        assert_eq!(next_wait(at(1400), &[0, 480, 960]), Some(96));
+        assert_eq!(next_wait(at(1000), &[0, 480, 960]), Some(1056));
         let rows = lines(&Now { vana: Some(782_991_912), local_hour: 0, local_minute: 0, weather: 0 });
-        assert!(rows.iter().any(|l| l.text == "Selbina-Mhaura ferry   4 h 10"));
+        assert!(rows.iter().any(|l| l.text == "Selbina-Mhaura ferry   Departs 08:00 10:00"));
     }
 
     /// Departing-phase earth seconds from the zone transport schedules, shown as the client's clock minute.
@@ -644,13 +873,17 @@ mod tests {
         assert_eq!(JEUNO_KAZHAM, [340, 700, 1060, 1420]);
         assert_eq!(KAZHAM_JEUNO, [163, 523, 883, 1243]);
         // The known timestamp is 3:50. San d'Oria's ship to Jeuno leaves at 4:15.
-        assert_eq!(next_wait(230, &SANDORIA_JEUNO), Some(25));
+        assert_eq!(next_wait(minute_earth(230) as u64, &SANDORIA_JEUNO), Some(60));
         let rows = lines(&Now { vana: Some(782_991_912), local_hour: 0, local_minute: 0, weather: 0 });
-        assert!(rows.iter().any(|l| l.text == "San d'Oria → Jeuno   25 min"));
-        assert!(rows.iter().any(|l| l.text == "Jeuno → Bastok   25 min"));
-        assert!(rows.iter().any(|l| l.text == "Windurst → Jeuno   1 h 57"));
+        assert!(rows.iter().any(|l| l.text == "San d'Oria → Jeuno   Departs 04:15 1:00"));
+        assert!(rows.iter().any(|l| l.text == "Jeuno → Bastok   Departs 04:15 1:00"));
+        assert!(rows.iter().any(|l| l.text == "Windurst → Jeuno   Departs 05:47 4:41"));
         let marks = crate::dat::font::encode_sjis("→");
         assert!(!marks.contains(&b'?'), "the route arrow is in the game font");
+    }
+
+    fn earth_on(weekday: u8, hour: u8) -> u64 {
+        weekday as u64 * DAY_EARTH as u64 + minute_earth(hour as u16 * 60) as u64
     }
 
     #[test]
@@ -659,11 +892,21 @@ mod tests {
         assert_eq!(shop_state(8, 23, 2, 1, 7), Shop::Closed);
         assert_eq!(shop_state(8, 23, 2, 1, 23), Shop::Closed);
         assert_eq!(shop_state(8, 23, 2, 2, 12), Shop::Holiday);
-        // The example clock is Firesday (0) at 3:00, before the 6:00 open.
+        // Firesday (0) at 3:00 is Chaupire's holiday. Earthsday at 10:00 is open; at 3:00 it is shut.
         let g = &GUILDS.iter().find(|g| g.place.starts_with("Chaupire")).unwrap();
-        assert_eq!(shop_text(g, 0, 3), "Chaupire, Northern San d'Oria  closed today");
-        assert_eq!(shop_text(g, 1, 10), "Chaupire, Northern San d'Oria  open until 21:00");
-        assert_eq!(shop_text(g, 1, 3), "Chaupire, Northern San d'Oria  opens 6:00");
+        assert_eq!(shop_text(g, earth_on(0, 3)), "Chaupire, Northern San d'Oria  closed today  opens 06:00  1 h 4 m");
+        let holiday = guild_rows(&Now { vana: Some(earth_on(0, 3)), local_hour: 0, local_minute: 0, weather: 0 });
+        let cha = holiday.iter().find(|r| r.place.starts_with("Chaupire")).unwrap();
+        assert_eq!(cha.status, "closed today  opens 06:00  1 h 4 m");
+        assert_eq!(cha.brief, "closed  06:00  1 h 4 m");
+        assert_eq!(cha.wait, "1 h 4 m");
+        assert_eq!(shop_text(g, earth_on(1, 10)), "Chaupire, Northern San d'Oria  closes 21:00  26:24");
+        assert_eq!(shop_text(g, earth_on(1, 3)), "Chaupire, Northern San d'Oria  opens 06:00  7:12");
+        // One real second into the open hour: the close is a second sooner. The hour on the clock is unchanged.
+        assert_eq!(shop_text(g, earth_on(1, 10) + 1), "Chaupire, Northern San d'Oria  closes 21:00  26:23");
+        // Windsday 23:00, and Iceday is the holiday, so the next open is two Vana days out.
+        let owl = &GUILDS.iter().find(|g| g.place.starts_with("Silver Owl")).unwrap();
+        assert_eq!(shop_text(owl, earth_on(3, 23)), "Silver Owl, Port Bastok  opens 01:00  1 h 2 m");
     }
 
     #[test]
@@ -678,24 +921,28 @@ mod tests {
     /// Soonest first. A tie keeps the order the routes are defined in.
     #[test]
     fn departures_sort_soonest_first() {
-        let rows = departures(230, GROUP_ALL);
+        let at = |m: u16| minute_earth(m) as u64;
+        let rows = departures(at(230), GROUP_ALL);
         assert!(rows.windows(2).all(|w| w[0].wait <= w[1].wait));
         assert_eq!(rows.len(), ROUTES.len());
         let san = rows.iter().position(|r| r.name == "San d'Oria → Jeuno").unwrap();
         let bastok = rows.iter().position(|r| r.name == "Jeuno → Bastok").unwrap();
-        assert_eq!(rows[san].wait, 25);
-        assert_eq!(rows[bastok].wait, 25);
+        assert_eq!(rows[san].wait, 60);
+        assert_eq!(rows[bastok].wait, 60);
+        assert_eq!(rows[san].at, 255);
         assert!(san < bastok, "the same wait keeps definition order");
-        let late = departures(1400, GROUP_ALL);
+        let late = departures(at(1400), GROUP_ALL);
         assert!(late.windows(2).all(|w| w[0].wait <= w[1].wait));
         let ferry = late.iter().find(|r| r.name == "Selbina-Mhaura ferry").unwrap();
-        assert_eq!(ferry.wait, 40);
-        let boarding = departures(480, GROUP_FERRY);
+        assert_eq!(ferry.wait, 96);
+        assert_eq!(depart_text(ferry.at, ferry.wait), "Departs 00:00 1:36");
+        let boarding = departures(at(480), GROUP_FERRY);
         assert_eq!(boarding[0].name, "Selbina-Mhaura ferry");
         assert_eq!(boarding[0].wait, 0);
         assert_eq!(boarding[1].name, "Whitegate-Nashmau ferry");
         assert_eq!(boarding[1].wait, 0);
         assert_eq!(wait_text(boarding[0].wait), "now");
+        assert_eq!(depart_text(boarding[0].at, boarding[0].wait), "Departs 08:00 now");
     }
 
     #[test]
@@ -749,7 +996,7 @@ mod tests {
                 let w = r.name.chars().count() as f32 * thor_logic::GLYPH;
                 assert!(w <= g.name_w, "{} is {w} wide, column {} d={density}", r.name, g.name_w);
             }
-            for s in ["now", "45 min", "2 h 23", "23 h 59"] {
+            for s in ["now", "45 s", "3:25", "1 h 12 m", "Departs 23:59 59:59"] {
                 let w = s.chars().count() as f32 * thor_logic::GLYPH;
                 assert!(w <= g.time_w - 4.0, "{s} is {w} wide d={density}");
             }
@@ -766,6 +1013,135 @@ mod tests {
             let max = time_scroll(content, g.list[3], nav);
             assert!(max > 0.0, "guilds still scroll d={density}");
             assert!((content - max - (g.list[3] - nav)).abs() < 0.6, "last guild clears the pill d={density}");
+        }
+    }
+
+    fn glyphs(s: &str) -> f32 {
+        super::super::thor_logic::label_width(s)
+    }
+
+    /// What `fit_label` keeps: a prefix. Used to show the place is the side that shortens.
+    fn prefix(s: &str, max_w: f32) -> String {
+        if glyphs(s) <= max_w {
+            return s.to_string();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            let next = format!("{out}{ch}");
+            if glyphs(&next) > max_w {
+                break;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    /// Every guild, every hour, on the Thor panel, a portrait phone and a narrow landscape.
+    /// The status is one of the whole forms, so the countdown is not a cut-off prefix.
+    #[test]
+    fn guild_countdowns_stay_whole_on_narrow_panels() {
+        use super::super::thor_logic;
+        let labels: Vec<&str> = group_chips().into_iter().map(|(_, s)| s).collect();
+        let screens = [([1240, 1080], 2.5_f32), ([1080, 1920], 3.0), ([800, 480], 2.0)];
+        let cha = guild_rows(&Now { vana: Some(earth_on(0, 3)), local_hour: 0, local_minute: 0, weather: 0 });
+        let cha = cha.iter().find(|r| r.place.starts_with("Chaupire")).unwrap();
+        assert_eq!(guild_label(cha, glyphs(&cha.status), glyphs), cha.status.as_str());
+        assert_eq!(guild_label(cha, glyphs(&cha.status) - 1.0, glyphs), cha.brief.as_str());
+        assert_eq!(guild_label(cha, glyphs(&cha.brief) - 1.0, glyphs), cha.wait.as_str());
+        assert_eq!(guild_label(cha, 1.0, glyphs), "1 h 4 m");
+        for (px, density) in screens {
+            let layout = thor_logic::screen_layout(px, density);
+            let geom = time_geom(layout.body, layout.target, &labels, true);
+            let room = guild_room(geom.list[2]);
+            for day in 0..8u8 {
+                for hour in 0..24u8 {
+                    let t = earth_on(day, hour);
+                    let rows = guild_rows(&Now { vana: Some(t), local_hour: 0, local_minute: 0, weather: 0 });
+                    assert_eq!(rows.len(), 1 + GUILDS.len());
+                    assert!(rows[0].heading && rows[0].status == "Guilds");
+                    for (g, row) in GUILDS.iter().zip(rows.iter().skip(1)) {
+                        assert_eq!(row.place, g.place);
+                        assert!(!row.heading);
+                        assert_eq!(shop_text(g, t), format!("{}  {}", row.place, row.status));
+                        let shown = guild_label(row, room, glyphs);
+                        let whole = if glyphs(&row.status) <= room {
+                            row.status.as_str()
+                        } else if glyphs(&row.brief) <= room {
+                            row.brief.as_str()
+                        } else {
+                            row.wait.as_str()
+                        };
+                        assert_eq!(shown, whole, "{} on {px:?} @{density}", row.place);
+                        assert!(
+                            glyphs(shown) <= room,
+                            "{} on {px:?} @{density}: {shown} is {} wide, room {room}",
+                            row.place,
+                            glyphs(shown)
+                        );
+                        assert!(shown.ends_with(row.wait.as_str()), "{shown} lost {}", row.wait);
+                        assert!(shown.contains(":00"), "{} on {px:?} @{density} dropped the clock: {shown}", row.place);
+                        if row.brief != row.status && shown == row.brief {
+                            assert!(shown.starts_with("closed  ") && !shown.contains("today"), "{shown}");
+                        }
+                        let place_room = (room - 4.0 - glyphs(shown)).max(0.0);
+                        let place = prefix(row.place, place_room);
+                        assert!(row.place.starts_with(&place), "{}", row.place);
+                        if glyphs(row.place) > place_room {
+                            assert!(place.chars().count() < row.place.chars().count(), "{}", row.place);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// "Departs HH:MM <wait>" loses words from the left when the column is short. The digits stay.
+    #[test]
+    fn departure_countdowns_keep_their_digits() {
+        use super::super::thor_logic;
+        let labels: Vec<&str> = group_chips().into_iter().map(|(_, s)| s).collect();
+        // The widths where a right-cut used to turn "Departs 08:00 10:00" into "Departs 08:00 10:".
+        assert_eq!(depart_label(8 * 60, 600, 140.0, glyphs), "08:00 10:00");
+        assert_eq!(depart_label(8 * 60, 600, 131.0, glyphs), "08:00 10:00");
+        assert_eq!(depart_label(8 * 60, 600, 113.0, glyphs), "08:00 10:00");
+        assert_eq!(depart_label(8 * 60, 600, glyphs("08:00 10:00") - 1.0, glyphs), "10:00");
+        assert_eq!(depart_label(8 * 60, 600, 1.0, glyphs), "10:00");
+        assert_eq!(depart_label(23 * 60 + 59, 3599, glyphs("Departs 23:59 59:59"), glyphs), "Departs 23:59 59:59");
+        assert_eq!(depart_label(23 * 60 + 59, 3599, glyphs("23:59 59:59"), glyphs), "23:59 59:59");
+        assert_eq!(depart_label(23 * 60 + 59, 3599, glyphs("23:59 59:59") - 1.0, glyphs), "59:59");
+        let screens = [([1240, 1080], 2.5_f32), ([1080, 1920], 3.0), ([800, 480], 2.0)];
+        let stamps = [0u16, 230, 480, 1000, 1400];
+        for (px, density) in screens {
+            let layout = thor_logic::screen_layout(px, density);
+            let geom = time_geom(layout.body, layout.target, &labels, true);
+            let room = depart_room(geom.time_w);
+            let worst = depart_label(23 * 60 + 59, 3599, room, glyphs);
+            assert!(glyphs(&worst) <= room, "{worst} on {px:?} @{density} room {room}");
+            assert!(worst.ends_with("59:59"), "{worst}");
+            for minute in stamps {
+                let rows = departures(minute_earth(minute) as u64, GROUP_ALL);
+                assert_eq!(rows.len(), ROUTES.len());
+                for row in &rows {
+                    let wait = wait_text(row.wait);
+                    let at = row.at % DAY_MIN;
+                    let full = depart_text(row.at, row.wait);
+                    let clock = format!("{:02}:{:02} {wait}", at / 60, at % 60);
+                    let shown = depart_label(row.at, row.wait, room, glyphs);
+                    let whole = if glyphs(&full) <= room {
+                        full.as_str()
+                    } else if glyphs(&clock) <= room {
+                        clock.as_str()
+                    } else {
+                        wait.as_str()
+                    };
+                    assert_eq!(shown, whole, "{} on {px:?} @{density} room {room}", row.name);
+                    assert!(glyphs(&shown) <= room, "{} {shown} room {room}", row.name);
+                    assert!(shown.ends_with(&wait), "{shown} lost {wait}");
+                    if glyphs(&clock) <= room {
+                        assert!(shown.contains(&format!("{:02}:{:02}", at / 60, at % 60)), "{shown}");
+                    }
+                }
+            }
         }
     }
 }
