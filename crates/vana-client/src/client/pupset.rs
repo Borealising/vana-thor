@@ -68,7 +68,7 @@ pub struct Screen {
 }
 
 /// FUN_100fcbc0(side, 0x1200, i): slot i's byte (0 head, 1 frame, 2..13 attachments), 0 without a PUP block.
-fn slot(w: &World, side: usize, i: usize) -> u8 {
+pub(super) fn slot(w: &World, side: usize, i: usize) -> u8 {
     let b = &w.ext_job[side];
     if b[0] == 0x12 && i < 0x10 { b[4 + i] } else { 0 }
 }
@@ -81,19 +81,60 @@ fn owned(w: &World, side: usize, field: usize, n: u16) -> bool {
 }
 
 /// FUN_100fcdd0: the first PUP block (main, then sub).
-fn status_block(w: &World) -> Option<&[u8; 0x9c]> {
+pub(super) fn status_block(w: &World) -> Option<&[u8; 0x9c]> {
     w.ext_job.iter().find(|b| b[0] == 0x12)
 }
 
+/// Which `ext_job` side is Puppetmaster. Main is 0, sub is 1. None when neither job is PUP.
+pub(super) fn side(w: &World) -> Option<usize> {
+    let st = w.stats.as_ref()?;
+    if st.main.0 == 0x12 {
+        Some(0)
+    } else if st.sub.0 == 0x12 {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// Name, HP, MP, the three skill fields and the seven stats from a PUP block. The skill names are not in the
+/// block. The pets tab labels them Melee, Ranged, Magic in this order.
+pub(super) struct AutoVitals {
+    pub name: String,
+    pub hp: (u16, u16),
+    pub mp: (u16, u16),
+    pub skills: [(u16, u16); 3],
+    pub stats: [(u16, i16); 7],
+}
+
+/// The numbers `draw_status` prints. An empty name is still returned: the retail window hides that block, and the
+/// pets tab can show the stats.
+pub(super) fn read_auto(b: &[u8]) -> Option<AutoVitals> {
+    if b.len() < 0x9c {
+        return None;
+    }
+    let u = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    Some(AutoVitals {
+        name: auto_name(b),
+        hp: (u(0x64), u(0x66)),
+        mp: (u(0x68), u(0x6a)),
+        skills: [(u(0x6c), u(0x6e)), (u(0x70), u(0x72)), (u(0x74), u(0x76))],
+        stats: std::array::from_fn(|i| {
+            let o = 0x7c + 4 * i;
+            (u(o), u(o + 2) as i16)
+        }),
+    })
+}
+
 /// The block's automaton name (+0x54, NUL-terminated).
-fn auto_name(b: &[u8]) -> String {
+pub(super) fn auto_name(b: &[u8]) -> String {
     let n = &b[0x54..0x64];
     crate::dat::font::decode_sjis(&n[..n.iter().position(|&c| c == 0).unwrap_or(n.len())])
 }
 
 /// An automaton item's kind (0 head, 1 frame, 2..9 attachment element + 2) and element nibbles (record +0xc /
 /// +0x14; ours `resource` / `jobs`).
-fn rec(w: &World, id: u16) -> Option<(u16, u32)> {
+pub(super) fn rec(w: &World, id: u16) -> Option<(u16, u32)> {
     let it = w.item_info.as_ref()?.item(id)?;
     Some((it.resource, it.jobs))
 }
@@ -103,13 +144,13 @@ fn nibble(n: u32, e: usize) -> i32 {
 }
 
 /// The item a slot's byte stands for.
-fn slot_item(i: usize, b: u8) -> Option<u16> {
+pub(super) fn slot_item(i: usize, b: u8) -> Option<u16> {
     (b != 0).then(|| if i < 2 { 0x2000 + b as u16 } else { 0x2100 + b as u16 })
 }
 
 /// automato's per-frame sums (FUN_10207a40): used[e] over the attachments, capacity[e] from the head, the frame and
 /// the block's bonus (& 0xf).
-fn capacity(w: &World, side: usize) -> ([i32; 8], [i32; 8]) {
+pub(super) fn capacity(w: &World, side: usize) -> ([i32; 8], [i32; 8]) {
     let (mut used, mut cap) = ([0; 8], [0; 8]);
     let bonus = (w.ext_job[side][0x98] & 0xf) as i32;
     for i in 0..14 {
@@ -194,7 +235,7 @@ fn tint(w: &World, s: &Screen, id: u16) -> u32 {
 }
 
 /// FUN_101cc400: our pet is the automaton (its shown name is the block's).
-fn activated(w: &World, side: usize) -> bool {
+pub(super) fn activated(w: &World, side: usize) -> bool {
     let name = auto_name(&w.ext_job[side]);
     w.my_pet != 0 && !name.is_empty() && w.entity_at(w.my_pet).is_some_and(|(_, e)| super::monstrosity::name(e) == name)
 }
@@ -202,16 +243,7 @@ fn activated(w: &World, side: usize) -> bool {
 /// pupequip row 2 (FUN_10207670): 0x119 seen and PUP main or sub, else group 7 0x57. automato opens last with the
 /// cursor it last had.
 pub fn open(w: &mut World) {
-    let side = w.stats.as_ref().and_then(|st| {
-        if st.main.0 == 0x12 {
-            Some(0)
-        } else if st.sub.0 == 0x12 {
-            Some(1)
-        } else {
-            None
-        }
-    });
-    let Some(side) = side.filter(|_| w.recasts_seen) else {
+    let Some(side) = side(w).filter(|_| w.recasts_seen) else {
         super::textcmd::refuse(w, 0x57);
         return;
     };
@@ -296,14 +328,58 @@ fn send_body(w: &mut World, body: Vec<u8>) {
 /// frame 0; sent even when empty.
 pub fn remove_all(w: &mut World) {
     let Some(side) = w.pupset.as_ref().map(|s| s.side) else { return };
+    let _ = remove_all_side(w, side);
+}
+
+/// The same Remove All body, for a caller that already knows the side. The window still uses [`remove_all`].
+/// False when there is no PUP block or the shared one-a-second gate is shut.
+pub(super) fn remove_all_side(w: &mut World, side: usize) -> bool {
+    if side > 1 {
+        return false;
+    }
     let b = w.ext_job[side];
-    if b[0] != 0x12 {
-        return;
+    if b[0] != 0x12 || w.ext_job_sent.is_some_and(|t| t.elapsed() < super::bluset::THROTTLE) {
+        return false;
     }
     let mut body = vec![0u8; 0xa0];
     body[4..8].copy_from_slice(&b[0..4]);
     body[0xa..0x18].copy_from_slice(&b[6..0x14]);
     send_body(w, body);
+    true
+}
+
+/// The 14 slot bytes (head, frame, 12 attachments). None when that side is not a PUP block.
+pub(super) fn read_slots(w: &World, side: usize) -> Option<[u8; 14]> {
+    if side > 1 {
+        return None;
+    }
+    let b = &w.ext_job[side];
+    (b[0] == 0x12).then(|| std::array::from_fn(|i| b[4 + i]))
+}
+
+/// The block's elemental capacity bonus (`+0x98` masked to a nibble), added to every element.
+pub(super) fn capacity_bonus(w: &World, side: usize) -> i32 {
+    if side > 1 { 0 } else { (w.ext_job[side][0x98] & 0xf) as i32 }
+}
+
+/// Whether this character owns the part `byte` stands for in `slot`. An empty byte is owned.
+pub(super) fn part_owned(w: &World, side: usize, slot: usize, byte: u8) -> bool {
+    if byte == 0 {
+        return true;
+    }
+    let field = if slot < 2 { 1 } else { 2 };
+    owned(w, side, field, byte as u16)
+}
+
+/// The automaton window's refusal (group 7 0xb8) and its error sound. Sends nothing.
+pub(super) fn refuse_out(w: &mut World) {
+    super::textcmd::refuse(w, 0xb8);
+    w.sounds.push(Ui::Error as u32);
+}
+
+/// The text of that refusal, or empty when the battle strings are not loaded.
+pub(super) fn refusal_line(w: &World) -> String {
+    w.battle.as_ref().and_then(|b| b.group7(0xb8)).unwrap_or_default()
 }
 
 fn list_to(s: &mut Screen, r: usize) {
@@ -659,7 +735,7 @@ fn shown(w: &World, s: &Screen) -> Option<u16> {
 
 /// bluehelp's texts (FUN_1020a3a0): the singular name with its first char up (FUN_1025d720), an attachment's element
 /// costs (that many gaiji EF 1F + e each), the description's lines.
-fn help_text(w: &World, id: u16) -> Option<(String, Vec<usize>, String)> {
+pub(super) fn help_text(w: &World, id: u16) -> Option<(String, Vec<usize>, String)> {
     let it = w.item_info.as_ref()?.item(id)?;
     // FUN_1020a3a0: the name with its first char up, under 0x80 bytes (FUN_1025d720).
     let name = crate::dat::case::cap_first_str(&it.singular, 0x80).unwrap_or_default();
@@ -696,7 +772,7 @@ fn help(gu: &mut GameUi, w: &World, sw: f32, sh: f32, id: u16) -> Option<[f32; 4
     Some([x, y, fw, h])
 }
 
-fn item_name(w: &World, id: u16) -> String {
+pub(super) fn item_name(w: &World, id: u16) -> String {
     w.item_info.as_ref().and_then(|i| i.item(id)).map(|it| it.name.clone()).unwrap_or_default()
 }
 
@@ -704,21 +780,21 @@ fn item_name(w: &World, id: u16) -> String {
 fn draw_status(gu: &mut GameUi, w: &World, sw: f32, sh: f32) -> Option<[f32; 4]> {
     let win = gu.lobby_window_off(STAT, sw, sh, (0.0, 0.0), None, false, &[])?;
     let [x, y, fw, _] = win.frame;
-    let Some(b) = status_block(w).filter(|b| b[0x54] != 0) else { return Some(win.frame) };
-    let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
-    gu.shape_fit(&auto_name(b), x + 4.0, y + 7.0, fw - 6.0, WHITE);
-    for (o, dy) in [(0x64, 0x14), (0x68, 0x21)] {
-        gu.shape_text(&u16_at(o).to_string(), x + 0x45 as f32, y + dy as f32, WHITE, true);
-        gu.shape_text(&format!("/{}", u16_at(o + 2)), x + 0x47 as f32, y + dy as f32, WHITE, false);
+    let Some(b) = status_block(w) else { return Some(win.frame) };
+    let Some(v) = read_auto(b).filter(|v| !v.name.is_empty()) else { return Some(win.frame) };
+    gu.shape_fit(&v.name, x + 4.0, y + 7.0, fw - 6.0, WHITE);
+    for ((cur, max), dy) in [(v.hp, 0x14u32), (v.mp, 0x21)] {
+        gu.shape_text(&cur.to_string(), x + 0x45 as f32, y + dy as f32, WHITE, true);
+        gu.shape_text(&format!("/{max}"), x + 0x47 as f32, y + dy as f32, WHITE, false);
     }
     for (i, dy) in [0x37, 0x44, 0x51].into_iter().enumerate() {
-        gu.shape_text(&u16_at(0x6c + 4 * i).to_string(), x + 0x4d as f32, y + dy as f32, WHITE, true);
-        gu.shape_text(&format!("/{}", u16_at(0x6e + 4 * i)), x + 0x4f as f32, y + dy as f32, WHITE, false);
+        let (cur, max) = v.skills[i];
+        gu.shape_text(&cur.to_string(), x + 0x4d as f32, y + dy as f32, WHITE, true);
+        gu.shape_text(&format!("/{max}"), x + 0x4f as f32, y + dy as f32, WHITE, false);
     }
-    for i in 0..7 {
+    for (i, (base, bonus)) in v.stats.iter().copied().enumerate() {
         let ry = y + (0x60 + 13 * i) as f32;
-        let end = gu.shape_text(&format!("{:4}", u16_at(0x7c + 4 * i)), x + 0x32 as f32, ry, WHITE, false);
-        let bonus = u16_at(0x7e + 4 * i) as i16;
+        let end = gu.shape_text(&format!("{base:4}"), x + 0x32 as f32, ry, WHITE, false);
         if bonus < 0 {
             gu.shape_text(&format!(" {bonus}"), end, ry, RED, false);
         } else if bonus > 0 {

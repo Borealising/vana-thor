@@ -198,6 +198,7 @@ pub(crate) mod thor_logic;
 mod thor_loot;
 mod thor_map;
 mod thor_page;
+mod thor_pets;
 mod thor_quests;
 mod thor_time;
 mod thor_ui;

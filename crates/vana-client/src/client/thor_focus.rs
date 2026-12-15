@@ -148,6 +148,10 @@ pub enum Wid {
     CrossBar(u8),
     /// One row of the Crossbar picker.
     CrossRow(u16),
+    /// Commands or Job on the short Pets page.
+    JobChip(u8),
+    /// One Pets row. The index is into the lines last drawn.
+    JobRow(u16),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -257,6 +261,20 @@ pub struct FocusIn {
     pub rules_open: bool,
     /// The Bestiary tab is in the row. Tests that build a page with `..default()` keep it on.
     pub bestiary_tab: bool,
+    /// The Pets tab is in the row. Off in `default()`, so a test page does not grow a job tab.
+    pub pets_tab: bool,
+    /// Saved for a later build. The tab stays hidden this stage even when this is on.
+    pub blue_tab: bool,
+    /// Saved for a later build. The tab stays hidden this stage even when this is on.
+    pub fishing_tab: bool,
+    /// 0 commands, 1 job.
+    pub pets_chip: u8,
+    /// 2 when the short page draws Commands | Job.
+    pub job_chips: usize,
+    /// Command rows the Pets page is showing.
+    pub job_cmd: usize,
+    /// Job rows the Pets page is showing.
+    pub job_rows: usize,
     /// The Bestiary detail card is open. Focus stays on Close.
     pub beast_card: bool,
     /// Wrapped lines in that card. Sizes the plate the same way the paint does.
@@ -276,7 +294,8 @@ pub struct FocusIn {
     /// Scroll of that menu, in layout px.
     pub prompt_scroll: f32,
     /// Pinned tabs on the floating bar, and how many of `nav_pins` count.
-    pub nav_pins: [u8; 5],
+    /// The bar draws five. The extra slots keep a hidden job pin.
+    pub nav_pins: [u8; thor_logic::NAV_PIN_SAVED],
     pub nav_n: u8,
     pub nav_shrunk: bool,
     /// The More sheet covers the page.
@@ -336,6 +355,13 @@ impl Default for FocusIn {
             treasure_tab: true,
             rules_open: false,
             bestiary_tab: true,
+            pets_tab: false,
+            blue_tab: false,
+            fishing_tab: false,
+            pets_chip: 0,
+            job_chips: 0,
+            job_cmd: 0,
+            job_rows: 0,
             beast_card: false,
             beast_lines: 1,
             beast_n: 0,
@@ -345,7 +371,7 @@ impl Default for FocusIn {
             picker_rows: 0,
             prompt: 0,
             prompt_scroll: 0.0,
-            nav_pins: thor_logic::DEFAULT_NAV_PINS,
+            nav_pins: thor_logic::pin_slots(&thor_logic::DEFAULT_NAV_PINS),
             nav_n: 5,
             nav_shrunk: false,
             nav_sheet: false,
@@ -1050,6 +1076,9 @@ pub(super) fn page_stop(layout: &ScreenLayout, page: &FocusIn) -> f32 {
         progress: page.progress_tab,
         treasure: page.treasure_tab,
         bestiary: page.bestiary_tab,
+        pets: page.pets_tab,
+        blue: page.blue_tab,
+        fishing: page.fishing_tab,
     };
     let (pins, pin_n) = thor_logic::visible_pins(&page.nav_pins, page.nav_n, shown);
     let bar = thor_logic::nav_geom(layout, &pins, pin_n, page.nav_shrunk, page.tab);
@@ -1093,6 +1122,9 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         progress: page.progress_tab,
         treasure: page.treasure_tab,
         bestiary: page.bestiary_tab,
+        pets: page.pets_tab,
+        blue: page.blue_tab,
+        fishing: page.fishing_tab,
     };
     if page.nav_sheet {
         let (ids, n) = thor_logic::sheet_ids(shown, &page.nav_pins, page.nav_n);
@@ -1135,11 +1167,8 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
     // not at the pill, so a fixed footer is not a focus stop under the card. A press keeps the slot.
     let loot =
         (page.loot_card && page.tab != thor_logic::TREASURE_TAB).then(|| thor_logic::loot_card(layout, bar.pill));
-    let page_layout = thor_logic::page_for(
-        layout,
-        page.tab,
-        bar.occlude + loot.map(|c| c.inset).unwrap_or(0.0) + page.target_pad,
-    );
+    let page_layout =
+        thor_logic::page_for(layout, page.tab, bar.occlude + loot.map(|c| c.inset).unwrap_or(0.0) + page.target_pad);
     if page.tab == 0 && page.map_tools {
         map_tool_widgets(&mut out, layout);
         return out;
@@ -1193,6 +1222,30 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
                 if let Some(r) = super::thor_bestiary::row_rect(list, row_h, page.list_scroll, 1 + note + i) {
                     push(&mut out, Wid::BeastRow(id), r);
                 }
+            }
+        }
+        thor_logic::PETS_TAB => {
+            let _chips = page.job_chips;
+            let loot_inset = loot.map(|c| c.inset).unwrap_or(0.0);
+            let pad = thor_logic::scroll_pad(page.tab, bar.occlude + loot_inset + page.target_pad);
+            let geom = super::thor_pets::layout(
+                page_layout.body,
+                page_layout.target,
+                page_layout.gap,
+                page_layout.size,
+                page.job_cmd,
+                page.job_rows,
+                page.pets_chip,
+                page.list_scroll,
+                pad,
+            );
+            for (i, r) in geom.chips.iter().enumerate().take(geom.chip_n as usize) {
+                let Some(id) = u8::try_from(i).ok() else { continue };
+                push(&mut out, Wid::JobChip(id), *r);
+            }
+            for placed in geom.commands.iter().chain(geom.job.iter()) {
+                let Some(id) = u16::try_from(placed.index).ok() else { continue };
+                push(&mut out, Wid::JobRow(id), placed.rect);
             }
         }
         thor_logic::CROSSBAR_TAB => push(&mut out, Wid::List, page_layout.body),
@@ -1683,6 +1736,9 @@ mod tests {
                 progress: page.progress_tab,
                 treasure: page.treasure_tab,
                 bestiary: page.bestiary_tab,
+                pets: page.pets_tab,
+                blue: page.blue_tab,
+                fishing: page.fishing_tab,
             };
             let (pins, n) = thor_logic::visible_pins(&page.nav_pins, page.nav_n, shown);
             let bar = thor_logic::nav_geom(&layout, &pins, n, false, page.tab);
@@ -1730,6 +1786,9 @@ mod tests {
                 progress: page.progress_tab,
                 treasure: page.treasure_tab,
                 bestiary: page.bestiary_tab,
+                pets: page.pets_tab,
+                blue: page.blue_tab,
+                fishing: page.fishing_tab,
             };
             let (pins, n) = thor_logic::visible_pins(&page.nav_pins, page.nav_n, shown);
             let bar = thor_logic::nav_geom(&layout, &pins, n, false, page.tab);
@@ -2265,6 +2324,9 @@ mod tests {
             progress: page.progress_tab,
             treasure: page.treasure_tab,
             bestiary: page.bestiary_tab,
+            pets: page.pets_tab,
+            blue: page.blue_tab,
+            fishing: page.fishing_tab,
         };
         let (pins, pin_n) = thor_logic::visible_pins(&page.nav_pins, page.nav_n, shown);
         let bar = thor_logic::nav_geom(&layout, &pins, pin_n, page.nav_shrunk, page.tab);
@@ -2303,6 +2365,61 @@ mod tests {
     }
 
     #[test]
+    fn pets_focus_starts_on_the_chips_and_steps_into_the_open_list() {
+        let short = thor_logic::screen_layout([800, 480], 2.0);
+        let page = FocusIn {
+            tab: thor_logic::PETS_TAB,
+            pets_tab: true,
+            pets_chip: 0,
+            job_chips: 2,
+            job_cmd: 3,
+            job_rows: 0,
+            ..FocusIn::default()
+        };
+        let ws = widgets(&short, &page);
+        let chip = ws.iter().position(|w| w.id == Wid::JobChip(0)).unwrap();
+        assert_eq!(ws[step(&ws, chip, Dir::Right).unwrap()].id, Wid::JobChip(1));
+        assert!(matches!(ws[step(&ws, chip, Dir::Down).unwrap()].id, Wid::JobRow(_)));
+        assert!(ws.iter().filter(|w| matches!(w.id, Wid::JobRow(_))).count() <= 3);
+        let wide = thor_logic::screen_layout([1920, 1080], 2.0);
+        let split =
+            FocusIn { tab: thor_logic::PETS_TAB, pets_tab: true, job_cmd: 2, job_rows: 2, ..FocusIn::default() };
+        let ws = widgets(&wide, &split);
+        let left = ws.iter().position(|w| w.id == Wid::JobRow(0)).unwrap();
+        assert_eq!(ws[step(&ws, left, Dir::Right).unwrap()].id, Wid::JobRow(2));
+        let tall = thor_logic::screen_layout([1080, 1920], 2.0);
+        let long =
+            FocusIn { tab: thor_logic::PETS_TAB, pets_tab: true, job_cmd: 0, job_rows: 40, ..FocusIn::default() };
+        let ws = widgets(&tall, &long);
+        let rows = ws.iter().filter(|w| matches!(w.id, Wid::JobRow(_))).count();
+        assert!(rows < 40, "a row past the page is not a focus stop, got {rows}");
+    }
+
+    #[test]
+    fn pets_pad_stops_above_the_target_strip() {
+        let layout = thor_logic::screen_layout([1240, 1080], 2.5);
+        let page = FocusIn {
+            tab: thor_logic::PETS_TAB,
+            pets_tab: true,
+            job_cmd: 12,
+            job_rows: 0,
+            target_pad: 90.0,
+            ..FocusIn::default()
+        };
+        let ws = widgets(&layout, &page);
+        let shown = thor_logic::Shown { pets: true, ..thor_logic::Shown::with_gm(page.gm_tab) };
+        let (pins, pin_n) = thor_logic::visible_pins(&page.nav_pins, page.nav_n, shown);
+        let bar = thor_logic::nav_geom(&layout, &pins, pin_n, false, page.tab);
+        let floor = bar.pill[1] - page.target_pad;
+        let rows: Vec<_> = ws.iter().filter(|w| matches!(w.id, Wid::JobRow(_))).collect();
+        assert!(!rows.is_empty());
+        assert!(rows.len() < 12, "rows under the strip are not stops, got {}", rows.len());
+        for w in rows {
+            assert!(w.rect[1] + w.rect[3] <= floor + 0.6, "row {:?} under the strip {floor}", w.rect);
+        }
+    }
+
+    #[test]
     fn the_target_card_is_not_a_pad_stop() {
         for (px, density) in [([1240u32, 1080], 2.5), ([1080u32, 1920], 3.0), ([800u32, 480], 2.0)] {
             let layout = thor_logic::screen_layout(px, density);
@@ -2313,6 +2430,9 @@ mod tests {
                 progress: page.progress_tab,
                 treasure: page.treasure_tab,
                 bestiary: page.bestiary_tab,
+                pets: page.pets_tab,
+                blue: page.blue_tab,
+                fishing: page.fishing_tab,
             };
             let (pins, pin_n) = thor_logic::visible_pins(&page.nav_pins, page.nav_n, shown);
             let bar = thor_logic::nav_geom(&layout, &pins, pin_n, false, 0);

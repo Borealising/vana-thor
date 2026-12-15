@@ -413,7 +413,7 @@ fn de_nav_pins<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<
     let mut out = Vec::new();
     for el in list {
         let Some(n) = el.as_u64() else { continue };
-        if n < 14 {
+        if n < crate::client::thor_logic::TAB_COUNT as u64 && out.len() < crate::client::thor_logic::NAV_PIN_SAVED {
             out.push(n as u8);
         }
     }
@@ -754,6 +754,27 @@ pub struct Config {
     /// before this field existed. Off leaves it out of the row.
     #[serde(default = "default_on")]
     pub thor_bestiary_tab: bool,
+    /// The companion's Pets tab. On for SMN, BST and PUP. Default on, including a config saved
+    /// before this field existed. Off leaves it out of the row.
+    #[serde(default = "default_on")]
+    pub thor_pets_tab: bool,
+    /// The companion's Blue Magic tab. Saved for a later build. Default on. The tab stays hidden
+    /// until that page is drawn.
+    #[serde(default = "default_on")]
+    pub thor_blue_tab: bool,
+    /// The companion's Fishing tab. Saved for a later build. Default on. The tab stays hidden
+    /// until that page is drawn.
+    #[serde(default = "default_on")]
+    pub thor_fishing_tab: bool,
+    /// A tap on a Pets row runs that command. On by default, including a config saved
+    /// before this field existed. Off, the page is view only. A file that already names
+    /// the key keeps that value. The key is written only when it is turned off, so a
+    /// save does not stamp the new default into an older file. A two-hour still needs a hold.
+    #[serde(default = "default_on", skip_serializing_if = "is_on")]
+    pub thor_pets_tap: bool,
+    /// Which list the short Pets page shows. 0 commands, 1 job. The chips write this.
+    #[serde(default)]
+    pub thor_pets_chip: u8,
     /// A card on the companion while a monster is targeted. On by default, including a config
     /// saved before this field existed. Off hides the card. Written only when it is turned off.
     #[serde(default = "default_on", skip_serializing_if = "is_on")]
@@ -768,7 +789,8 @@ pub struct Config {
     /// vana-thor: the one-time Android frame-limit change (300 -> 60) has run. A limit picked after it stays.
     #[serde(default)]
     pub thor_fps_migrated: bool,
-    /// Tabs pinned on the companion's floating bar, at most five. Missing key: Map, Chat, Party, Gear, Items.
+    /// Tabs pinned on the companion's floating bar. The bar draws five. A hidden job pin can make the
+    /// saved row longer. Missing key: Map, Chat, Party, Gear, Items.
     /// An empty list is a bar with only More and the shrink button.
     #[serde(default = "default_nav_pins", deserialize_with = "de_nav_pins")]
     pub thor_nav_pins: Vec<u8>,
@@ -1346,6 +1368,11 @@ impl Default for Config {
             thor_loot_bubbles: true,
             thor_battle_in_all: false,
             thor_bestiary_tab: true,
+            thor_pets_tab: true,
+            thor_blue_tab: true,
+            thor_fishing_tab: true,
+            thor_pets_tap: true,
+            thor_pets_chip: 0,
             thor_target_card: true,
             thor_crossbar_top: false,
             thor_crossbar_top_migrated: true,
@@ -2244,6 +2271,10 @@ mod tests {
         assert!(empty.thor_nav_pins.is_empty());
         let dropped: Config = serde_json::from_str(r#"{"thor_nav_pins":[0,300,-1,"Map",2]}"#).unwrap();
         assert_eq!(dropped.thor_nav_pins, vec![0, 2]);
+        let pets: Config = serde_json::from_str(r#"{"thor_nav_pins":[0,1,2,3,14,15,16,17]}"#).unwrap();
+        assert_eq!(pets.thor_nav_pins, vec![0, 1, 2, 3, 14, 15, 16]);
+        let back_pets: Config = serde_json::from_str(&serde_json::to_string(&pets).unwrap()).unwrap();
+        assert_eq!(back_pets.thor_nav_pins, vec![0, 1, 2, 3, 14, 15, 16]);
         let wrong: Config = serde_json::from_str(r#"{"thor_nav_pins":"Map"}"#).unwrap();
         assert_eq!(wrong.thor_nav_pins, fresh);
     }
@@ -2392,6 +2423,28 @@ mod tests {
         assert!(on.thor_battle_in_all);
         let back: Config = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
         assert!(back.thor_battle_in_all);
+    }
+
+    /// Pets, Blue Magic, Fishing and a tap on a pet command default on. A file without the key
+    /// gets that tap. A file that already says off keeps off, and a save of the default does not write the key.
+    #[test]
+    fn pet_tabs_and_tap_default_on_and_an_explicit_off_is_kept() {
+        let c = Config::default();
+        assert!(c.thor_pets_tab && c.thor_blue_tab && c.thor_fishing_tab);
+        assert!(c.thor_pets_tap);
+        assert_eq!(c.thor_pets_chip, 0);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(old.thor_pets_tab && old.thor_pets_tap);
+        let fresh = serde_json::to_string(&Config::default()).unwrap();
+        assert!(!fresh.contains("thor_pets_tap"), "the default is not written");
+        let off: Config = serde_json::from_str(r#"{"thor_pets_tap": false}"#).unwrap();
+        assert!(!off.thor_pets_tap);
+        let saved = serde_json::to_string(&off).unwrap();
+        assert!(saved.contains("\"thor_pets_tap\":false"));
+        let back: Config = serde_json::from_str(&saved).unwrap();
+        assert!(!back.thor_pets_tap);
+        let on: Config = serde_json::from_str(r#"{"thor_pets_tap": true}"#).unwrap();
+        assert!(on.thor_pets_tap);
     }
 
     /// The Bestiary tab is on unless the setting says off, including a config saved before the field existed.

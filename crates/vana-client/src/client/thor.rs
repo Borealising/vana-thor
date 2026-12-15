@@ -338,6 +338,12 @@ pub(super) fn after_frame(
         if g.model.flush_camp(Some(w), now) {
             g.hot_until = Some(now + Duration::from_millis(400));
         }
+        // Before the pump, so turning the Pets tab off ends the queue on this frame instead of sending once more.
+        g.model.note_job_tabs(cfg, Some(w));
+        // Before the idle skip, so a queued Apply still meets the one-second gate and the five-second echo.
+        if g.model.tick_pup(w.as_mut(), now) {
+            g.hot_until = Some(now + Duration::from_millis(400));
+        }
     }
     // A camp or GM reply has to wake an idle panel. The hash below includes it, so this is the only redraw.
     if g.model.pull_inbox() {
@@ -826,6 +832,13 @@ fn state_hash(
                 h = mix(h, tp as u64);
             }
             h
+        }
+        super::thor_logic::PETS_TAB => {
+            // Pet sync, the automaton block, buffs and known abilities. A running recast mixes the
+            // unix second only on this tab, the same way the crossbar's countdown does.
+            // The loadout queue is mixed here only, so another tab does not repaint on each step.
+            let h = mix(h, super::thor_pets::wake_hash(true, &super::thor_pets::wake_of(w)));
+            mix(h, model.pup_bits())
         }
         super::thor_logic::TIME_TAB => {
             // Countdown text, once a real second, and only on this tab. Other tabs leave it out.

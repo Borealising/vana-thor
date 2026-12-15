@@ -17,6 +17,8 @@ const PIN_FULL: &str = "16 pins: unpin one first";
 const WHITE: [u8; 4] = [0x80, 0x80, 0x80, 0x80];
 const YELLOW: [u8; 4] = [0x30, 0x78, 0x80, 0x80];
 const GREY: [u8; 4] = [0x60, 0x60, 0x60, 0x80];
+/// A saved part this character does not own. BGRA, so the red byte is the high one.
+const RED: [u8; 4] = [0x30, 0x30, 0xc0, 0x80];
 /// Job-menu gold and support blue (0x80e09620 / 0x804070a0), as companion [B, G, R, A].
 const JOB_MAIN: [u8; 4] = [0x20, 0x96, 0xe0, 0x80];
 const JOB_SUB: [u8; 4] = [0xa0, 0x70, 0x40, 0x80];
@@ -301,6 +303,10 @@ enum Kind {
     CrossRow(u16),
     /// The live overlay's card. A tap here does not reach the control underneath.
     CrossCover,
+    /// Commands or Job on the short Pets page.
+    JobChip(u8),
+    /// One Pets row. The index is into `pet_rows`.
+    JobRow(u16),
 }
 
 /// One row of the crossbar picker. Built when a category opens, then drawn as-is.
@@ -410,6 +416,29 @@ struct ZoneKind {
 struct BeastPick {
     zone: u16,
     name: String,
+}
+
+/// The loadout an ask or the rename pad is about. A list index would point at a different row after a delete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PupWho {
+    name: String,
+    slots: [u8; 14],
+}
+
+fn fold_pup_who(h: u64, who: Option<&PupWho>) -> u64 {
+    let fold = |h: u64, v: u64| h.wrapping_mul(0x100000001b3).wrapping_add(v);
+    let Some(who) = who else {
+        return fold(h, 0xff);
+    };
+    let mut name = 1u64;
+    for b in who.name.bytes() {
+        name = name.wrapping_mul(131).wrapping_add(b as u64);
+    }
+    let mut slots = 0u64;
+    for b in who.slots {
+        slots = slots.wrapping_mul(131).wrapping_add(b as u64);
+    }
+    fold(fold(h, name), slots)
 }
 
 pub struct Model {
@@ -929,8 +958,8 @@ pub struct Model {
     spot_slots: Vec<String>,
     /// The Camps page drew its lsb-bots note on a row of its own (no room beside the level band).
     camp_note_row: bool,
-    /// Saved pins, at most five. `nav_n` is how many of `nav_pins` count.
-    nav_pins: [u8; 5],
+    /// Saved pins. The bar draws five. Extra slots keep a hidden job pin. `nav_n` is how many count.
+    nav_pins: [u8; super::thor_logic::NAV_PIN_SAVED],
     nav_n: u8,
     nav_shrunk: bool,
     /// The More sheet is covering the page.
@@ -959,6 +988,49 @@ pub struct Model {
     /// Keys handed to the game. A pin rename must not bump this.
     #[cfg(test)]
     keys_sent: u32,
+    /// Commands that passed the tap gate. `World` has no test constructor, so this is the send.
+    #[cfg(test)]
+    pet_sent: Vec<String>,
+    /// Config `thor_pets_tab` and SMN, BST or PUP on main or sub.
+    pets_on: bool,
+    /// Blue Magic is registered. The page is not drawn yet, so this stays false.
+    blue_on: bool,
+    /// Fishing is registered. The page is not drawn yet, so this stays false.
+    fishing_on: bool,
+    /// Config `thor_pets_tap`. On by default. Off, a row is view only.
+    pets_tap: bool,
+    /// 0 commands, 1 job. The short page's chip.
+    pets_chip: u8,
+    pets_chip_tapped: bool,
+    /// The rows last drawn, in hit order. A tap reads this list.
+    pet_rows: Vec<super::thor_pets::Line>,
+    /// Command and job rows in that paint. The pad's focus list uses the same counts.
+    pet_cmd_n: usize,
+    pet_job_n: usize,
+    /// This character's automaton loadouts. Disk stays in the tick, and tests never write it.
+    pup_book: super::thor_pets::Book,
+    /// The Apply the player started. Opening the list does not set this.
+    pup_apply: Option<super::thor_pets::Apply>,
+    /// Loadout whose missing parts the player has not answered yet. Name and the 14 slot bytes.
+    pup_ask: Option<PupWho>,
+    pup_pick: Option<u8>,
+    /// The loadout the rename pad was opened on. The typed name is `pup_draft`.
+    pup_rename: Option<PupWho>,
+    /// The rename pad. While it is set, the job list is that pad.
+    pup_draft: Option<String>,
+    /// A loadout action already used this paint. The next paint clears it.
+    pup_spent: bool,
+    pup_shift: bool,
+    pup_note: String,
+    /// Cancel, read by the next tick if a step was already in flight.
+    pup_cancel: bool,
+    /// Last zone, zone-in counter, Mog House flag and job the tick saw. The first value is not a change.
+    pup_zone: Option<u16>,
+    pup_gen: Option<u64>,
+    pup_house: Option<bool>,
+    pup_job: Option<(u8, u8)>,
+    /// The next Pets paint scrolls the job list to the ask, the queue, or the rename pad.
+    pup_reveal: bool,
     /// The zone a "this zone" habitat reset chose.
     #[cfg(test)]
     reset_zone: Option<u16>,
@@ -1013,9 +1085,121 @@ struct PoolRowHit {
     pass: [f32; 4],
 }
 
+/// What the loadout queue reads. Tests fill a small stand-in. `World` has no test constructor.
+pub(super) trait PupSrc {
+    fn zone(&self) -> u16;
+    fn zone_gen(&self) -> u64;
+    fn zoning(&self) -> bool;
+    fn in_house(&self) -> bool;
+    fn jobs(&self) -> (u8, u8);
+    fn playonline_locked(&self) -> bool;
+    fn char_name(&self) -> &str;
+    fn world_name(&self) -> &str;
+    fn side(&self) -> Option<usize>;
+    fn slots(&self, side: usize) -> Option<[u8; 14]>;
+    fn activated(&self, side: usize) -> bool;
+    fn bonus(&self, side: usize) -> i32;
+    fn owned(&self, side: usize, slot: usize, byte: u8) -> bool;
+    fn rec(&self, id: u16) -> Option<(u16, u32)>;
+    fn item_name(&self, id: u16) -> String;
+    fn refusal_line(&self) -> String;
+    fn throttle_ready(&self) -> bool;
+    fn sent_at(&self) -> Option<std::time::Instant>;
+    fn remove_all(&mut self, side: usize);
+    fn set_slot(&mut self, slot: usize, item: u16) -> Result<(), &'static str>;
+    fn refuse_out(&mut self);
+}
+
+impl PupSrc for super::World {
+    fn zone(&self) -> u16 {
+        self.pos_zone
+    }
+
+    fn zone_gen(&self) -> u64 {
+        self.zone_user_gen
+    }
+
+    fn zoning(&self) -> bool {
+        self.zoning_since.is_some()
+    }
+
+    fn in_house(&self) -> bool {
+        self.myroom.is_some()
+    }
+
+    fn jobs(&self) -> (u8, u8) {
+        self.stats.as_ref().map(|s| (s.main.0, s.sub.0)).unwrap_or((0, 0))
+    }
+
+    fn playonline_locked(&self) -> bool {
+        super::World::retail_locked(self)
+    }
+
+    fn char_name(&self) -> &str {
+        &self.name
+    }
+
+    fn world_name(&self) -> &str {
+        &self.world_name
+    }
+
+    fn side(&self) -> Option<usize> {
+        super::pupset::side(self)
+    }
+
+    fn slots(&self, side: usize) -> Option<[u8; 14]> {
+        super::pupset::read_slots(self, side)
+    }
+
+    fn activated(&self, side: usize) -> bool {
+        super::pupset::activated(self, side)
+    }
+
+    fn bonus(&self, side: usize) -> i32 {
+        super::pupset::capacity_bonus(self, side)
+    }
+
+    fn owned(&self, side: usize, slot: usize, byte: u8) -> bool {
+        super::pupset::part_owned(self, side, slot, byte)
+    }
+
+    fn rec(&self, id: u16) -> Option<(u16, u32)> {
+        super::pupset::rec(self, id)
+    }
+
+    fn item_name(&self, id: u16) -> String {
+        super::pupset::item_name(self, id)
+    }
+
+    fn refusal_line(&self) -> String {
+        super::pupset::refusal_line(self)
+    }
+
+    fn throttle_ready(&self) -> bool {
+        !self.ext_job_sent.is_some_and(|t| t.elapsed() < super::bluset::THROTTLE)
+    }
+
+    fn sent_at(&self) -> Option<std::time::Instant> {
+        self.ext_job_sent
+    }
+
+    fn remove_all(&mut self, side: usize) {
+        let _ = super::pupset::remove_all_side(self, side);
+    }
+
+    fn set_slot(&mut self, slot: usize, item: u16) -> Result<(), &'static str> {
+        super::pupset::set_slot(self, slot, item)
+    }
+
+    fn refuse_out(&mut self) {
+        super::pupset::refuse_out(self);
+    }
+}
+
 impl Drop for Model {
     fn drop(&mut self) {
         self.save_habitats();
+        self.flush_pup_now();
     }
 }
 
@@ -1369,7 +1553,7 @@ impl Model {
             refresh_wait: None,
             spot_slots: Vec::new(),
             camp_note_row: false,
-            nav_pins: super::thor_logic::DEFAULT_NAV_PINS,
+            nav_pins: super::thor_logic::pin_slots(&super::thor_logic::DEFAULT_NAV_PINS),
             nav_n: 5,
             nav_shrunk: false,
             nav_sheet: false,
@@ -1381,10 +1565,36 @@ impl Model {
             cancel_eaten: false,
             touch_closed: None,
             edge_hold: false,
+            pets_on: false,
+            blue_on: false,
+            fishing_on: false,
+            pets_tap: true,
+            pets_chip: 0,
+            pets_chip_tapped: false,
+            pet_rows: Vec::new(),
+            pet_cmd_n: 0,
+            pet_job_n: 0,
+            pup_book: super::thor_pets::Book::blank(),
+            pup_apply: None,
+            pup_ask: None,
+            pup_pick: None,
+            pup_rename: None,
+            pup_draft: None,
+            pup_spent: false,
+            pup_shift: false,
+            pup_note: String::new(),
+            pup_cancel: false,
+            pup_zone: None,
+            pup_gen: None,
+            pup_house: None,
+            pup_job: None,
+            pup_reveal: false,
             #[cfg(test)]
             reclaim_n: 0,
             #[cfg(test)]
             keys_sent: 0,
+            #[cfg(test)]
+            pet_sent: Vec::new(),
             #[cfg(test)]
             reset_zone: None,
         }
@@ -1470,6 +1680,8 @@ impl Model {
         h = fold(h, self.rules.pass_rest as u64);
         h = fold(h, self.server_menu as u64);
         h = fold(h, self.gm_tab as u64);
+        h = fold(h, self.pets_on as u64);
+        h = fold(h, self.pets_chip as u64);
         h = fold(h, self.ime_tell_to.as_ref().map_or(0, |n| n.len() + 1) as u64);
         // Covered is its own bit. `target_bits` stays on the mob, so opening the chat line still repaints.
         h = fold(h, u64::from(self.target_show && !self.target_hide));
@@ -1727,6 +1939,8 @@ impl Model {
         self.note_progress_tab(cfg.thor_progress_tab);
         self.note_treasure_tab(cfg.thor_treasure_tab);
         self.note_bestiary_tab(cfg.thor_bestiary_tab);
+        self.pets_tap = cfg.thor_pets_tap;
+        self.note_job_tabs(cfg, w.as_deref());
         self.chat.set_battle_in_all(cfg.thor_battle_in_all);
         self.note_loot(cfg, w.as_deref());
         self.take_loot(cfg, w.as_deref_mut());
@@ -1780,6 +1994,7 @@ impl Model {
         self.persist_habitats(cfg);
         self.persist_guide(cfg);
         self.persist_time_group(cfg);
+        self.persist_pets_chip(cfg);
         self.persist_warp_group(cfg);
         self.note_cross(cfg, w.as_deref_mut(), now);
         self.take_cross(cfg, w.as_deref_mut());
@@ -1790,6 +2005,20 @@ impl Model {
         self.note_loot_card(cfg.thor_loot_bubbles, w.as_deref());
         self.note_target(cfg.thor_target_card, w.as_deref(), now);
         held
+    }
+
+    /// Writes the Pets chip (Commands or Job). Tests skip the file so they cannot replace the player's config.
+    fn persist_pets_chip(&mut self, cfg: &mut crate::config::Config) {
+        if !std::mem::take(&mut self.pets_chip_tapped) {
+            return;
+        }
+        cfg.thor_pets_chip = self.pets_chip;
+        if cfg!(test) {
+            return;
+        }
+        if let Err(e) = cfg.save() {
+            log::warn!("thor: saving the pets chip: {e:#}");
+        }
     }
 
     /// Writes a tapped Warps group. Tests skip the file so they cannot replace the player's config.
@@ -2607,6 +2836,15 @@ impl Model {
             }
             return false;
         }
+        if let Some(Kind::JobRow(i)) = self.press
+            && self.pet_rows.get(i as usize).is_some_and(|line| line.hold)
+            && held >= std::time::Duration::from_millis(thor_logic::CHIP_HOLD_MS)
+        {
+            // A two-hour runs once, on the hold. The lift then sees long_sent and does not send it again.
+            self.pet_run(w, i, true);
+            self.long_sent = true;
+            return false;
+        }
         if !self.long_sent && matches!(self.press, Some(Kind::Back)) {
             let gap =
                 self.back_at.is_none_or(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(70));
@@ -2781,6 +3019,12 @@ impl Model {
         if self.help.is_some() || self.gear.is_some() {
             self.help = None;
             self.gear = None;
+            return false;
+        }
+        if self.pup_ask.is_some() || self.pup_draft.is_some() {
+            self.pup_ask = None;
+            self.close_pup_pad();
+            self.hits_stale = true;
             return false;
         }
         if self.beast_card.is_some() {
@@ -3040,6 +3284,7 @@ impl Model {
                     | super::thor_logic::TREASURE_TAB
                     | super::thor_logic::BESTIARY_TAB
                     | super::thor_logic::CROSSBAR_TAB
+                    | super::thor_logic::PETS_TAB
             ) && matches!(
                 self.press,
                 None | Some(
@@ -3051,6 +3296,8 @@ impl Model {
                         | Kind::CrossRow(_)
                         | Kind::CrossBar(_)
                         | Kind::BeastRow(_)
+                        | Kind::JobRow(_)
+                        | Kind::JobChip(_)
                 )
             ) {
                 // GM and Camps scroll in pixels. A drag that starts on a row bubble scrolls the pool.
@@ -3207,7 +3454,8 @@ impl Model {
             | super::thor_logic::TIME_TAB
             | super::thor_logic::PROGRESS_TAB
             | super::thor_logic::TREASURE_TAB
-            | super::thor_logic::CROSSBAR_TAB => self.scroll = (self.scroll + dy).clamp(0.0, self.page_max),
+            | super::thor_logic::CROSSBAR_TAB
+            | super::thor_logic::PETS_TAB => self.scroll = (self.scroll + dy).clamp(0.0, self.page_max),
             super::thor_logic::BESTIARY_TAB => {
                 if self.beast_card.is_some() {
                     self.beast_scroll = (self.beast_scroll + dy).clamp(0.0, self.beast_max);
@@ -3481,7 +3729,7 @@ impl Model {
         thor_logic::BackLayers {
             menu: self.server_menu,
             sheet: self.nav_sheet,
-            card: self.help.is_some() || self.gear.is_some(),
+            card: self.help.is_some() || self.gear.is_some() || self.pup_draft.is_some() || self.pup_ask.is_some(),
             beast: self.beast_card.is_some(),
             picker: self.picker_open() || matches!(self.ask, Some(super::thor_page::Ask::ZoneForMob)),
             pins: self.pins_open,
@@ -3505,6 +3753,8 @@ impl Model {
             thor_logic::BackLayer::Card => {
                 self.help = None;
                 self.gear = None;
+                self.close_pup_pad();
+                self.pup_ask = None;
             }
             thor_logic::BackLayer::Beast => self.close_beast_card(),
             thor_logic::BackLayer::Picker => self.picker_back(),
@@ -3597,8 +3847,7 @@ impl Model {
     /// Chat and Treasure draw a footer under the strip. The page stays tall enough for that
     /// footer; the list and the log stop at the strip's top instead of shrinking the whole page.
     fn strip_lifts_footer(&self) -> bool {
-        self.tab == super::thor_logic::CHAT_TAB
-            || (self.tab == super::thor_logic::TREASURE_TAB && !self.rules_open)
+        self.tab == super::thor_logic::CHAT_TAB || (self.tab == super::thor_logic::TREASURE_TAB && !self.rules_open)
     }
 
     /// The strip when it is actually drawn. Hidden covers and a page too short for one row are out.
@@ -3615,6 +3864,7 @@ impl Model {
         let layout = Self::panel(layout);
         let bar = self.current_nav(&layout);
         // Counting the footer again would float it above the strip and leave a blank band below.
+        // Pets has no footer, so its list still stops at the strip.
         let extra = if self.strip_lifts_footer() { 0.0 } else { self.target_extra(&layout) };
         thor_logic::page_for(&layout, self.tab, bar.occlude + self.loot_extra(&layout) + extra)
     }
@@ -3890,6 +4140,15 @@ impl Model {
         if t == super::thor_logic::BESTIARY_TAB && !self.bestiary_tab {
             return;
         }
+        if t == super::thor_logic::PETS_TAB && !self.pets_on {
+            return;
+        }
+        if t == super::thor_logic::BLUE_TAB && !self.blue_on {
+            return;
+        }
+        if t == super::thor_logic::FISHING_TAB && !self.fishing_on {
+            return;
+        }
         self.hits_stale = true;
         // The lift must not run the control from the page we left. Treasure can open under a finger.
         self.press = None;
@@ -3909,6 +4168,12 @@ impl Model {
             self.pool_rows.clear();
             self.row_paint = [None; 10];
         }
+        // A tap in the same batch as the tab change must not run the Pets row from the last paint.
+        if self.tab == super::thor_logic::PETS_TAB && t != super::thor_logic::PETS_TAB {
+            self.pet_rows.clear();
+            self.pet_cmd_n = 0;
+            self.pet_job_n = 0;
+        }
         self.tab = t;
         self.rules_open = false;
         self.cross_edit = 0;
@@ -3922,6 +4187,8 @@ impl Model {
         self.nav_sheet = false;
         self.help = None;
         self.gear = None;
+        self.pup_ask = None;
+        self.close_pup_pad();
         self.beast_card = None;
         self.beast_scroll = 0.0;
         self.beast_from = None;
@@ -4412,6 +4679,18 @@ impl Model {
             Kind::CrossBar(i) => self.cross_bar(w.as_deref_mut(), i),
             Kind::CrossRow(i) => self.cross_pick(w.as_deref_mut(), i),
             Kind::CrossCover => {}
+            Kind::JobChip(i) => {
+                if self.pets_chip != i {
+                    self.pets_chip = i;
+                    self.pets_chip_tapped = true;
+                    self.scroll = 0.0;
+                    self.hits_stale = true;
+                    self.pet_rows.clear();
+                    self.pet_cmd_n = 0;
+                    self.pet_job_n = 0;
+                }
+            }
+            Kind::JobRow(i) => self.pet_run(w, i, false),
             Kind::TimeGroup(id) => {
                 let id = super::thor_time::normalize_group(id);
                 if self.time_group != id {
@@ -5219,6 +5498,17 @@ impl Model {
             super::thor_logic::TREASURE_TAB => self.treasure_page(gu, w, page),
             super::thor_logic::BESTIARY_TAB => self.bestiary_page(gu, w, page),
             super::thor_logic::CROSSBAR_TAB => self.cross_page(gu, w, page),
+            super::thor_logic::PETS_TAB => self.pets_page(gu, w, page),
+            super::thor_logic::BLUE_TAB | super::thor_logic::FISHING_TAB => {
+                let body = page.body;
+                gu.companion_text(
+                    "Coming in a later build",
+                    body[0] + body[2] / 2.0,
+                    body[1] + layout.target,
+                    1,
+                    WHITE,
+                );
+            }
             _ => {
                 let body = page.body;
                 gu.companion_text("coming soon", body[0] + body[2] / 2.0, body[1] + layout.target, 1, WHITE);
@@ -5336,6 +5626,13 @@ impl Model {
             prompt: if self.server_menu { self.gm_menu_n } else { 0 },
             prompt_scroll: self.gm_menu_scroll,
             nav_pins: self.nav_pins,
+            pets_tab: self.pets_on,
+            blue_tab: self.blue_on,
+            fishing_tab: self.fishing_on,
+            pets_chip: self.pets_chip,
+            job_chips: 0,
+            job_cmd: self.pet_cmd_n,
+            job_rows: self.pet_job_n,
             nav_n: self.nav_n,
             nav_shrunk: self.nav_shrunk,
             nav_sheet: self.nav_sheet,
@@ -5372,6 +5669,9 @@ impl Model {
             progress: self.progress_tab,
             treasure: self.treasure_tab,
             bestiary: self.bestiary_tab,
+            pets: self.pets_on,
+            blue: self.blue_on,
+            fishing: self.fishing_on,
         }
     }
 
@@ -5429,6 +5729,47 @@ impl Model {
             self.beast_card = None;
             self.beast_scroll = 0.0;
             self.beast_from = None;
+        }
+    }
+
+    /// Pets appears on SMN, BST and PUP. Blue and Fishing stay out until those pages are drawn.
+    /// Leaving a job, or turning the setting off, returns to the map the way the other tabs do.
+    pub(super) fn note_job_tabs(&mut self, cfg: &crate::config::Config, w: Option<&super::World>) {
+        let (main, sub) = w.and_then(|w| w.stats.as_ref()).map(|s| (s.main.0, s.sub.0)).unwrap_or((0, 0));
+        self.note_pet_jobs(cfg, main, sub);
+    }
+
+    fn note_pet_jobs(&mut self, cfg: &crate::config::Config, main: u8, sub: u8) {
+        if !self.pets_chip_tapped {
+            self.pets_chip = super::thor_pets::chip_id(cfg.thor_pets_chip);
+        }
+        let pets = cfg.thor_pets_tab && super::thor_pets::pet_job(main, sub);
+        // Blue and Fishing are saved here. Their pages are not drawn yet, so the tabs stay hidden.
+        let _blue = cfg.thor_blue_tab && super::thor_pets::blue_job(main, sub);
+        let _fish = cfg.thor_fishing_tab && super::thor_pets::fishing_applies();
+        if self.pets_on == pets && !self.blue_on && !self.fishing_on {
+            return;
+        }
+        let left = self.tab == super::thor_logic::PETS_TAB && !pets
+            || self.tab == super::thor_logic::BLUE_TAB
+            || self.tab == super::thor_logic::FISHING_TAB;
+        self.pets_on = pets;
+        self.blue_on = false;
+        self.fishing_on = false;
+        self.hits_stale = true;
+        // The ask and the rename pad go with the panel. The queue stays until the tick, so a job
+        // change can still say why it stopped, and that tick sends nothing once the panel is off.
+        if !pets {
+            self.pup_ask = None;
+            self.close_pup_pad();
+        }
+        if left {
+            self.tab = 0;
+            self.scroll = 0.0;
+            self.press = None;
+            self.pet_rows.clear();
+            self.pet_cmd_n = 0;
+            self.pet_job_n = 0;
         }
     }
 
@@ -5753,7 +6094,8 @@ impl Model {
 
     /// Fixed controls the strip must sit above: Chat's Find and Reply, and Treasure's lot row.
     /// Measured on the page before the strip's own inset. The crossbar picker hides the strip,
-    /// so it does not reserve a band here.
+    /// so it does not reserve a band here. Pets passes the header, the chips and two rows as
+    /// the band the strip sits under.
     fn page_clearance(&self, layout: &thor_logic::ScreenLayout) -> (Option<[f32; 4]>, Option<[f32; 4]>) {
         if self.tab == super::thor_logic::CHAT_TAB {
             return self.chat_clearance(layout);
@@ -5762,6 +6104,15 @@ impl Model {
             let page = self.page_under(layout);
             let chrome = super::thor_loot::pool_chrome(page.body, page.target, page.gap);
             return (Some(chrome.band()), None);
+        }
+        if self.tab == super::thor_logic::PETS_TAB {
+            // Header, chips and two rows stay above the strip. The strip shrinks or hides to keep them.
+            let page = self.page_under(layout);
+            let top = super::thor_pets::list_top(page.body, page.target, page.gap, page.size);
+            let rows = 2.0 * page.target + page.gap;
+            let bottom = top + rows;
+            let h = (bottom - page.body[1]).max(1.0);
+            return (None, Some([page.body[0], page.body[1], page.body[2], h]));
         }
         (None, None)
     }
@@ -6930,6 +7281,618 @@ impl Model {
         gu.sprite_scaled(lib, idx, x, y, s, s, 0x8080_8080);
     }
 
+    fn pets_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        let mut page = w.map(super::thor_pets::snapshot).unwrap_or_else(super::thor_pets::Page::empty);
+        if let Some(world) = w {
+            let (main, sub) = world.stats.as_ref().map(|s| (s.main.0, s.sub.0)).unwrap_or((0, 0));
+            if super::thor_pets::is_pup(main, sub) {
+                let extra = super::thor_pets::panel_lines(&self.pup_panel(world));
+                if !extra.is_empty() {
+                    let mut job = extra;
+                    job.append(&mut page.job);
+                    page.job = job;
+                }
+            }
+        }
+        if self.pup_reveal {
+            self.pup_reveal = false;
+            let step = layout.target + layout.gap;
+            self.scroll = match super::thor_pets::page_mode(layout.size) {
+                super::thor_pets::PageMode::Column if !page.commands.is_empty() => page.commands.len() as f32 * step,
+                _ => 0.0,
+            };
+        }
+        let geom = super::thor_pets::layout(
+            layout.body,
+            layout.target,
+            layout.gap,
+            layout.size,
+            page.commands.len(),
+            page.job.len(),
+            self.pets_chip,
+            self.scroll,
+            self.nav_clear,
+        );
+        self.pet_cmd_n = page.commands.len();
+        self.pet_job_n = page.job.len();
+        // `layout` already shortened the list by `nav_clear`. Adding it again over-scrolls into empty space.
+        self.page_max = (geom.content_h - geom.list[3]).max(0.0);
+        let scroll = self.scroll.clamp(0.0, self.page_max);
+        let geom = if (scroll - self.scroll).abs() > 0.5 {
+            self.scroll = scroll;
+            super::thor_pets::layout(
+                layout.body,
+                layout.target,
+                layout.gap,
+                layout.size,
+                page.commands.len(),
+                page.job.len(),
+                self.pets_chip,
+                self.scroll,
+                self.nav_clear,
+            )
+        } else {
+            self.scroll = scroll;
+            geom
+        };
+        self.pet_rows = super::thor_pets::visible_lines(&page, geom.mode, self.pets_chip);
+        // The rows just stored are the paint the next taps read. A loadout action from the previous paint is finished.
+        self.pup_painted();
+        gu.companion_text(
+            &fit_label(gu, &page.header, geom.header[2] - 8.0),
+            geom.header[0] + 4.0,
+            geom.header[1],
+            0,
+            WHITE,
+        );
+        if geom.detail[3] > 1.0 && !page.detail.is_empty() {
+            gu.companion_text(
+                &fit_label(gu, &page.detail, geom.detail[2] - 8.0),
+                geom.detail[0] + 4.0,
+                geom.detail[1],
+                0,
+                GREY,
+            );
+        }
+        if let (Some(hpp), Some(mpp)) = (page.hpp, page.mpp)
+            && geom.detail[3] > 1.0
+        {
+            let y = geom.header[1] + geom.header[3] - 6.0;
+            let w = (geom.header[2] * 0.22).min(80.0);
+            self.pet_bar(gu, geom.header[0] + 4.0, y, w, hpp as f32 / 100.0, [0.25, 0.75, 0.30, 1.0]);
+            self.pet_bar(gu, geom.header[0] + 8.0 + w, y, w, mpp as f32 / 100.0, [0.30, 0.45, 0.85, 1.0]);
+        }
+        for (i, r) in geom.chips.iter().enumerate().take(geom.chip_n as usize) {
+            let label = if i == 0 { "Commands" } else { "Job" };
+            let ink = if i as u8 == self.pets_chip { YELLOW } else { WHITE };
+            self.hits.push((*r, Kind::JobChip(i as u8)));
+            gu.companion_text(label, r[0] + r[2] * 0.5, r[1] + 2.0, 1, ink);
+        }
+        // Empty list space, including the gap between rows, still takes the wheel.
+        self.hits.push((geom.list, Kind::List));
+        gu.parts().0.set_clip(Some(geom.list));
+        for placed in geom.commands.iter().chain(geom.job.iter()) {
+            let Some(line) = self.pet_rows.get(placed.index) else { continue };
+            let ink = if line.red {
+                RED
+            } else if line.dim {
+                GREY
+            } else {
+                WHITE
+            };
+            let label = fit_label(gu, &line.text, placed.rect[2] - 8.0);
+            gu.companion_text(&label, placed.rect[0] + 4.0, placed.text_y, 0, ink);
+            if let Some(id) = u16::try_from(placed.index).ok() {
+                self.hits.push((placed.rect, Kind::JobRow(id)));
+            }
+        }
+        gu.parts().0.set_clip(None);
+    }
+
+    fn pet_bar(&self, gu: &mut GameUi, x: f32, y: f32, w: f32, fill: f32, color: [f32; 4]) {
+        gu.rect(x, y, w, 4.0, [0.15, 0.15, 0.18, 1.0]);
+        gu.rect(x, y, w * fill.clamp(0.0, 1.0), 4.0, color);
+    }
+
+    /// One command, the same path an emote uses. A dimmed row and a two-hour that was only tapped do nothing.
+    /// A pad confirm is a tap, so it does not run a two-hour. Apply follows `thor_pets_tap`. Saving, renaming,
+    /// deleting and viewing a loadout do not.
+    fn pet_run(&mut self, w: Option<&mut super::World>, i: u16, held: bool) {
+        if self.tab != super::thor_logic::PETS_TAB {
+            return;
+        }
+        let Some(line) = self.pet_rows.get(i as usize).cloned() else { return };
+        if line.act != super::thor_pets::Act::None {
+            let Some(world) = w else { return };
+            self.pup_act(world, &line);
+            return;
+        }
+        if line.command.is_empty() || !super::thor_pets::tap_runs(self.pets_tap, held, line.dim, line.timer) {
+            return;
+        }
+        #[cfg(test)]
+        self.pet_sent.push(line.command.clone());
+        if let Some(world) = w {
+            self.run_emote(world, &line.command);
+        }
+    }
+
+    /// The loadout block, from the book and the automaton the world has now. Drawing it sends nothing.
+    fn pup_panel(&self, w: &impl PupSrc) -> super::thor_pets::Panel {
+        let side = w.side();
+        let slots = side.and_then(|s| w.slots(s));
+        let activated = side.is_some_and(|s| w.activated(s));
+        let retail = w.playonline_locked();
+        let tap_off = !self.pets_tap && self.pup_apply.is_none();
+        let refusal = if tap_off {
+            super::thor_pets::TAP_HINT.to_string()
+        } else if retail {
+            super::thor_pets::Stop::Retail.text().to_string()
+        } else if activated {
+            w.refusal_line()
+        } else {
+            String::new()
+        };
+        let loadouts = self
+            .pup_book
+            .rows
+            .iter()
+            .map(|row| {
+                let parts = (0..14)
+                    .filter_map(|slot| {
+                        let byte = row.slots[slot];
+                        if byte == 0 {
+                            return None;
+                        }
+                        let missing = side.is_none_or(|s| !w.owned(s, slot, byte));
+                        Some(super::thor_pets::PartLine { text: self.part_label(w, slot, byte), missing })
+                    })
+                    .collect();
+                super::thor_pets::LoadoutView { name: row.name.clone(), parts }
+            })
+            .collect();
+        let ask = self
+            .pup_ask
+            .as_ref()
+            .map(|who| {
+                let names = super::thor_pets::missing_parts(
+                    who.slots,
+                    |slot, byte| side.is_some_and(|s| w.owned(s, slot, byte)),
+                    |slot, byte| self.part_label(w, slot, byte),
+                );
+                if names.is_empty() { String::new() } else { super::thor_pets::ask_line(&names) }
+            })
+            .unwrap_or_default();
+        super::thor_pets::Panel {
+            loadouts,
+            applying: self.pup_apply.as_ref().map(|a| a.progress()),
+            ask,
+            draft: self.pup_draft.clone(),
+            shift: self.pup_shift,
+            refusal,
+            dim_apply: tap_off || retail || activated || slots.is_none(),
+            note: self.pup_note.clone(),
+            picked: self.pup_pick,
+            full: self.pup_book.rows.len() >= super::thor_pets::LOADOUT_CAP,
+        }
+    }
+
+    fn part_label(&self, w: &impl PupSrc, slot: usize, byte: u8) -> String {
+        super::pupset::slot_item(slot, byte)
+            .map(|id| w.item_name(id))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("part {byte}"))
+    }
+
+    /// Folded into the Pets frame hash only. Another tab does not repaint when a step advances.
+    pub(super) fn pup_bits(&self) -> u64 {
+        let fold = |h: u64, v: u64| h.wrapping_mul(0x100000001b3).wrapping_add(v);
+        let mut h = self.pup_book.rows.len() as u64;
+        h = fold(h, self.pup_pick.unwrap_or(0xff) as u64);
+        h = fold_pup_who(h, self.pup_ask.as_ref());
+        h = fold_pup_who(h, self.pup_rename.as_ref());
+        h = fold(h, self.pup_apply.as_ref().map(|a| a.progress().0 as u64).unwrap_or(0));
+        h = fold(h, self.pup_apply.as_ref().map(|a| a.progress().1 as u64).unwrap_or(0));
+        h = fold(h, self.pup_shift as u64);
+        h = fold(h, (self.pup_book.bad || self.pup_book.hold) as u64);
+        if let Some(draft) = &self.pup_draft {
+            let mut d = 1u64;
+            for b in draft.bytes().take(64) {
+                d = d.wrapping_mul(131).wrapping_add(b as u64);
+            }
+            h = fold(h, d);
+        }
+        let mut note = 0u64;
+        for b in self.pup_note.bytes().take(80) {
+            note = note.wrapping_mul(131).wrapping_add(b as u64);
+        }
+        h = fold(h, note);
+        for row in self.pup_book.rows.iter().take(super::thor_pets::LOADOUT_CAP) {
+            let mut name = 0u64;
+            for b in row.name.bytes() {
+                name = name.wrapping_mul(131).wrapping_add(b as u64);
+            }
+            h = fold(h, name);
+            for b in row.slots {
+                h = fold(h, b as u64);
+            }
+        }
+        h
+    }
+
+    /// One look at the queue, before the companion decides to skip an idle frame.
+    /// A zone or job change is not a Cancel: the gate names it. A Mog House keeps `pos_zone`.
+    pub(super) fn tick_pup(&mut self, w: &mut impl PupSrc, now: std::time::Instant) -> bool {
+        let mut wake = self.ensure_pup(w, now);
+        let (main, sub) = w.jobs();
+        let house = w.in_house();
+        let entered = w.zone_gen();
+        let zoned = w.zoning()
+            || self.pup_zone.is_some_and(|z| z != w.zone())
+            || self.pup_gen.is_some_and(|g| g != entered)
+            || self.pup_house.is_some_and(|h| h != house);
+        let jobbed = self.pup_job.is_some_and(|j| j != (main, sub));
+        if zoned || jobbed {
+            self.pup_ask = None;
+            self.close_pup_pad();
+            wake = true;
+        }
+        if w.zone() != 0 {
+            self.pup_zone = Some(w.zone());
+        }
+        self.pup_gen = Some(entered);
+        self.pup_house = Some(house);
+        self.pup_job = Some((main, sub));
+        if self.pup_apply.is_some() {
+            wake |= self.pump_pup(w, now);
+        } else {
+            self.pup_cancel = false;
+        }
+        wake
+    }
+
+    fn ensure_pup(&mut self, w: &impl PupSrc, now: std::time::Instant) -> bool {
+        if cfg!(test) || w.char_name().is_empty() {
+            return false;
+        }
+        let who = super::thor_pets::character_key(w.world_name(), w.char_name());
+        if self.pup_book.who == who {
+            if self.pup_book.dirty {
+                let path = self.pup_book.path.clone();
+                super::thor_pets::flush(&mut self.pup_book, &path, now, false);
+            }
+            return false;
+        }
+        if self.pup_book.dirty && !self.pup_book.path.as_os_str().is_empty() {
+            let path = self.pup_book.path.clone();
+            super::thor_pets::flush(&mut self.pup_book, &path, now, true);
+        }
+        let path = super::thor_pets::record_path(w.world_name(), w.char_name());
+        let mut loaded = super::thor_pets::load_at(&path);
+        loaded.who = who;
+        loaded.path = path;
+        if loaded.hold {
+            self.pup_note = "The old loadout file could not be read, so it was left in place.".into();
+        } else if loaded.bad {
+            self.pup_note = "The old loadout file could not be read and was kept aside.".into();
+        } else {
+            self.pup_note.clear();
+        }
+        self.pup_book = loaded;
+        self.pup_apply = None;
+        self.pup_ask = None;
+        self.pup_pick = None;
+        self.close_pup_pad();
+        self.pup_cancel = false;
+        true
+    }
+
+    fn flush_pup_now(&mut self) {
+        if cfg!(test) || !self.pup_book.dirty || self.pup_book.path.as_os_str().is_empty() {
+            return;
+        }
+        let path = self.pup_book.path.clone();
+        super::thor_pets::flush(&mut self.pup_book, &path, std::time::Instant::now(), true);
+    }
+
+    /// Send at most the one step [`thor_pets::pump`] asked for, and only after it has checked the gate.
+    fn pump_pup(&mut self, w: &mut impl PupSrc, now: std::time::Instant) -> bool {
+        let side = self.pup_apply.as_ref().map(|a| a.side()).unwrap_or(0);
+        let (main, sub) = w.jobs();
+        let slots = w.slots(side);
+        let live = super::thor_pets::Live {
+            now,
+            zone: w.zone(),
+            zone_gen: w.zone_gen(),
+            zoning: w.zoning(),
+            house: w.in_house(),
+            main,
+            sub,
+            activated: side <= 1 && w.activated(side),
+            retail_locked: w.playonline_locked(),
+            cancel: self.pup_cancel,
+            slots,
+            bonus: w.bonus(side),
+            throttle_ready: w.throttle_ready(),
+            panel: self.pets_on,
+        };
+        let decision = super::thor_pets::pump(self.pup_apply.as_mut(), &live, |id| w.rec(id).map(|(_, n)| n));
+        self.pup_cancel = false;
+        match decision {
+            super::thor_pets::Decision::Wait => false,
+            super::thor_pets::Decision::Done => {
+                self.pup_apply = None;
+                true
+            }
+            super::thor_pets::Decision::Stop(why) => {
+                self.pup_apply = None;
+                if why != super::thor_pets::Stop::Cancel {
+                    let line = if why == super::thor_pets::Stop::Activated {
+                        let text = w.refusal_line();
+                        if text.is_empty() { why.text().to_string() } else { text }
+                    } else {
+                        why.text().to_string()
+                    };
+                    if !line.is_empty() {
+                        self.pup_note = line;
+                    }
+                }
+                true
+            }
+            super::thor_pets::Decision::Send(step) => {
+                let mark = w.sent_at();
+                let failed = match step {
+                    super::thor_pets::Step::RemoveAll => {
+                        w.remove_all(side);
+                        None
+                    }
+                    super::thor_pets::Step::Set { slot, value } => {
+                        let item = if value == 0 { 0 } else { super::pupset::slot_item(slot, value).unwrap_or(0) };
+                        match w.set_slot(slot, item) {
+                            Ok(()) => None,
+                            Err("one change a second: wait and call again") => None,
+                            Err(e) => Some(e),
+                        }
+                    }
+                };
+                if let Some(e) = failed {
+                    self.pup_apply = None;
+                    self.pup_note = e.to_string();
+                    return true;
+                }
+                if w.sent_at() != mark
+                    && let Some(before) = slots
+                    && let Some(apply) = self.pup_apply.as_mut()
+                {
+                    super::thor_pets::note_sent(apply, now, before, step);
+                }
+                true
+            }
+        }
+    }
+
+    /// The next taps read a new paint. One loadout action is allowed against each paint.
+    fn pup_painted(&mut self) {
+        self.pup_spent = false;
+    }
+
+    fn close_pup_pad(&mut self) {
+        self.pup_draft = None;
+        self.pup_rename = None;
+    }
+
+    /// The row whose name and 14 slot bytes are this loadout. None once it has left the book.
+    fn pup_row(&self, who: &PupWho) -> Option<u8> {
+        self.pup_book
+            .rows
+            .iter()
+            .position(|r| r.name == who.name && r.slots == who.slots)
+            .and_then(|i| u8::try_from(i).ok())
+    }
+
+    fn pup_act(&mut self, w: &mut impl PupSrc, line: &super::thor_pets::Line) {
+        self.hits_stale = true;
+        // The rows on screen are the last paint. Once a queue has started, an ask has opened, the
+        // rename pad has opened, or a delete or a save has run, a later loadout tap in this frame
+        // is dropped. Yes still answers the question that is already open.
+        let loadout_tap = matches!(
+            line.act,
+            super::thor_pets::Act::Save
+                | super::thor_pets::Act::Apply(_)
+                | super::thor_pets::Act::Rename
+                | super::thor_pets::Act::Delete
+        );
+        if self.pup_apply.is_some() && (loadout_tap || matches!(line.act, super::thor_pets::Act::AskYes)) {
+            return;
+        }
+        if self.pup_spent && loadout_tap {
+            return;
+        }
+        self.ensure_pup(w, std::time::Instant::now());
+        match line.act {
+            super::thor_pets::Act::None => {}
+            super::thor_pets::Act::Save => self.pup_save(w),
+            super::thor_pets::Act::Apply(i) => {
+                if line.dim {
+                    if self.pets_tap && w.side().is_some_and(|s| w.activated(s)) {
+                        w.refuse_out();
+                    }
+                    return;
+                }
+                if self.pup_apply.is_none() {
+                    self.consider_apply(w, i, true);
+                }
+            }
+            super::thor_pets::Act::Pick(i) => self.pup_pick = Some(i),
+            super::thor_pets::Act::Rename => {
+                let Some(i) = self.pup_pick else { return };
+                let Some(row) = self.pup_book.rows.get(i as usize) else { return };
+                let who = PupWho { name: row.name.clone(), slots: row.slots };
+                self.pup_draft = Some(who.name.clone());
+                self.pup_rename = Some(who);
+                self.pup_shift = false;
+                self.pup_ask = None;
+                self.pup_reveal = true;
+                self.pup_spent = true;
+            }
+            super::thor_pets::Act::Delete => {
+                let Some(i) = self.pup_pick else { return };
+                if super::thor_pets::delete_at(&mut self.pup_book, i as usize) {
+                    self.pup_pick = None;
+                    self.pup_note.clear();
+                    self.pup_spent = true;
+                }
+            }
+            super::thor_pets::Act::Cancel => {
+                self.pup_apply = None;
+                self.pup_cancel = false;
+                self.pup_note.clear();
+            }
+            super::thor_pets::Act::AskYes => {
+                let Some(who) = self.pup_ask.take() else { return };
+                // The row may have moved or left the book since the question opened. A missing one sends nothing.
+                let Some(i) = self.pup_row(&who) else { return };
+                self.consider_apply(w, i, false);
+            }
+            super::thor_pets::Act::AskNo => self.pup_ask = None,
+            super::thor_pets::Act::Shift => self.pup_shift = !self.pup_shift,
+            super::thor_pets::Act::Type(ch) => {
+                let shift = self.pup_shift;
+                if let Some(draft) = self.pup_draft.as_mut()
+                    && draft.chars().count() < 16
+                {
+                    let ch = if shift && ch.is_ascii_alphabetic() { ch.to_ascii_uppercase() } else { ch };
+                    draft.push(ch);
+                }
+                self.pup_shift = false;
+            }
+            super::thor_pets::Act::TypeBack => {
+                if let Some(draft) = self.pup_draft.as_mut() {
+                    draft.pop();
+                }
+            }
+            super::thor_pets::Act::TypeOk => {
+                let Some(who) = self.pup_rename.clone() else { return };
+                let Some(draft) = self.pup_draft.clone() else { return };
+                let Some(i) = self.pup_row(&who) else {
+                    self.close_pup_pad();
+                    return;
+                };
+                match super::thor_pets::rename_at(&mut self.pup_book, i as usize, &draft) {
+                    Ok(()) => self.close_pup_pad(),
+                    Err(e) => self.pup_note = e.into(),
+                }
+            }
+            super::thor_pets::Act::DraftCancel => self.close_pup_pad(),
+        }
+    }
+
+    fn pup_save(&mut self, w: &impl PupSrc) {
+        // The tap was a save, including one that only leaves a note. A second tap waits for the next paint.
+        self.pup_spent = true;
+        let Some(side) = w.side() else {
+            self.pup_note = super::thor_pets::Stop::NoBlock.text().into();
+            return;
+        };
+        let Some(slots) = w.slots(side) else {
+            self.pup_note = super::thor_pets::Stop::NoBlock.text().into();
+            return;
+        };
+        match super::thor_pets::insert_current(&mut self.pup_book, slots) {
+            Ok(i) => {
+                self.pup_pick = u8::try_from(i).ok();
+                self.pup_note.clear();
+            }
+            Err(e) => self.pup_note = e.into(),
+        }
+    }
+
+    /// `ask` shows the missing-part question first. Yes calls this with `ask` clear, and the same
+    /// whole-set check runs on what is left. Nothing is sent unless every remaining part fits.
+    fn consider_apply(&mut self, w: &mut impl PupSrc, index: u8, ask: bool) {
+        if !self.pets_tap {
+            self.pup_note = super::thor_pets::TAP_HINT.into();
+            return;
+        }
+        if w.playonline_locked() {
+            self.pup_note = super::thor_pets::Stop::Retail.text().into();
+            return;
+        }
+        let Some(side) = w.side() else {
+            self.pup_note = super::thor_pets::Stop::NoBlock.text().into();
+            return;
+        };
+        if w.activated(side) {
+            w.refuse_out();
+            return;
+        }
+        let Some(current) = w.slots(side) else {
+            self.pup_note = super::thor_pets::Stop::NoBlock.text().into();
+            return;
+        };
+        let Some(row) = self.pup_book.rows.get(index as usize) else { return };
+        let saved = row.slots;
+        let name = row.name.clone();
+        if ask {
+            let missing = super::thor_pets::missing_parts(
+                saved,
+                |slot, byte| w.owned(side, slot, byte),
+                |slot, byte| self.part_label(w, slot, byte),
+            );
+            if !missing.is_empty() {
+                self.pup_ask = Some(PupWho { name, slots: saved });
+                self.pup_pick = Some(index);
+                self.pup_reveal = true;
+                self.pup_spent = true;
+                return;
+            }
+        }
+        let desired = super::thor_pets::desired_slots(current, saved, |slot, byte| w.owned(side, slot, byte));
+        if current == desired {
+            self.pup_ask = None;
+            self.pup_note = "Already set".into();
+            return;
+        }
+        if let Some(line) = super::thor_pets::reject_set(
+            desired,
+            w.bonus(side),
+            |id| w.rec(id),
+            |slot, byte| self.part_label(w, slot, byte),
+        ) {
+            self.pup_ask = None;
+            self.pup_note = line;
+            return;
+        }
+        let (main, sub) = w.jobs();
+        let now = std::time::Instant::now();
+        match super::thor_pets::begin(
+            current,
+            desired,
+            w.bonus(side),
+            |id| w.rec(id).map(|(_, n)| n),
+            w.zone(),
+            main,
+            sub,
+            side,
+        ) {
+            Some(mut apply) => {
+                apply.arm(now, w.zone_gen(), w.in_house(), name);
+                self.pup_apply = Some(apply);
+                self.pup_ask = None;
+                self.pup_note.clear();
+                self.pup_cancel = false;
+                self.pup_reveal = true;
+                self.pup_spent = true;
+            }
+            None => {
+                self.pup_ask = None;
+                let slot = (0..14).find(|i| desired[*i] != current[*i]).unwrap_or(0);
+                let byte = desired[slot];
+                self.pup_note = format!("Doesn't fit: {}", self.part_label(w, slot, byte));
+            }
+        }
+    }
+
     fn bestiary_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         let (list, buttons) = super::thor_bestiary::bar(layout.body, layout.target, layout.gap);
         self.hits.push((list, Kind::List));
@@ -7524,7 +8487,10 @@ impl Model {
         }
         let scrolling = matches!(
             page.tab,
-            3 | super::thor_logic::TIME_TAB | super::thor_logic::PROGRESS_TAB | super::thor_logic::CROSSBAR_TAB
+            3 | super::thor_logic::TIME_TAB
+                | super::thor_logic::PROGRESS_TAB
+                | super::thor_logic::CROSSBAR_TAB
+                | super::thor_logic::PETS_TAB
         );
         if !scrolling {
             return;
@@ -13190,6 +14156,8 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Cross(i) => 56 << 16 | i as u64,
         Wid::CrossBar(i) => 57 << 16 | i as u64,
         Wid::CrossRow(i) => 58u64 << 16 | i as u64,
+        Wid::JobChip(i) => 75u64 << 16 | i as u64,
+        Wid::JobRow(i) => 76u64 << 16 | i as u64,
     }
 }
 
@@ -13295,6 +14263,8 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::RulesBack => Kind::RulesBack,
         Wid::Beast(i) => Kind::Beast(i),
         Wid::BeastRow(i) => Kind::BeastRow(i),
+        Wid::JobChip(i) => Kind::JobChip(i),
+        Wid::JobRow(i) => Kind::JobRow(i),
         Wid::Cross(i) => Kind::Cross(i),
         Wid::CrossBar(i) => Kind::CrossBar(i),
         Wid::CrossRow(i) => Kind::CrossRow(i),
@@ -13515,6 +14485,21 @@ mod tests {
     use super::super::thor_cross;
 
     #[test]
+    fn leaving_a_pet_job_returns_to_the_map() {
+        let mut m = Model::new();
+        m.tab = thor_logic::PETS_TAB;
+        m.pets_on = true;
+        m.note_job_tabs(&crate::config::Config::default(), None);
+        assert_eq!(m.tab, 0);
+        assert!(!m.pets_on);
+        m.change_tab(thor_logic::PETS_TAB, None);
+        assert_eq!(m.tab, 0, "a hidden pets tab is not opened");
+        m.change_tab(thor_logic::BLUE_TAB, None);
+        m.change_tab(thor_logic::FISHING_TAB, None);
+        assert_eq!(m.tab, 0);
+    }
+
+    #[test]
     fn the_target_card_stamp_follows_health_and_stays_idle() {
         let mut m = Model::new();
         let idle = m.stamp();
@@ -13583,7 +14568,11 @@ mod tests {
             assert!(foot + 0.6 >= strip_bot, "the footer is below the strip {screen:?}");
             assert!(foot - strip_bot < 8.0, "no blank band under the strip {screen:?} {foot} {strip_bot}");
             let list_bottom = chrome.list[1] + chrome.list[3];
-            assert!(list_bottom <= g.card[1] + 0.6, "the list ends at the strip {list_bottom} vs {} {screen:?}", g.card[1]);
+            assert!(
+                list_bottom <= g.card[1] + 0.6,
+                "the list ends at the strip {list_bottom} vs {} {screen:?}",
+                g.card[1]
+            );
             let row = (page.target * 1.15).max(28.0);
             assert!(
                 chrome.list[3] + 0.4 >= 4.0 + row * 2.0 + 2.0,
@@ -13653,7 +14642,10 @@ mod tests {
                 // Find and Reply together, at a full touch target, leave two lines on 800x480.
                 // Three lines fit once Reply is not taking a second row, and on the taller panels either way.
                 let lines = if reply && screen == [800u32, 480] { 2.0 } else { 3.0 };
-                assert!(clear + 0.5 >= lines * super::super::thor_chat::LINE, "log lines {clear} {screen:?} reply {reply}");
+                assert!(
+                    clear + 0.5 >= lines * super::super::thor_chat::LINE,
+                    "log lines {clear} {screen:?} reply {reply}"
+                );
                 if !g.hidden {
                     let strip_bot = g.card[1] + g.card[3];
                     assert!(foot + 0.6 >= strip_bot, "the footer is below the strip {screen:?}");
@@ -13694,6 +14686,103 @@ mod tests {
         assert!(!matches!(hit, Some(Kind::Bubble(0) | Kind::Bubble(1))), "a hidden Lot is not a hit");
         let pass = m.fresh_hit(centre(card.pass), screen, None);
         assert!(!matches!(pass, Some(Kind::Bubble(0) | Kind::Bubble(1))), "a hidden Pass is not a hit");
+    }
+
+    /// A targeted monster is the normal state of this page. The strip keeps the chips and two rows,
+    /// dropping to one line or hiding when the panel is too short.
+    #[test]
+    fn the_pets_strip_keeps_the_chips_and_two_rows() {
+        for (px, density, loot) in [
+            ([800u32, 480], 2.0, false),
+            ([800, 480], 2.0, true),
+            ([1240, 1080], 2.5, false),
+            ([1240, 1080], 2.5, true),
+            ([1080, 1920], 3.0, false),
+        ] {
+            let mut m = Model::new();
+            m.note_density(density);
+            m.tab = thor_logic::PETS_TAB;
+            m.pets_on = true;
+            m.target_show = true;
+            m.target_hide = false;
+            m.loot_reserve = loot;
+            let sl = thor_logic::screen_for(px, density, m.shown());
+            let g = m.target_geom(&sl);
+            let top = super::super::thor_pets::list_top(sl.body, sl.target, sl.gap, sl.size);
+            let keep = top + 2.0 * sl.target + sl.gap;
+            let pets = super::super::thor_pets::layout(sl.body, sl.target, sl.gap, sl.size, 4, 4, 0, 0.0, 0.0);
+            if g.card[3] < 1.0 {
+                assert_eq!(m.target_extra(&sl), 0.0, "a hidden strip does not pad the list {px:?}");
+            } else {
+                assert!(
+                    g.card[1] + 0.6 >= keep,
+                    "strip {:?} covers the two rows at {keep} on {px:?} loot={loot}",
+                    g.card
+                );
+                if pets.chip_n == 2 {
+                    let chips_bottom = pets.chips[0][1] + pets.chips[0][3];
+                    assert!(g.card[1] + 0.6 >= chips_bottom, "strip covers the chips on {px:?} loot={loot}");
+                }
+            }
+        }
+    }
+
+    /// A target on the Pets tab leaves every chip and row clear of the strip. With no target the
+    /// same rows stay, on the tall panel and the short one.
+    #[test]
+    fn pets_widgets_stay_clear_of_the_strip() {
+        for (screen, density) in [([1240u32, 1080], 2.5), ([1080u32, 1920], 3.0), ([800u32, 480], 2.0)] {
+            let mut m = Model::new();
+            m.note_density(density);
+            m.tab = thor_logic::PETS_TAB;
+            m.pets_on = true;
+            m.pet_cmd_n = 24;
+            m.pet_job_n = 24;
+            m.target_show = false;
+            let sl = thor_logic::screen_for(screen, density, m.shown());
+            let open = m.page_widgets(&sl, &m.focus_in(), &[]);
+            m.target_show = true;
+            m.target_hide = false;
+            let g = m.target_geom(&sl);
+            let ws = m.page_widgets(&sl, &m.focus_in(), &[]);
+            let pet = |rows: &[Widget]| {
+                rows.iter()
+                    .filter(|w| matches!(w.id, Wid::JobChip(_) | Wid::JobRow(_)))
+                    .map(|w| (w.id, w.rect))
+                    .collect::<Vec<_>>()
+            };
+            let open_pets = pet(&open);
+            assert!(!open_pets.is_empty(), "the page has a chip or a row {screen:?}");
+            if screen == [1240, 1080] {
+                assert!(!g.hidden && g.card[3] > 2.0, "the tall panel draws the strip {g:?}");
+            }
+            if g.hidden || g.card[3] <= 2.0 {
+                assert_eq!(pet(&ws), open_pets, "a hidden strip leaves the rows {screen:?}");
+                assert_eq!(m.target_extra(&sl), 0.0, "a hidden strip does not pad the list {screen:?}");
+                continue;
+            }
+            assert!(
+                open_pets.iter().any(|(_, r)| rects_overlap(*r, g.card)),
+                "without a target a row sat in the strip {screen:?}"
+            );
+            let shown = pet(&ws);
+            assert!(!shown.is_empty(), "the strip does not remove every row {screen:?}");
+            for (id, rect) in &shown {
+                assert!(!rects_overlap(*rect, g.card), "{id:?} overlaps the strip {screen:?} {rect:?} {:?}", g.card);
+            }
+            let page = m.view_for(&sl);
+            let bar = m.current_nav(&sl);
+            let pad =
+                thor_logic::scroll_pad(thor_logic::PETS_TAB, bar.occlude + m.loot_extra(&sl) + m.target_extra(&sl));
+            let geom =
+                super::super::thor_pets::layout(page.body, page.target, page.gap, page.size, 24, 24, 0, 0.0, pad);
+            for r in geom.chips.iter().take(geom.chip_n as usize) {
+                assert!(!rects_overlap(*r, g.card), "a chip hit overlaps the strip {screen:?}");
+            }
+            for placed in geom.commands.iter().chain(geom.job.iter()) {
+                assert!(!rects_overlap(placed.rect, g.card), "a row hit overlaps the strip {screen:?}");
+            }
+        }
     }
 
     /// A press hides the loot card and keeps its slot, so the strip stays put.
@@ -13829,7 +14918,10 @@ mod tests {
                 lifted.emote_max,
                 bare.emote_max
             );
-            assert!(lifted.emote_max <= bare.emote_max + lost + 0.51, "the range never grows by more than the clip lost");
+            assert!(
+                lifted.emote_max <= bare.emote_max + lost + 0.51,
+                "the range never grows by more than the clip lost"
+            );
             let ws = m.page_widgets(&sl, &m.focus_in(), &[]);
             for w in &ws {
                 if matches!(w.id, Wid::Emote(_) | Wid::EmoteMotion) {
@@ -13982,18 +15074,10 @@ mod tests {
     fn closing_the_bestiary_card_finds_the_row_by_name() {
         let mut m = Model::new();
         m.tab = thor_logic::BESTIARY_TAB;
-        let hare = super::super::thor_bestiary::Row {
-            unseen: false,
-            name: "Hare".into(),
-            status: "seen".into(),
-            zone: 100,
-        };
-        let bee = super::super::thor_bestiary::Row {
-            unseen: false,
-            name: "Bee".into(),
-            status: "seen".into(),
-            zone: 100,
-        };
+        let hare =
+            super::super::thor_bestiary::Row { unseen: false, name: "Hare".into(), status: "seen".into(), zone: 100 };
+        let bee =
+            super::super::thor_bestiary::Row { unseen: false, name: "Bee".into(), status: "seen".into(), zone: 100 };
         m.beast_rows = vec![hare, bee];
         m.beast_card = Some(super::BeastPick { zone: 100, name: "Bee".into() });
         m.beast_from = Some(super::BeastPick { zone: 100, name: "Bee".into() });
@@ -17047,7 +18131,7 @@ mod tests {
         m.nav_sheet = true;
         assert!(!m.pad_back(), "closing the sheet does not hand the pad back to the game");
         assert!(!m.nav_sheet);
-        m.nav_pins = [0, 1, 2, 3, 4];
+        m.nav_pins = super::thor_logic::pin_slots(&[0, 1, 2, 3, 4]);
         m.nav_n = 5;
         m.toggle_nav_pin(5, &mut cfg);
         assert_eq!(m.nav_n, 5, "a sixth pin is refused");
@@ -17069,7 +18153,7 @@ mod tests {
         let mut m = Model::new();
         m.note_density(density);
         m.nav_sheet = true;
-        m.nav_pins = [0, 0, 0, 0, 0];
+        m.nav_pins = super::thor_logic::pin_slots(&[0]);
         m.nav_n = 1;
         m.tab = 0;
         m.hits_stale = true;
@@ -18452,6 +19536,8 @@ mod tests {
             Wid::Cross(_) => Wid::Cross(0),
             Wid::CrossBar(_) => Wid::CrossBar(0),
             Wid::CrossRow(_) => Wid::CrossRow(0),
+            Wid::JobChip(_) => Wid::JobChip(0),
+            Wid::JobRow(_) => Wid::JobRow(0),
         }
     }
 
@@ -18525,6 +19611,8 @@ mod tests {
             Wid::Cross(0),
             Wid::CrossBar(0),
             Wid::CrossRow(0),
+            Wid::JobChip(0),
+            Wid::JobRow(0),
         ];
         let mut tags = std::collections::BTreeMap::new();
         for id in samples {
@@ -19548,5 +20636,726 @@ mod tests {
         let light = gu.glyph_quads();
         assert_eq!(light.len(), 4, "{light:?}");
         assert!(light.iter().all(|(b, _, _)| *b == Blend::Glyph), "{light:?}");
+    }
+
+    use super::PupSrc;
+
+    struct PupFake {
+        zone: u16,
+        zone_gen: u64,
+        zoning: bool,
+        house: bool,
+        main: u8,
+        sub: u8,
+        retail: bool,
+        slots: Option<[u8; 14]>,
+        activated: bool,
+        missing: u8,
+        throttle: bool,
+        /// Send-time element totals. Off while the queue is planned, on when the step must be refused.
+        tight: bool,
+        sent: Option<std::time::Instant>,
+        sends: Vec<u16>,
+        refused: u32,
+    }
+
+    fn pup_fake() -> PupFake {
+        let mut slots = [0u8; 14];
+        slots[0] = 1;
+        PupFake {
+            zone: 100,
+            zone_gen: 3,
+            zoning: false,
+            house: false,
+            main: 18,
+            sub: 0,
+            retail: false,
+            slots: Some(slots),
+            activated: false,
+            missing: 0,
+            throttle: true,
+            tight: false,
+            sent: None,
+            sends: Vec::new(),
+            refused: 0,
+        }
+    }
+
+    fn pup_rec(id: u16) -> Option<(u16, u32)> {
+        match id {
+            0x2001 => Some((0, 0x6666_6666)),
+            0x2101 => Some((2, 0x6)),
+            0x2102 => Some((2, 0x7)),
+            0x2103 => Some((2, 0x2)),
+            0x2105 => Some((0, 0)),
+            0x2106 => Some((2, 0x1)),
+            _ => None,
+        }
+    }
+
+    fn pup_name(id: u16) -> String {
+        match id {
+            0x2001 => "Valoredge".into(),
+            0x2102 => "Strobe".into(),
+            0x2103 => "Coiler".into(),
+            _ => String::new(),
+        }
+    }
+
+    impl PupFake {
+        /// A send happened. The stamp moves, and the one-second gate shuts until the test opens it.
+        fn stamp_send(&mut self) {
+            self.sent = Some(match self.sent {
+                Some(t) => t + std::time::Duration::from_millis(1),
+                None => std::time::Instant::now(),
+            });
+            self.throttle = false;
+        }
+    }
+
+    impl PupSrc for PupFake {
+        fn zone(&self) -> u16 {
+            self.zone
+        }
+        fn zone_gen(&self) -> u64 {
+            self.zone_gen
+        }
+        fn zoning(&self) -> bool {
+            self.zoning
+        }
+        fn in_house(&self) -> bool {
+            self.house
+        }
+        fn jobs(&self) -> (u8, u8) {
+            (self.main, self.sub)
+        }
+        fn playonline_locked(&self) -> bool {
+            self.retail
+        }
+        fn char_name(&self) -> &str {
+            ""
+        }
+        fn world_name(&self) -> &str {
+            ""
+        }
+        fn side(&self) -> Option<usize> {
+            Some(0)
+        }
+        fn slots(&self, _side: usize) -> Option<[u8; 14]> {
+            self.slots
+        }
+        fn activated(&self, _side: usize) -> bool {
+            self.activated
+        }
+        fn bonus(&self, _side: usize) -> i32 {
+            0
+        }
+        fn owned(&self, _side: usize, _slot: usize, byte: u8) -> bool {
+            byte != 0 && byte != self.missing
+        }
+        fn rec(&self, id: u16) -> Option<(u16, u32)> {
+            if self.tight {
+                return match id {
+                    // One of each element on the head, and Coiler still costs two. The step no longer fits.
+                    0x2001 => Some((0, 0x1111_1111)),
+                    0x2103 => Some((2, 0x2)),
+                    other => pup_rec(other),
+                };
+            }
+            pup_rec(id)
+        }
+        fn item_name(&self, id: u16) -> String {
+            pup_name(id)
+        }
+        fn refusal_line(&self) -> String {
+            String::new()
+        }
+        fn throttle_ready(&self) -> bool {
+            self.throttle
+        }
+        fn sent_at(&self) -> Option<std::time::Instant> {
+            self.sent
+        }
+        fn remove_all(&mut self, _side: usize) {
+            self.stamp_send();
+            self.sends.push(0);
+        }
+        fn set_slot(&mut self, _slot: usize, item: u16) -> Result<(), &'static str> {
+            self.stamp_send();
+            self.sends.push(item);
+            Ok(())
+        }
+        fn refuse_out(&mut self) {
+            self.refused += 1;
+        }
+    }
+
+    fn pup_line(act: super::super::thor_pets::Act) -> super::super::thor_pets::Line {
+        super::super::thor_pets::Line {
+            text: String::new(),
+            command: String::new(),
+            hold: false,
+            dim: false,
+            timer: 900,
+            act,
+            red: false,
+        }
+    }
+
+    fn cmd_row(text: &str, command: &str, timer: u16) -> super::super::thor_pets::Line {
+        super::super::thor_pets::Line {
+            text: text.into(),
+            command: command.into(),
+            hold: timer == 0,
+            dim: false,
+            timer,
+            act: super::super::thor_pets::Act::None,
+            red: false,
+        }
+    }
+
+    fn with_loadout(slots: [u8; 14]) -> (Model, PupFake) {
+        let mut m = Model::new();
+        m.pets_tap = true;
+        // Apply is only reachable with the Pets panel on. The gate ends a queue when it is not.
+        m.pets_on = true;
+        m.pup_book.rows.push(super::super::thor_pets::Loadout { name: "Storm".into(), slots });
+        (m, pup_fake())
+    }
+
+    fn coiler() -> [u8; 14] {
+        let mut s = [0u8; 14];
+        s[0] = 1;
+        s[2] = 3;
+        s
+    }
+
+    #[test]
+    fn tick_pup_sends_one_step_after_consider_apply_starts() {
+        let (mut m, mut fake) = with_loadout(coiler());
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        assert!(m.pup_apply.is_some());
+        assert_eq!(m.pup_apply.as_ref().unwrap().loadout_name(), "Storm");
+        assert!(fake.sends.is_empty(), "starting the queue sends nothing");
+        let now = std::time::Instant::now();
+        assert!(m.pump_pup(&mut fake, now));
+        assert_eq!(fake.sends, vec![0x2103]);
+        assert!(m.pup_apply.is_some(), "the queue waits for the echo");
+    }
+
+    #[test]
+    fn apply_then_delete_in_one_frame_keeps_the_list_and_the_queue() {
+        let (mut m, mut fake) = with_loadout(coiler());
+        m.pup_pick = Some(0);
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Delete));
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Rename));
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Save));
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        assert_eq!(m.pup_book.rows.len(), 1);
+        assert_eq!(m.pup_book.rows[0].name, "Storm");
+        assert!(m.pup_draft.is_none());
+        assert_eq!(m.pup_apply.as_ref().map(|a| a.loadout_name()), Some("Storm"));
+        assert!(fake.sends.is_empty());
+    }
+
+    #[test]
+    fn consider_apply_refuses_the_whole_set_before_a_send() {
+        let mut tight = [0u8; 14];
+        tight[0] = 1;
+        tight[2] = 2;
+        let (mut m, mut fake) = with_loadout(tight);
+        m.consider_apply(&mut fake, 0, true);
+        assert!(m.pup_apply.is_none());
+        assert_eq!(m.pup_note, "Doesn't fit: Strobe");
+        assert!(fake.sends.is_empty());
+
+        let mut unknown = [0u8; 14];
+        unknown[0] = 1;
+        unknown[2] = 4;
+        let (mut m, mut fake) = with_loadout(unknown);
+        m.consider_apply(&mut fake, 0, true);
+        assert_eq!(m.pup_note, "Unknown part in this loadout");
+        assert!(m.pup_apply.is_none());
+
+        let mut kind = [0u8; 14];
+        kind[0] = 1;
+        kind[2] = 5;
+        let (mut m, mut fake) = with_loadout(kind);
+        m.consider_apply(&mut fake, 0, true);
+        assert_eq!(m.pup_note, "Unknown part in this loadout");
+
+        let mut twice = coiler();
+        twice[3] = 3;
+        let (mut m, mut fake) = with_loadout(twice);
+        m.consider_apply(&mut fake, 0, true);
+        assert_eq!(m.pup_note, "Doesn't fit: Coiler");
+        assert!(fake.sends.is_empty());
+
+        let (mut m, mut fake) = with_loadout(fake.slots.unwrap());
+        m.consider_apply(&mut fake, 0, true);
+        assert_eq!(m.pup_note, "Already set");
+        assert!(m.pup_apply.is_none());
+    }
+
+    #[test]
+    fn going_on_without_a_missing_part_checks_what_is_left() {
+        let mut saved = [0u8; 14];
+        saved[0] = 1;
+        saved[2] = 9;
+        saved[3] = 2;
+        let (mut m, mut fake) = with_loadout(saved);
+        fake.missing = 9;
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        assert!(ask_about(&m, "Storm", saved));
+        assert!(m.pup_apply.is_none());
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::AskYes));
+        assert!(m.pup_apply.is_none());
+        assert_eq!(m.pup_note, "Doesn't fit: Strobe");
+        assert!(fake.sends.is_empty());
+
+        saved[3] = 0;
+        let (mut m, mut fake) = with_loadout(saved);
+        fake.missing = 9;
+        m.consider_apply(&mut fake, 0, true);
+        assert!(ask_about(&m, "Storm", saved));
+        m.consider_apply(&mut fake, 0, false);
+        assert_eq!(m.pup_note, "Already set");
+        assert!(m.pup_apply.is_none());
+    }
+
+    #[test]
+    fn tick_pup_stops_on_zone_job_and_a_long_gap() {
+        let (mut m, mut fake) = with_loadout(coiler());
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        fake.zone = 101;
+        m.tick_pup(&mut fake, std::time::Instant::now());
+        assert!(fake.sends.is_empty());
+        assert_eq!(m.pup_note, "Stopped: you changed zones");
+
+        let (mut m, mut fake) = with_loadout(coiler());
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        fake.zoning = true;
+        m.tick_pup(&mut fake, std::time::Instant::now());
+        assert!(fake.sends.is_empty());
+        assert_eq!(m.pup_note, "Stopped: you changed zones");
+
+        let (mut m, mut fake) = with_loadout(coiler());
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        fake.zone_gen += 1;
+        m.tick_pup(&mut fake, std::time::Instant::now());
+        assert_eq!(fake.zone, 100);
+        assert_eq!(m.pup_note, "Stopped: you changed zones");
+        assert!(fake.sends.is_empty());
+
+        let (mut m, mut fake) = with_loadout(coiler());
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        fake.house = true;
+        m.tick_pup(&mut fake, std::time::Instant::now());
+        assert_eq!(m.pup_note, "Stopped: you changed zones");
+
+        let (mut m, mut fake) = with_loadout(coiler());
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        fake.main = 1;
+        m.tick_pup(&mut fake, std::time::Instant::now());
+        assert_eq!(m.pup_note, "Stopped: you changed jobs");
+        assert!(fake.sends.is_empty());
+
+        let (mut m, mut fake) = with_loadout(coiler());
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        fake.activated = true;
+        m.tick_pup(&mut fake, std::time::Instant::now());
+        assert_eq!(m.pup_note, "Stopped: the automaton is out");
+
+        let (mut m, mut fake) = with_loadout(coiler());
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        fake.retail = true;
+        m.tick_pup(&mut fake, std::time::Instant::now());
+        assert_eq!(m.pup_note, "Off on a PlayOnline login");
+
+        let (mut m, mut fake) = with_loadout(coiler());
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        fake.slots = None;
+        m.tick_pup(&mut fake, std::time::Instant::now());
+        assert_eq!(m.pup_note, "Stopped: no automaton data");
+
+        let (mut m, mut fake) = with_loadout(coiler());
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        let later = std::time::Instant::now() + super::super::thor_pets::STEP_GAP + std::time::Duration::from_secs(1);
+        m.tick_pup(&mut fake, later);
+        assert_eq!(m.pup_note, "Stopped: timed out");
+        assert!(fake.sends.is_empty());
+        assert!(m.pup_apply.is_none());
+    }
+
+    #[test]
+    fn turning_the_pets_tab_off_ends_the_queue() {
+        let (mut m, mut fake) = with_loadout(coiler());
+        m.pets_on = true;
+        m.tab = thor_logic::PETS_TAB;
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        assert!(m.pup_apply.is_some());
+        let mut cfg = crate::config::Config::default();
+        cfg.thor_pets_tab = false;
+        m.note_pet_jobs(&cfg, 18, 0);
+        assert!(m.pup_apply.is_some(), "the tick is what ends it, after a job stop would have been named");
+        m.tick_pup(&mut fake, std::time::Instant::now());
+        assert!(m.pup_apply.is_none());
+        assert_eq!(m.tab, 0);
+        assert!(fake.sends.is_empty());
+        assert!(m.pup_note.is_empty());
+
+        let (mut m, mut fake) = with_loadout(coiler());
+        m.pets_on = true;
+        m.tab = thor_logic::PETS_TAB;
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        fake.main = 1;
+        m.note_pet_jobs(&crate::config::Config::default(), 1, 0);
+        m.tick_pup(&mut fake, std::time::Instant::now());
+        assert_eq!(m.pup_note, "Stopped: you changed jobs");
+        assert!(m.pup_apply.is_none());
+        assert!(fake.sends.is_empty());
+    }
+
+    #[test]
+    fn apply_is_dim_until_pet_commands_on_tap() {
+        let (mut m, mut fake) = with_loadout(coiler());
+        m.pets_tap = false;
+        let panel = m.pup_panel(&fake);
+        assert!(panel.dim_apply);
+        assert_eq!(panel.refusal, super::super::thor_pets::TAP_HINT);
+        assert_eq!(panel.loadouts.len(), 1);
+        let mut line = pup_line(super::super::thor_pets::Act::Apply(0));
+        line.dim = true;
+        m.pup_act(&mut fake, &line);
+        assert!(m.pup_apply.is_none());
+        line.dim = false;
+        m.pup_act(&mut fake, &line);
+        assert_eq!(m.pup_note, super::super::thor_pets::TAP_HINT);
+        assert!(fake.sends.is_empty());
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Save));
+        assert_eq!(m.pup_book.rows.len(), 2);
+        m.pup_painted();
+        m.pup_pick = Some(0);
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Rename));
+        assert_eq!(m.pup_draft.as_deref(), Some("Storm"));
+        m.pup_painted();
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Type('1')));
+        assert_eq!(m.pup_draft.as_deref(), Some("Storm1"));
+        m.close_pup_pad();
+        m.pup_painted();
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Delete));
+        assert_eq!(m.pup_book.rows.len(), 1);
+    }
+
+    /// Off is the old view-only page: a command tap, a held two-hour, and Apply send nothing.
+    #[test]
+    fn with_pet_commands_off_a_tap_and_apply_send_nothing() {
+        let (mut m, mut fake) = with_loadout(coiler());
+        m.pets_tap = false;
+        m.tab = thor_logic::PETS_TAB;
+        m.pet_rows =
+            vec![cmd_row("Assault", "/pet \"Assault\" <t>", 12), cmd_row("Astral Flow", "/ja \"Astral Flow\" <me>", 0)];
+        m.pet_run(None, 0, false);
+        m.pet_run(None, 0, true);
+        m.pet_run(None, 1, true);
+        assert!(m.pet_sent.is_empty());
+        let mut line = pup_line(super::super::thor_pets::Act::Apply(0));
+        line.dim = true;
+        m.pup_act(&mut fake, &line);
+        assert!(m.pup_apply.is_none());
+        line.dim = false;
+        m.pup_act(&mut fake, &line);
+        assert!(m.pup_apply.is_none());
+        assert_eq!(m.pup_note, super::super::thor_pets::TAP_HINT);
+        assert!(fake.sends.is_empty());
+    }
+
+    /// On, a tap and a pad confirm still refuse a two-hour. A hold is what sends it.
+    #[test]
+    fn a_plain_tap_never_sends_a_two_hour() {
+        let mut m = Model::new();
+        assert!(m.pets_tap, "the model default is on");
+        m.pets_on = true;
+        m.tab = thor_logic::PETS_TAB;
+        m.pet_rows =
+            vec![cmd_row("Assault", "/pet \"Assault\" <t>", 12), cmd_row("Astral Flow", "/ja \"Astral Flow\" <me>", 0)];
+        m.pet_cmd_n = 2;
+        m.pet_run(None, 1, false);
+        assert!(m.pet_sent.is_empty(), "a tap does not send a two-hour");
+        m.focus = Some(super::super::thor_focus::Wid::JobRow(1));
+        let layout = thor_logic::screen_layout([1920, 1080], 2.0);
+        let mut span = 48.0;
+        m.apply_pad(&[3], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        assert!(m.pet_sent.is_empty(), "a pad confirm is a tap");
+        m.pet_run(None, 0, false);
+        assert_eq!(m.pet_sent, vec!["/pet \"Assault\" <t>".to_string()]);
+        m.pet_sent.clear();
+        m.pet_run(None, 1, true);
+        assert_eq!(m.pet_sent, vec!["/ja \"Astral Flow\" <me>".to_string()]);
+    }
+
+    /// Opening the page, dragging a row, or moving the pad onto a row never sends, on or off.
+    #[test]
+    fn opening_scrolling_or_focusing_the_pets_page_sends_nothing() {
+        for tap in [false, true] {
+            let mut m = Model::new();
+            m.pets_on = true;
+            m.pets_tap = tap;
+            m.pet_rows = vec![
+                cmd_row("Assault", "/pet \"Assault\" <t>", 12),
+                cmd_row("Astral Flow", "/ja \"Astral Flow\" <me>", 0),
+            ];
+            m.pet_cmd_n = 2;
+            m.change_tab(thor_logic::PETS_TAB, None);
+            assert_eq!(m.tab, thor_logic::PETS_TAB, "tap {tap}");
+            assert!(m.pet_sent.is_empty(), "opening sends nothing, tap {tap}");
+
+            m.page_max = 200.0;
+            m.press = Some(Kind::JobRow(0));
+            m.scroll_by([0.0, -40.0], [1920, 1080], [1920, 1080]);
+            assert!(m.scroll > 0.0, "the list moved, tap {tap}");
+            let mut span = 48.0;
+            let mut cfg = crate::config::Config::default();
+            m.release_primary(
+                [0.0, 0.0],
+                true,
+                std::time::Instant::now(),
+                None,
+                &mut span,
+                [1920, 1080],
+                [1920, 1080],
+                &mut cfg,
+            );
+            assert!(m.pet_sent.is_empty(), "scrolling a row sends nothing, tap {tap}");
+
+            let layout = thor_logic::screen_layout([1920, 1080], 2.0);
+            let ws = m.page_widgets(&layout, &m.focus_in(), &[]);
+            let row = ws.iter().position(|w| matches!(w.id, super::super::thor_focus::Wid::JobRow(_)));
+            assert!(row.is_some(), "a row is on the page, tap {tap}");
+            let start = ws.iter().position(|w| !matches!(w.id, super::super::thor_focus::Wid::JobRow(_)));
+            if let Some(start) = start {
+                m.focus = Some(ws[start].id);
+            }
+            let mut landed = matches!(m.focus, Some(super::super::thor_focus::Wid::JobRow(_)));
+            for button in [7u8, 6, 4, 5] {
+                if landed {
+                    break;
+                }
+                m.apply_pad(&[button], [0.0; 6], false, 0.016, None, &layout, &mut span);
+                m.apply_pad(&[], [0.0; 6], false, 0.016, None, &layout, &mut span);
+                landed = matches!(m.focus, Some(super::super::thor_focus::Wid::JobRow(_)));
+            }
+            assert!(landed, "the pad can rest on a row, tap {tap}, focus {:?}", m.focus);
+            assert!(m.pet_sent.is_empty(), "focusing a row sends nothing, tap {tap}");
+        }
+    }
+
+    #[test]
+    fn pad_b_and_back_close_the_ask_and_the_rename_pad() {
+        let mut m = Model::new();
+        m.pup_ask = Some(who_named("A", [0; 14]));
+        assert!(m.system_back(None));
+        assert!(m.pup_ask.is_none());
+        m.pup_draft = Some("Loadout 1".into());
+        m.pup_rename = Some(who_named("Loadout 1", [0; 14]));
+        assert!(!m.pad_back(), "pad B stays on the companion");
+        assert!(m.pup_draft.is_none());
+        assert!(m.pup_rename.is_none());
+        m.pup_ask = Some(who_named("B", [1; 14]));
+        m.pup_draft = Some("A".into());
+        m.pup_rename = Some(who_named("A", [1; 14]));
+        m.change_tab(0, None);
+        assert!(m.pup_ask.is_none());
+        assert!(m.pup_draft.is_none());
+        assert!(m.pup_rename.is_none());
+    }
+
+    fn who_named(name: &str, slots: [u8; 14]) -> super::PupWho {
+        super::PupWho { name: name.into(), slots }
+    }
+
+    fn ask_about(m: &super::Model, name: &str, slots: [u8; 14]) -> bool {
+        m.pup_ask.as_ref().is_some_and(|w| w.name == name && w.slots == slots)
+    }
+
+    /// Apply on a loadout with a missing part, then Delete, in one paint. The book stays, and the
+    /// question is still about the loadout that was tapped.
+    #[test]
+    fn apply_missing_then_delete_in_one_frame_keeps_that_loadout() {
+        let mut a = [0u8; 14];
+        a[0] = 1;
+        a[2] = 9;
+        let mut b = a;
+        b[3] = 3;
+        let mut m = Model::new();
+        m.pets_tap = true;
+        m.pets_on = true;
+        m.pup_book.rows.push(super::super::thor_pets::Loadout { name: "A".into(), slots: a });
+        m.pup_book.rows.push(super::super::thor_pets::Loadout { name: "B".into(), slots: b });
+        m.pup_pick = Some(0);
+        let mut fake = pup_fake();
+        fake.missing = 9;
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Delete));
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Rename));
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Save));
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(1)));
+        assert_eq!(m.pup_book.rows.len(), 2);
+        assert_eq!(m.pup_book.rows[0].name, "A");
+        assert_eq!(m.pup_book.rows[1].name, "B");
+        assert_eq!(m.pup_book.rows[1].slots, b);
+        assert!(ask_about(&m, "A", a));
+        assert!(m.pup_draft.is_none());
+        assert!(m.pup_apply.is_none());
+        assert!(fake.sends.is_empty());
+        m.pup_painted();
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::AskYes));
+        assert!(m.pup_ask.is_none());
+        assert!(m.pup_apply.is_none());
+        assert_eq!(m.pup_note, "Already set");
+        assert!(fake.sends.is_empty(), "Yes is about A, which has nothing left to send");
+        assert_eq!(m.pup_book.rows.len(), 2);
+    }
+
+    /// The question remembers the loadout. Once that row is gone, Yes sends nothing.
+    #[test]
+    fn yes_on_a_removed_loadout_sends_nothing() {
+        let mut saved = [0u8; 14];
+        saved[0] = 1;
+        saved[2] = 9;
+        saved[3] = 3;
+        let (mut m, mut fake) = with_loadout(saved);
+        fake.missing = 9;
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        assert!(ask_about(&m, "Storm", saved));
+        m.pup_book.rows.clear();
+        m.pup_painted();
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::AskYes));
+        m.tick_pup(&mut fake, std::time::Instant::now());
+        assert!(m.pup_ask.is_none());
+        assert!(m.pup_apply.is_none());
+        assert!(fake.sends.is_empty());
+    }
+
+    /// OK remembers the loadout the pad was opened on. A row that slid into its old index is not renamed.
+    #[test]
+    fn ok_on_a_removed_loadout_does_not_rename_the_one_that_slid_over() {
+        let (mut m, mut fake) = with_loadout(coiler());
+        let mut other = coiler();
+        other[3] = 4;
+        m.pup_book.rows.push(super::super::thor_pets::Loadout { name: "Other".into(), slots: other });
+        m.pup_pick = Some(0);
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Rename));
+        assert_eq!(m.pup_draft.as_deref(), Some("Storm"));
+        m.pup_book.rows.remove(0);
+        m.pup_painted();
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Type('x')));
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::TypeOk));
+        assert!(m.pup_draft.is_none());
+        assert!(m.pup_rename.is_none());
+        assert_eq!(m.pup_book.rows.len(), 1);
+        assert_eq!(m.pup_book.rows[0].name, "Other");
+        assert_eq!(m.pup_book.rows[0].slots, other);
+    }
+
+    /// Head already on, then Coiler and a one-cost attachment. Two sends, and the gate between them.
+    fn two_steps() -> [u8; 14] {
+        let mut s = [0u8; 14];
+        s[0] = 1;
+        s[2] = 3;
+        s[3] = 6;
+        s
+    }
+
+    fn echo(fake: &mut PupFake, slot: usize, value: u8) {
+        let mut slots = fake.slots.unwrap();
+        slots[slot] = value;
+        fake.slots = Some(slots);
+    }
+
+    #[test]
+    fn an_echo_sends_the_next_step_only_after_the_one_second_gate() {
+        let (mut m, mut fake) = with_loadout(two_steps());
+        let t0 = std::time::Instant::now();
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        assert!(m.pup_apply.is_some());
+        assert!(m.tick_pup(&mut fake, t0));
+        assert_eq!(fake.sends, vec![0x2103]);
+        assert!(!fake.throttle, "the send shuts the one-second gate");
+        echo(&mut fake, 2, 3);
+        assert!(
+            !m.pump_pup(&mut fake, t0 + std::time::Duration::from_millis(200)),
+            "the matching echo is in, and the next step waits for the gate"
+        );
+        assert_eq!(fake.sends, vec![0x2103]);
+        assert!(m.pup_apply.is_some());
+        fake.throttle = true;
+        assert!(m.tick_pup(&mut fake, t0 + std::time::Duration::from_secs(1)));
+        assert_eq!(fake.sends, vec![0x2103, 0x2106]);
+    }
+
+    #[test]
+    fn an_echo_for_another_slot_stops_and_sends_nothing_more() {
+        let (mut m, mut fake) = with_loadout(two_steps());
+        let t0 = std::time::Instant::now();
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        assert!(m.tick_pup(&mut fake, t0));
+        assert_eq!(fake.sends, vec![0x2103]);
+        echo(&mut fake, 5, 1);
+        assert!(m.tick_pup(&mut fake, t0 + std::time::Duration::from_millis(200)));
+        assert_eq!(m.pup_note, "Stopped: the server answered differently");
+        assert!(m.pup_apply.is_none());
+        fake.throttle = true;
+        assert!(!m.tick_pup(&mut fake, t0 + std::time::Duration::from_secs(1)));
+        assert_eq!(fake.sends, vec![0x2103]);
+    }
+
+    #[test]
+    fn five_seconds_without_an_echo_stops_with_the_timeout_line() {
+        let (mut m, mut fake) = with_loadout(two_steps());
+        let t0 = std::time::Instant::now();
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        assert!(m.tick_pup(&mut fake, t0));
+        assert_eq!(fake.sends, vec![0x2103]);
+        let early = t0 + std::time::Duration::from_millis(4999);
+        assert!(!m.tick_pup(&mut fake, early));
+        assert!(m.pup_apply.is_some());
+        assert!(m.pup_note.is_empty());
+        assert!(m.tick_pup(&mut fake, t0 + std::time::Duration::from_secs(5)));
+        assert_eq!(m.pup_note, "Stopped: no answer");
+        assert!(m.pup_apply.is_none());
+        fake.throttle = true;
+        echo(&mut fake, 2, 3);
+        assert!(!m.tick_pup(&mut fake, t0 + std::time::Duration::from_secs(6)));
+        assert_eq!(fake.sends, vec![0x2103]);
+    }
+
+    #[test]
+    fn a_send_time_capacity_refusal_sends_nothing() {
+        let (mut m, mut fake) = with_loadout(coiler());
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        assert!(m.pup_apply.is_some());
+        fake.tight = true;
+        assert!(m.tick_pup(&mut fake, std::time::Instant::now()));
+        assert!(fake.sends.is_empty());
+        assert_eq!(m.pup_note, "Stopped: that part does not fit");
+        assert!(m.pup_apply.is_none());
+    }
+
+    #[test]
+    fn cancel_between_a_send_and_its_echo_sends_nothing_more() {
+        let (mut m, mut fake) = with_loadout(two_steps());
+        let t0 = std::time::Instant::now();
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Apply(0)));
+        assert!(m.tick_pup(&mut fake, t0));
+        assert_eq!(fake.sends, vec![0x2103]);
+        m.pup_act(&mut fake, &pup_line(super::super::thor_pets::Act::Cancel));
+        assert!(m.pup_apply.is_none());
+        echo(&mut fake, 2, 3);
+        fake.throttle = true;
+        assert!(!m.tick_pup(&mut fake, t0 + std::time::Duration::from_secs(1)));
+        assert_eq!(fake.sends, vec![0x2103], "the late echo has no queue left to advance");
+        assert!(m.pup_apply.is_none());
     }
 }

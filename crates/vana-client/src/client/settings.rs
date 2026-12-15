@@ -95,6 +95,16 @@ pub struct Settings {
     pub thor_battle_in_all: bool,
     /// The companion's Bestiary tab (config `thor_bestiary_tab`). On by default.
     pub thor_bestiary_tab: bool,
+    /// The companion's Pets tab (config `thor_pets_tab`). On by default.
+    pub thor_pets_tab: bool,
+    /// The companion's Blue Magic tab (config `thor_blue_tab`). On by default. The tab stays hidden
+    /// until that page is drawn.
+    pub thor_blue_tab: bool,
+    /// The companion's Fishing tab (config `thor_fishing_tab`). On by default. The tab stays hidden
+    /// until that page is drawn.
+    pub thor_fishing_tab: bool,
+    /// A tap on a Pets row runs the command (config `thor_pets_tap`). On by default.
+    pub thor_pets_tap: bool,
     /// A card while a monster is targeted (config `thor_target_card`). On by default.
     pub thor_target_card: bool,
     /// Hotbars' crossbar on the game screen (config `thor_crossbar_top`). Off by default.
@@ -215,6 +225,10 @@ impl Settings {
             thor_loot_bubbles: c.thor_loot_bubbles,
             thor_battle_in_all: c.thor_battle_in_all,
             thor_bestiary_tab: c.thor_bestiary_tab,
+            thor_pets_tab: c.thor_pets_tab,
+            thor_blue_tab: c.thor_blue_tab,
+            thor_fishing_tab: c.thor_fishing_tab,
+            thor_pets_tap: c.thor_pets_tap,
             thor_target_card: c.thor_target_card,
             thor_crossbar_top: c.thor_crossbar_top,
             thor_map_names: c.thor_map_names,
@@ -270,6 +284,10 @@ impl Settings {
         c.thor_loot_bubbles = self.thor_loot_bubbles;
         c.thor_battle_in_all = self.thor_battle_in_all;
         c.thor_bestiary_tab = self.thor_bestiary_tab;
+        c.thor_pets_tab = self.thor_pets_tab;
+        c.thor_blue_tab = self.thor_blue_tab;
+        c.thor_fishing_tab = self.thor_fishing_tab;
+        c.thor_pets_tap = self.thor_pets_tap;
         c.thor_target_card = self.thor_target_card;
         c.thor_crossbar_top = self.thor_crossbar_top;
         c.thor_map_names = self.thor_map_names;
@@ -521,6 +539,14 @@ enum Val {
     BattleInAll,
     /// The companion's Bestiary tab (config `thor_bestiary_tab`).
     BestiaryTab,
+    /// The companion's Pets tab (config `thor_pets_tab`).
+    PetsTab,
+    /// The companion's Blue Magic tab (config `thor_blue_tab`).
+    BlueTab,
+    /// The companion's Fishing tab (config `thor_fishing_tab`).
+    FishingTab,
+    /// A tap on a Pets row runs the command (config `thor_pets_tap`).
+    PetsTap,
     /// A card while a monster is targeted (config `thor_target_card`).
     TargetCard,
     /// Hotbars' crossbar on the game screen (config `thor_crossbar_top`).
@@ -993,163 +1019,187 @@ const BACKGROUND_HELP: &str = "How sharp the 3D world is drawn. 100% is this scr
 
 /// Companion rows. Android's classic Screen page holds these too. Desktop's classic pages hold
 /// seven rows, so the modern window is where they show there.
+/// The off-state line is the same one the Pets page shows (`thor_pets::TAP_HINT`).
+const PETS_TAP_HELP: &str = "On by default. A tap runs that one command the way typing it would. Turn this off and the Pets page is view only: a tap does nothing, and Apply is dimmed and says \"Turn on Pet commands on tap\". Two-hour abilities (Astral Flow, Familiar, Overdrive and the like) need a hold either way. With this on, Apply sends the same automaton packets as the equipment window, one a second.";
 const COMPANION_ROWS: &[SRow] = &[
-        row(
-            "GM tab",
-            "Shows the GM tab on the companion. Off, that tab is not in the row. The commands only work for a character with GM rights on the server.",
-            Val::GmTab,
-            OFF_ON,
-            When::Now,
-        ),
-        row(
-            "Time tab",
-            "Shows the Time tab on the companion: Vana'diel time, the moon, this zone's weather, and the fixed boat, airship (each way) and guild hours. Off, that tab is not in the row.",
-            Val::TimeTab,
-            OFF_ON,
-            When::Now,
-        ),
-        row(
-            "Progress tab",
-            "Shows the Progress tab on the companion: quests and missions, survival guides, and checklists of warps, spells, trusts, key items and skills. Off, that tab is not in the row.",
-            Val::ProgressTab,
-            OFF_ON,
-            When::Now,
-        ),
-        row(
-            "Treasure tab",
-            "Shows the Treasure tab on the companion: the pool, and Lot and Pass. Loot Rules opens from a button on that tab. Off, that tab is not in the row.",
-            Val::TreasureTab,
-            OFF_ON,
-            When::Now,
-        ),
-        row(
-            "Open Treasure on new loot",
-            "Switches to the Treasure tab when enough items are still waiting for you, and goes back to the tab you were on when the pool is empty, unless you picked another tab. How many is Open Treasure at N drops. It waits while you are typing or a list is open. Off, the tab stays where you left it. The Treasure tab has to be on.",
-            Val::OpenTreasure,
-            OFF_ON,
-            When::Now,
-        ),
-        row(
-            "Open Treasure at N drops",
-            "How many items still waiting for you open the Treasure tab. Fewer leave you on the tab you are on, and Lot and Pass stay on the card above the bar. From 1 to 10. Open Treasure on new loot turns the switch off entirely. The Treasure tab has to be on.",
-            Val::TreasureAt,
-            TREASURE_AT,
-            When::Now,
-        ),
-        row(
-            "Loot buttons on every tab",
-            "Shows Lot and Pass on a card above the tab bar while an item in the treasure pool is still waiting, on every tab except Treasure. The buttons act on the oldest item still waiting. Off, those buttons stay on the Treasure tab. Separate from Open Treasure on new loot.",
-            Val::LootBubbles,
-            OFF_ON,
-            When::Now,
-        ),
-        row(
-            "Show battle and loot in All",
-            "Battle lines and item drops (finds, lots, obtains, gil found, and items lost) also show on All. Off, they stay on Battle & Loot.",
-            Val::BattleInAll,
-            OFF_ON,
-            When::Now,
-        ),
-        row(
-            "Bestiary tab",
-            "Shows the Bestiary tab on the companion: monsters you have seen and defeated. Off, that tab is not in the row.",
-            Val::BestiaryTab,
-            OFF_ON,
-            When::Now,
-        ),
-        row(
-            "Target card",
-            target_card_help(true),
-            Val::TargetCard,
-            OFF_ON,
-            When::Now,
-        ),
-        row(
-            "Crossbar on the game screen",
-            "In gamepad mode, Hotbars also draws its crossbar on the game screen. Off by default: that window stays hidden, and the companion draws the layer you are holding. LT and RT still run the slots.",
-            Val::CrossbarTop,
-            OFF_ON,
-            When::Now,
-        ),
-        row(
-            "Quest pin",
-            "Shows the pinned quest or mission's next step under the help line on the top screen. Off hides that line. The pin is kept.",
-            Val::QuestPin,
-            OFF_ON,
-            When::Now,
-        ),
-        row(
-            "Map names",
-            "Names on the companion's map. On shows one name for each kind of monster, on the nearest of its dots, and keeps notable-monster names. Off leaves the dots. A tap on a dot still shows its name.",
-            Val::MapNames,
-            OFF_ON,
-            When::Now,
-        ),
-        row(
-            "Map habitats",
-            "Shades the area where each monster kind has been seen on the companion's map. Off hides the shade. The marks are still kept, per zone, either way. A dot's Habitat button shows one kind.",
-            Val::MapHabitats,
-            OFF_ON,
-            When::Now,
-        ),
-        row(
-            "Reset habitats",
-            "Forgets where monsters have been seen. This zone clears the zone you are standing in. All zones clears every saved map.",
-            Val::HabitatReset,
-            &[(1, "This zone"), (2, "All zones")],
-            When::Now,
-        ),
-        row(
-            "Guide line",
-            "Draws a line on the companion's map from you to a pin or a tracked target, along walkable ground when a path is found. Otherwise a straight line, and the map says so, with the distance and the compass point. It clears when you arrive, or when you tap empty map. Off draws no line.",
-            Val::MapGuide,
-            OFF_ON,
-            When::Now,
-        ),
-        row(
-            "Pad focus",
-            "Select+R3 moves the controller between the game and the companion. Select is held back for a moment so that chord can form; releasing it sooner still hides windows. Select held does the same after a longer moment. R3 is first person on its own. B on the companion's top level comes back.",
-            Val::FocusCombo,
-            &[(0, "Select+R3"), (1, "Select held")],
-            When::Now,
-        ),
-        row(
-            "Swipe typing",
-            "Drag across letters to enter a word. The next suggestions sit on the preview line. A short tap still types one letter. Off leaves tap typing as it is.",
-            Val::Swipe,
-            OFF_ON,
-            When::Now,
-        ),
-        #[cfg(target_os = "android")]
-        row(
-            "Keyboard",
-            "The companion's Keyboard tab. Companion draws its own keys. Android shows a text box for the phone's keyboard (Gboard or another); Enter on that keyboard sends the line. Android's keyboard opens on the bottom screen only after a one-time setup on the device; otherwise it opens on the top screen.",
-            Val::AndroidKeyboard,
-            &[(0, "Companion"), (1, "Android")],
-            When::Now,
-        ),
-        row(
-            "Update check",
-            "On asks GitHub once a day whether a newer vana-thor release is out (github.com/Cocien/vana-thor) and shows it under Update on the title screen. Update there opens the release page in the browser; nothing is downloaded or installed by the app. No account or device detail is sent. Off asks nothing.",
-            Val::UpdateCheck,
-            OFF_ON,
-            When::Now,
-        ),
-        row(
-            "Test builds",
-            "On also offers pre-releases (test builds) in the update check. A build that is itself a test build is offered them either way. Used when Update check is on.",
-            Val::UpdatePre,
-            OFF_ON,
-            When::Now,
-        ),
-        #[cfg(target_os = "android")]
-        row(
-            "Export diagnostics",
-            "Writes a file in Download. Diagnostics is displays, inputs and recent logs (vana-thor-diagnostics.txt). Config is the settings without passwords, tokens, logins or server addresses (vana-thor-config.json).",
-            Val::Export,
-            &[(1, "Diagnostics"), (2, "Config")],
-            When::Now,
-        ),
+    row(
+        "GM tab",
+        "Shows the GM tab on the companion. Off, that tab is not in the row. The commands only work for a character with GM rights on the server.",
+        Val::GmTab,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Time tab",
+        "Shows the Time tab on the companion: Vana'diel time, the moon, this zone's weather, and the fixed boat, airship (each way) and guild hours. Off, that tab is not in the row.",
+        Val::TimeTab,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Progress tab",
+        "Shows the Progress tab on the companion: quests and missions, survival guides, and checklists of warps, spells, trusts, key items and skills. Off, that tab is not in the row.",
+        Val::ProgressTab,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Treasure tab",
+        "Shows the Treasure tab on the companion: the pool, and Lot and Pass. Loot Rules opens from a button on that tab. Off, that tab is not in the row.",
+        Val::TreasureTab,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Open Treasure on new loot",
+        "Switches to the Treasure tab when enough items are still waiting for you, and goes back to the tab you were on when the pool is empty, unless you picked another tab. How many is Open Treasure at N drops. It waits while you are typing or a list is open. Off, the tab stays where you left it. The Treasure tab has to be on.",
+        Val::OpenTreasure,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Open Treasure at N drops",
+        "How many items still waiting for you open the Treasure tab. Fewer leave you on the tab you are on, and Lot and Pass stay on the card above the bar. From 1 to 10. Open Treasure on new loot turns the switch off entirely. The Treasure tab has to be on.",
+        Val::TreasureAt,
+        TREASURE_AT,
+        When::Now,
+    ),
+    row(
+        "Loot buttons on every tab",
+        "Shows Lot and Pass on a card above the tab bar while an item in the treasure pool is still waiting, on every tab except Treasure. The buttons act on the oldest item still waiting. Off, those buttons stay on the Treasure tab. Separate from Open Treasure on new loot.",
+        Val::LootBubbles,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Show battle and loot in All",
+        "Battle lines and item drops (finds, lots, obtains, gil found, and items lost) also show on All. Off, they stay on Battle & Loot.",
+        Val::BattleInAll,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Bestiary tab",
+        "Shows the Bestiary tab on the companion: monsters you have seen and defeated. Off, that tab is not in the row.",
+        Val::BestiaryTab,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Pets tab",
+        "Shows the Pets tab on the companion when Summoner, Beastmaster or Puppetmaster is your main job or your sub job. The page is the pet and its commands. Off, that tab is not in the row.",
+        Val::PetsTab,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Blue Magic tab",
+        "Saved for a later build. The tab stays hidden until that page is in. Off, it stays out then too.",
+        Val::BlueTab,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Fishing tab",
+        "Saved for a later build. The tab stays hidden until that page is in. Off, it stays out then too.",
+        Val::FishingTab,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Pet commands on tap",
+        PETS_TAP_HELP,
+        Val::PetsTap,
+        OFF_ON,
+        When::Now,
+    ),
+    row("Target card", target_card_help(true), Val::TargetCard, OFF_ON, When::Now),
+    row(
+        "Crossbar on the game screen",
+        "In gamepad mode, Hotbars also draws its crossbar on the game screen. Off by default: that window stays hidden, and the companion draws the layer you are holding. LT and RT still run the slots.",
+        Val::CrossbarTop,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Quest pin",
+        "Shows the pinned quest or mission's next step under the help line on the top screen. Off hides that line. The pin is kept.",
+        Val::QuestPin,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Map names",
+        "Names on the companion's map. On shows one name for each kind of monster, on the nearest of its dots, and keeps notable-monster names. Off leaves the dots. A tap on a dot still shows its name.",
+        Val::MapNames,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Map habitats",
+        "Shades the area where each monster kind has been seen on the companion's map. Off hides the shade. The marks are still kept, per zone, either way. A dot's Habitat button shows one kind.",
+        Val::MapHabitats,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Reset habitats",
+        "Forgets where monsters have been seen. This zone clears the zone you are standing in. All zones clears every saved map.",
+        Val::HabitatReset,
+        &[(1, "This zone"), (2, "All zones")],
+        When::Now,
+    ),
+    row(
+        "Guide line",
+        "Draws a line on the companion's map from you to a pin or a tracked target, along walkable ground when a path is found. Otherwise a straight line, and the map says so, with the distance and the compass point. It clears when you arrive, or when you tap empty map. Off draws no line.",
+        Val::MapGuide,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Pad focus",
+        "Select+R3 moves the controller between the game and the companion. Select is held back for a moment so that chord can form; releasing it sooner still hides windows. Select held does the same after a longer moment. R3 is first person on its own. B on the companion's top level comes back.",
+        Val::FocusCombo,
+        &[(0, "Select+R3"), (1, "Select held")],
+        When::Now,
+    ),
+    row(
+        "Swipe typing",
+        "Drag across letters to enter a word. The next suggestions sit on the preview line. A short tap still types one letter. Off leaves tap typing as it is.",
+        Val::Swipe,
+        OFF_ON,
+        When::Now,
+    ),
+    #[cfg(target_os = "android")]
+    row(
+        "Keyboard",
+        "The companion's Keyboard tab. Companion draws its own keys. Android shows a text box for the phone's keyboard (Gboard or another); Enter on that keyboard sends the line. Android's keyboard opens on the bottom screen only after a one-time setup on the device; otherwise it opens on the top screen.",
+        Val::AndroidKeyboard,
+        &[(0, "Companion"), (1, "Android")],
+        When::Now,
+    ),
+    row(
+        "Update check",
+        "On asks GitHub once a day whether a newer vana-thor release is out (github.com/Cocien/vana-thor) and shows it under Update on the title screen. Update there opens the release page in the browser; nothing is downloaded or installed by the app. No account or device detail is sent. Off asks nothing.",
+        Val::UpdateCheck,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Test builds",
+        "On also offers pre-releases (test builds) in the update check. A build that is itself a test build is offered them either way. Used when Update check is on.",
+        Val::UpdatePre,
+        OFF_ON,
+        When::Now,
+    ),
+    #[cfg(target_os = "android")]
+    row(
+        "Export diagnostics",
+        "Writes a file in Download. Diagnostics is displays, inputs and recent logs (vana-thor-diagnostics.txt). Config is the settings without passwords, tokens, logins or server addresses (vana-thor-config.json).",
+        Val::Export,
+        &[(1, "Diagnostics"), (2, "Config")],
+        When::Now,
+    ),
 ];
 
 /// `in_game`: the volumes are the Gameplay page's there, so the Sound page leaves them out. `modern`: the minimap's and
@@ -1302,12 +1352,38 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         ),
         #[cfg(target_os = "android")]
         row(
-            "Target card",
-            target_card_help(true),
-            TargetCard,
+            "Pets tab",
+            "Shows the Pets tab on the companion when Summoner, Beastmaster or Puppetmaster is your main job or your sub job. The page is the pet and its commands. Off, that tab is not in the row.",
+            PetsTab,
             OFF_ON,
             Now,
         ),
+        #[cfg(target_os = "android")]
+        row(
+            "Blue Magic tab",
+            "Saved for a later build. The tab stays hidden until that page is in. Off, it stays out then too.",
+            BlueTab,
+            OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Fishing tab",
+            "Saved for a later build. The tab stays hidden until that page is in. Off, it stays out then too.",
+            FishingTab,
+            OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Pet commands on tap",
+            PETS_TAP_HELP,
+            PetsTap,
+            OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row("Target card", target_card_help(true), TargetCard, OFF_ON, Now),
         #[cfg(target_os = "android")]
         row(
             "Crossbar on the game screen",
@@ -2523,6 +2599,10 @@ impl SettingsUi {
             Val::LootBubbles => self.s.thor_loot_bubbles as u32,
             Val::BattleInAll => self.s.thor_battle_in_all as u32,
             Val::BestiaryTab => self.s.thor_bestiary_tab as u32,
+            Val::PetsTab => self.s.thor_pets_tab as u32,
+            Val::BlueTab => self.s.thor_blue_tab as u32,
+            Val::FishingTab => self.s.thor_fishing_tab as u32,
+            Val::PetsTap => self.s.thor_pets_tap as u32,
             Val::TargetCard => self.s.thor_target_card as u32,
             Val::CrossbarTop => self.s.thor_crossbar_top as u32,
             Val::MapNames => self.s.thor_map_names as u32,
@@ -2679,6 +2759,10 @@ impl SettingsUi {
             Val::LootBubbles => self.s.thor_loot_bubbles = x != 0,
             Val::BattleInAll => self.s.thor_battle_in_all = x != 0,
             Val::BestiaryTab => self.s.thor_bestiary_tab = x != 0,
+            Val::PetsTab => self.s.thor_pets_tab = x != 0,
+            Val::BlueTab => self.s.thor_blue_tab = x != 0,
+            Val::FishingTab => self.s.thor_fishing_tab = x != 0,
+            Val::PetsTap => self.s.thor_pets_tap = x != 0,
             Val::TargetCard => self.s.thor_target_card = x != 0,
             Val::CrossbarTop => self.s.thor_crossbar_top = x != 0,
             Val::MapNames => self.s.thor_map_names = x != 0,
@@ -3499,7 +3583,8 @@ impl SettingsUi {
             .chain((0..EXTRA_TABS.len()).map(|t| (Kind::Extras, t)));
         let ours = pages
             .flat_map(|(k, t)| rows(k, t, self.in_game, self.s.modern_ui).iter())
-            .chain(MODERN_ONLY.iter().filter(|_| self.s.modern_ui)).chain(COMPANION_ROWS)
+            .chain(MODERN_ONLY.iter().filter(|_| self.s.modern_ui))
+            .chain(COMPANION_ROWS)
             .find(|r| r.label == label && (self.enhanced || !enhanced_row(&r.val)))
             // Exposure and White Point only while Tone Mapping is on (as on the Upscaling page).
             .filter(|r| !matches!(r.val, Val::ToneExposure | Val::ToneWhite) || self.s.tone_mapping != 0)
@@ -4392,6 +4477,36 @@ mod tests {
     fn target_card_help_mentions_a_tap_only_while_the_bestiary_tab_is_on() {
         assert!(target_card_help(true).contains("A tap opens the Bestiary card."));
         assert!(!target_card_help(false).contains("A tap opens"));
+    }
+
+    /// A fresh config runs pet commands on tap. The help names the same off line the Pets page shows,
+    /// the two-hour hold, and what Apply sends.
+    #[test]
+    fn pet_commands_on_tap_defaults_on_and_the_help_matches_the_page() {
+        let ui = SettingsUi::open(&Config::default(), [1280, 800]);
+        let (row, help) = ui.item("Pet commands on tap").expect("the row");
+        match row.ctl {
+            VCtl::Buttons(ref b) => {
+                assert_eq!(b.iter().find(|(n, _)| n == "ON").map(|(_, on)| *on), Some(true));
+            }
+            _ => panic!("Pet commands on tap is an on/off row"),
+        }
+        let found = ui.find("Pet commands on tap").expect("the row");
+        for line in [ui.row_help(&found), help] {
+            assert!(line.contains("On by default"), "{line}");
+            assert!(line.contains(super::super::thor_pets::TAP_HINT), "{line}");
+            assert!(line.contains("need a hold"), "{line}");
+            assert!(line.contains("automaton packets"), "{line}");
+        }
+        let off: Config = serde_json::from_str(r#"{"thor_pets_tap": false}"#).unwrap();
+        let off_ui = SettingsUi::open(&off, [1280, 800]);
+        let (row, _) = off_ui.item("Pet commands on tap").expect("the row");
+        match row.ctl {
+            VCtl::Buttons(ref b) => {
+                assert_eq!(b.iter().find(|(n, _)| n == "OFF").map(|(_, on)| *on), Some(true));
+            }
+            _ => panic!("Pet commands on tap is an on/off row"),
+        }
     }
 
     /// Upscaling offers FSR 3.1, External and DLSS only where they run; FSR 1 and Off always.

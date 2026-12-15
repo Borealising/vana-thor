@@ -4,7 +4,7 @@
 const TEXT_MM: f32 = 2.6;
 /// Smallest control, in millimetres. 7 mm is about 48 dp.
 const MIN_MM: f32 = 7.0;
-pub const TAB_COUNT: u32 = 14;
+pub const TAB_COUNT: u32 = 17;
 /// Chat sits on the bottom edge, next to Keyboard.
 pub const CHAT_TAB: u8 = 7;
 /// GM commands, in the bottom row's old "GM" slot.
@@ -21,6 +21,12 @@ pub const TREASURE_TAB: u8 = 11;
 pub const BESTIARY_TAB: u8 = 12;
 /// Hotbars' gamepad crossbar. On the bottom row after Bestiary. Always shown.
 pub const CROSSBAR_TAB: u8 = 13;
+/// Pet, commands and the job list. Shown on SMN, BST and PUP when the setting is on.
+pub const PETS_TAB: u8 = 14;
+/// Blue magic. Registered now; the page is not drawn yet, so the tab stays hidden.
+pub const BLUE_TAB: u8 = 15;
+/// Fishing. Registered now; the page is not drawn yet, so the tab stays hidden.
+pub const FISHING_TAB: u8 = 16;
 
 pub const WIKI_HOME: &str = "https://www.bg-wiki.com";
 
@@ -37,10 +43,24 @@ pub fn chip_slop_px(density: f32) -> f32 {
     8.0 * d
 }
 
-/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Chat, Wiki, GM, Camps, Time, Progress, Treasure, Bestiary, Crossbar.
+/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Chat, Wiki, GM, Camps, Time, Progress,
+/// Treasure, Bestiary, Crossbar, then the job tabs (Pets, Blue Magic, Fishing).
 pub const TOP_TABS: [u8; 4] = [0, 1, 2, 3];
-pub const BOTTOM_TABS: [u8; 10] =
-    [4, CHAT_TAB, 5, GM_TAB, CAMPS_TAB, TIME_TAB, PROGRESS_TAB, TREASURE_TAB, BESTIARY_TAB, CROSSBAR_TAB];
+pub const BOTTOM_TABS: [u8; 13] = [
+    4,
+    CHAT_TAB,
+    5,
+    GM_TAB,
+    CAMPS_TAB,
+    TIME_TAB,
+    PROGRESS_TAB,
+    TREASURE_TAB,
+    BESTIARY_TAB,
+    CROSSBAR_TAB,
+    PETS_TAB,
+    BLUE_TAB,
+    FISHING_TAB,
+];
 
 /// Which optional tabs are in the row. Time, Progress and Treasure are on unless a setting hides them.
 #[derive(Clone, Copy, Debug)]
@@ -50,11 +70,41 @@ pub struct Shown {
     pub progress: bool,
     pub treasure: bool,
     pub bestiary: bool,
+    /// Pets is on only for a pet job, and only when the caller sets this. [`Self::with_gm`] leaves it off
+    /// so L1/R1 and the bottom row stay as they were for every other job.
+    pub pets: bool,
+    /// Saved for a later build. The tab stays hidden until that page is drawn.
+    pub blue: bool,
+    /// Saved for a later build. The tab stays hidden until that page is drawn.
+    pub fishing: bool,
 }
 
 impl Shown {
+    /// Every optional flag on. Blue and Fishing are still hidden: their pages are not drawn yet.
+    pub fn all() -> Self {
+        Self {
+            gm: true,
+            time: true,
+            progress: true,
+            treasure: true,
+            bestiary: true,
+            pets: true,
+            blue: true,
+            fishing: true,
+        }
+    }
+
     pub fn with_gm(gm: bool) -> Self {
-        Self { gm, time: true, progress: true, treasure: true, bestiary: true }
+        Self {
+            gm,
+            time: true,
+            progress: true,
+            treasure: true,
+            bestiary: true,
+            pets: false,
+            blue: false,
+            fishing: false,
+        }
     }
 }
 
@@ -72,6 +122,16 @@ fn tab_shown(id: u8, shown: Shown) -> bool {
         return false;
     }
     if id == BESTIARY_TAB && !shown.bestiary {
+        return false;
+    }
+    if id == PETS_TAB {
+        return shown.pets;
+    }
+    // Blue and Fishing are registered. This stage does not draw them, so they stay out of the row
+    // even when the setting that will show them later is on.
+    if id == BLUE_TAB || id == FISHING_TAB {
+        // The flags are saved for the later pages. This stage does not draw them.
+        let _saved = (shown.blue, shown.fishing);
         return false;
     }
     #[cfg(not(feature = "dev-tools"))]
@@ -168,7 +228,7 @@ pub struct ScreenLayout {
 /// the density and a readable text size, and controls stay at least 7 mm.
 /// Every optional tab is treated as showing. Callers that know the settings use [`screen_for`].
 pub fn screen_layout(px: [u32; 2], density: f32) -> ScreenLayout {
-    screen_for(px, density, Shown { gm: true, time: true, progress: true, treasure: true, bestiary: true })
+    screen_for(px, density, Shown::all())
 }
 
 /// [`screen_layout`] for one panel. `shown` no longer changes the page rectangle: every tab lives
@@ -374,6 +434,9 @@ pub fn map_tools(layout: &ScreenLayout) -> MapTools {
 
 /// How many tabs the floating bar holds. A sixth visible pin is refused.
 pub const NAV_PIN_MAX: usize = 5;
+/// Saved pins. The bar still draws five. The extra slots keep a hidden job pin beside a full bar,
+/// so it can come back on that job without being evicted when the fifth visible pin is added.
+pub const NAV_PIN_SAVED: usize = NAV_PIN_MAX + 3;
 /// Companion glyph width in layout units. The chat measure uses the same figure.
 pub const GLYPH: f32 = 8.0;
 /// Extra width around a bar label, so the glyphs sit inside the slot.
@@ -640,6 +703,17 @@ pub fn loot_card(layout: &ScreenLayout, pill: [f32; 4]) -> LootCard {
 /// Map, Chat, Party, Gear, Items. Progress and Crossbar stay in the More sheet.
 pub const DEFAULT_NAV_PINS: [u8; 5] = [0, CHAT_TAB, 2, 1, 3];
 
+/// `ids` in a saved-pin row. Unused slots stay 0; `n` says how many count.
+pub const fn pin_slots(ids: &[u8]) -> [u8; NAV_PIN_SAVED] {
+    let mut out = [0u8; NAV_PIN_SAVED];
+    let mut i = 0;
+    while i < ids.len() && i < NAV_PIN_SAVED {
+        out[i] = ids[i];
+        i += 1;
+    }
+    out
+}
+
 /// Shown when a sixth pin is refused.
 pub const NAV_PIN_FULL: &str = "Five tabs are pinned";
 
@@ -669,8 +743,16 @@ pub fn tab_name(id: u8) -> &'static str {
         TREASURE_TAB => "Treasure",
         BESTIARY_TAB => "Bestiary",
         CROSSBAR_TAB => "Crossbar",
+        PETS_TAB => "Pets",
+        BLUE_TAB => "Blue Magic",
+        FISHING_TAB => "Fishing",
         _ => "",
     }
+}
+
+/// A tab whose place on a full bar is the last slots, so a returning job tab does not push Map aside.
+pub fn job_tab(id: u8) -> bool {
+    matches!(id, PETS_TAB | BLUE_TAB | FISHING_TAB)
 }
 
 /// `14 px` at 1240×1080, in layout units, scaled with the panel. The same factor scales the 48 px floor.
@@ -800,14 +882,14 @@ pub fn nav_geom(layout: &ScreenLayout, pins: &[u8], pin_n: u8, shrunk: bool, act
 pub struct SheetGeom {
     pub panel: [f32; 4],
     pub close: [f32; 4],
-    pub cells: [(u8, [f32; 4]); 14],
+    pub cells: [(u8, [f32; 4]); 17],
     pub n: u8,
 }
 
 /// Every tab this build shows, then any pinned tab it is hiding, so that pin can be removed.
 /// No allocation. The hidden ones are drawn grey.
-pub fn sheet_ids(shown: Shown, pins: &[u8], pin_n: u8) -> ([u8; 14], u8) {
-    let mut out = [0u8; 14];
+pub fn sheet_ids(shown: Shown, pins: &[u8], pin_n: u8) -> ([u8; 17], u8) {
+    let mut out = [0u8; 17];
     let mut n = 0u8;
     for id in 0..TAB_COUNT as u8 {
         if tab_shown(id, shown) && (n as usize) < out.len() {
@@ -815,7 +897,7 @@ pub fn sheet_ids(shown: Shown, pins: &[u8], pin_n: u8) -> ([u8; 14], u8) {
             n += 1;
         }
     }
-    for id in pins.iter().copied().take((pin_n as usize).min(pins.len()).min(NAV_PIN_MAX)) {
+    for id in pins.iter().copied().take((pin_n as usize).min(pins.len())) {
         if (n as usize) >= out.len() {
             break;
         }
@@ -831,7 +913,7 @@ pub fn nav_sheet(layout: &ScreenLayout, ids: &[u8], n: u8) -> SheetGeom {
     let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
     let (margin, h) = nav_metrics(layout);
     let cols = 4u32;
-    let n = (n as usize).min(14).min(ids.len());
+    let n = (n as usize).min(TAB_COUNT as usize).min(ids.len());
     let rows = (n as u32).div_ceil(cols).max(1);
     let gap = layout.gap.max(2.0);
     let panel_w = (lw - margin * 2.0).max(1.0);
@@ -839,7 +921,9 @@ pub fn nav_sheet(layout: &ScreenLayout, ids: &[u8], n: u8) -> SheetGeom {
     let title_h = h;
     let room = (lh - margin).max(title_h + h);
     let rows_room = (room - title_h - gap - margin).max(h);
-    let cell_h = ((rows_room - rows.saturating_sub(1) as f32 * gap) / rows as f32).clamp(8.0, h);
+    let cell_fit = (rows_room - rows.saturating_sub(1) as f32 * gap) / rows as f32;
+    // A fifth row on a short panel used to clamp back up to 8 and spill out of the card.
+    let cell_h = cell_fit.clamp(8.0, h).min(cell_fit.max(1.0));
     let panel_h = (title_h + gap + rows as f32 * cell_h + rows.saturating_sub(1) as f32 * gap + margin).min(lh);
     let x = ((lw - panel_w) * 0.5).max(0.0);
     let y = (lh - panel_h).max(0.0);
@@ -853,7 +937,7 @@ pub fn nav_sheet(layout: &ScreenLayout, ids: &[u8], n: u8) -> SheetGeom {
         close_s.min((x + panel_w - SHEET_RADIUS - close_x).max(8.0)),
         (title_h - gap).max(8.0),
     ];
-    let mut cells = [(0u8, [0.0f32; 4]); 14];
+    let mut cells = [(0u8, [0.0f32; 4]); 17];
     let grid_y = y + title_h + gap * 0.5;
     for i in 0..n {
         let col = (i as u32 % cols) as f32;
@@ -929,10 +1013,11 @@ pub fn nav_hit(bar: &NavGeom, sheet: Option<&SheetGeom>, p: [f32; 2]) -> Option<
     None
 }
 
-/// Drop unknown ids, duplicates, and a tab this build can never show. Keep at most five.
+/// Drop unknown ids, duplicates, and a tab this build can never show. Keep at most [`NAV_PIN_SAVED`].
 /// Order is the saved order. Camps is dropped in a release build, where the sheet cannot unpin it.
-pub fn sanitize_pins(saved: &[u8]) -> ([u8; 5], u8) {
-    let mut out = [0u8; 5];
+/// The bar draws five; the extra slots are a hidden job pin sitting beside those five.
+pub fn sanitize_pins(saved: &[u8]) -> ([u8; NAV_PIN_SAVED], u8) {
+    let mut out = [0u8; NAV_PIN_SAVED];
     let mut n = 0u8;
     for id in saved {
         if *id >= TAB_COUNT as u8 {
@@ -945,7 +1030,7 @@ pub fn sanitize_pins(saved: &[u8]) -> ([u8; 5], u8) {
         if out[..n as usize].contains(id) {
             continue;
         }
-        if n as usize >= NAV_PIN_MAX {
+        if n as usize >= NAV_PIN_SAVED {
             break;
         }
         out[n as usize] = *id;
@@ -955,29 +1040,67 @@ pub fn sanitize_pins(saved: &[u8]) -> ([u8; 5], u8) {
 }
 
 /// Pins that are actually drawn. A hidden tab stays in the saved row and comes back when it is shown.
+/// Fewer than five visible pins keep the saved order. A full bar that includes a job tab, or a bar
+/// that would pass five because a hidden job pin came back, puts those job tabs in the last slots.
+/// A pet job coming back does not shove Map out of the first place.
 pub fn visible_pins(pins: &[u8], n: u8, shown: Shown) -> ([u8; 5], u8) {
-    let mut out = [0u8; 5];
-    let mut k = 0u8;
-    for id in pins.iter().take((n as usize).min(NAV_PIN_MAX)) {
-        if tab_shown(*id, shown) && (k as usize) < NAV_PIN_MAX {
-            out[k as usize] = *id;
-            k += 1;
+    let mut shown_ids = [0u8; NAV_PIN_SAVED];
+    let mut sn = 0usize;
+    for id in pins.iter().copied().take((n as usize).min(pins.len())) {
+        if tab_shown(id, shown) && sn < shown_ids.len() {
+            shown_ids[sn] = id;
+            sn += 1;
         }
     }
-    (out, k)
+    let full = sn >= NAV_PIN_MAX && shown_ids[..sn].iter().any(|id| job_tab(*id));
+    if !full {
+        let k = sn.min(NAV_PIN_MAX);
+        let mut out = [0u8; 5];
+        out[..k].copy_from_slice(&shown_ids[..k]);
+        return (out, k as u8);
+    }
+    let mut plain = [0u8; NAV_PIN_SAVED];
+    let mut jobs = [0u8; NAV_PIN_SAVED];
+    let (mut pn, mut jn) = (0usize, 0usize);
+    for id in shown_ids[..sn].iter().copied() {
+        if job_tab(id) {
+            jobs[jn] = id;
+            jn += 1;
+        } else {
+            plain[pn] = id;
+            pn += 1;
+        }
+    }
+    let job_n = jn.min(NAV_PIN_MAX);
+    let plain_n = NAV_PIN_MAX - job_n;
+    let mut out = [0u8; 5];
+    let mut i = 0usize;
+    for id in plain.into_iter().take(plain_n) {
+        out[i] = id;
+        i += 1;
+    }
+    for id in jobs.into_iter().take(job_n) {
+        out[i] = id;
+        i += 1;
+    }
+    (out, i as u8)
 }
 
-fn drop_pin_at(cur: &mut [u8; 5], n: u8, i: usize) -> u8 {
+fn drop_pin_at(cur: &mut [u8; NAV_PIN_SAVED], n: u8, i: usize) -> u8 {
     let n = n as usize;
     for j in i..n.saturating_sub(1) {
         cur[j] = cur[j + 1];
+    }
+    if n > 0 {
+        cur[n - 1] = 0;
     }
     n.saturating_sub(1) as u8
 }
 
 /// Pin or unpin `id`. A hidden pin does not count toward five. `Err` is a sixth visible pin:
-/// the row is unchanged. When the five slots are full of a mix, a new visible pin replaces a hidden one.
-pub fn toggle_pin(pins: &[u8], n: u8, id: u8, shown: Shown) -> Result<([u8; 5], u8), ()> {
+/// the row is unchanged. A hidden pin that is not a job tab still gives up its place when the
+/// five drawn slots are full. A hidden job pin stays, so Pets pinned on SMN is there again on SMN.
+pub fn toggle_pin(pins: &[u8], n: u8, id: u8, shown: Shown) -> Result<([u8; NAV_PIN_SAVED], u8), ()> {
     if id >= TAB_COUNT as u8 {
         return Err(());
     }
@@ -997,11 +1120,21 @@ pub fn toggle_pin(pins: &[u8], n: u8, id: u8, shown: Shown) -> Result<([u8; 5], 
     if visible >= NAV_PIN_MAX {
         return Err(());
     }
-    while n as usize >= NAV_PIN_MAX {
-        let Some(i) = cur[..n as usize].iter().position(|p| !tab_shown(*p, shown)) else {
+    while (n as usize) >= NAV_PIN_SAVED {
+        let Some(i) = cur[..n as usize].iter().position(|p| !tab_shown(*p, shown) && !job_tab(*p)) else {
             return Err(());
         };
         n = drop_pin_at(&mut cur, n, i);
+    }
+    // The drawn bar is full of a mix. A hidden non-job pin gives up its slot. A job pin stays
+    // in the saved row, past the five that are drawn.
+    if (n as usize) >= NAV_PIN_MAX
+        && let Some(i) = cur[..n as usize].iter().position(|p| !tab_shown(*p, shown) && !job_tab(*p))
+    {
+        n = drop_pin_at(&mut cur, n, i);
+    }
+    if (n as usize) >= NAV_PIN_SAVED {
+        return Err(());
     }
     cur[n as usize] = id;
     Ok((cur, n + 1))
@@ -3419,11 +3552,15 @@ pub fn target_card(
         ceiling = ceiling.max(h[1] + h[3] + gap);
     }
     let avail = (floor - ceiling).max(0.0);
-    // One row of the page stays above the strip. A pool row is a little taller than the touch
+    // One row of the page stays above a footer. A pool row is a little taller than the touch
     // target; Chat's lines are shorter, so the same reserve still leaves several of them.
+    // Pets has no footer. It passes the header, the chips and two rows as `head`, and the strip
+    // drops to one line when the full card would cover that band. It is not drawn when one line
+    // would leave fewer than those two rows.
     let keep = (layout.target * 1.15).max(28.0);
     let room = (avail - keep).max(0.0);
-    if foot.is_some() && room + 0.5 < one_h {
+    let pets_band = head.filter(|r| r[3] > 1.0).is_some() && foot.is_none();
+    if (foot.is_some() && room + 0.5 < one_h) || (pets_band && avail + 0.5 < one_h) {
         let empty = [0.0; 4];
         return TargetGeom {
             card: empty,
@@ -3438,8 +3575,9 @@ pub fn target_card(
             hidden: true,
         };
     }
-    // The full strip when one row still fits above the footer. Otherwise one line.
-    let one_line = foot.is_some() && room + 0.5 < full_h(1);
+    // The full strip when one row still fits above the footer, or when the Pets band still holds
+    // the full card. Otherwise one line.
+    let one_line = (foot.is_some() && room + 0.5 < full_h(1)) || (pets_band && avail + 0.5 < full_h(1));
     let cap = if foot.is_some() { room } else { avail };
     let (want_drops, height) = if one_line {
         (0u8, one_h.min(cap.max(row)))
@@ -3459,9 +3597,7 @@ pub fn target_card(
     let height = (floor - top).max(2.0).min(height.max(2.0));
     let mut left = (body[0] + margin).max(numbers[0] + numbers[2]);
     let mut right = body[0] + body[2] - margin;
-    let meets = |y: f32, h: f32, r: [f32; 4]| {
-        h > 0.0 && r[3] > 1.0 && r[2] > 1.0 && y < r[1] + r[3] && y + h > r[1]
-    };
+    let meets = |y: f32, h: f32, r: [f32; 4]| h > 0.0 && r[3] > 1.0 && r[2] > 1.0 && y < r[1] + r[3] && y + h > r[1];
     for obstacle in [map.tools, map.done] {
         if meets(top, height, obstacle) {
             right = right.min(obstacle[0] - gap);
@@ -3611,7 +3747,7 @@ mod tests {
             assert!(x[2] + 0.4 >= tools.close[2].min(tools.close[3]), "X fills the plate {x:?}");
             assert!(!overlaps(x, title_box(tools.card, tools.close, "Map", 0.0)), "X covers Map {px:?}");
 
-            let shown = Shown { gm: true, time: true, progress: true, treasure: true, bestiary: true };
+            let shown = Shown::all();
             let (ids, n) = sheet_ids(shown, &[], 0);
             let sheet = nav_sheet(&l, &ids, n);
             let sx = sheet_x(sheet.panel, sheet.close);
@@ -3695,7 +3831,16 @@ mod tests {
                 step_shown(
                     GM_TAB,
                     1,
-                    Shown { gm: true, time: false, progress: false, treasure: false, bestiary: false }
+                    Shown {
+                        gm: true,
+                        time: false,
+                        progress: false,
+                        treasure: false,
+                        bestiary: false,
+                        pets: false,
+                        blue: false,
+                        fishing: false,
+                    }
                 ),
                 CROSSBAR_TAB,
                 "Crossbar stays in the row when the other bottom tabs are hidden"
@@ -3706,8 +3851,9 @@ mod tests {
         assert!(ids[..n as usize].iter().all(|id| *id != GM_TAB));
         let (on, on_n) = sheet_ids(Shown::with_gm(true), &[], 0);
         assert!(on[..on_n as usize].contains(&GM_TAB));
-        // GM is on here. The only tab a release build still hides is Camps.
-        let hidden = usize::from(!cfg!(feature = "dev-tools"));
+        // GM is on. with_gm leaves Pets off, and Blue and Fishing are not drawn yet. A release build
+        // also hides Camps.
+        let hidden = usize::from(!cfg!(feature = "dev-tools")) + 3;
         assert_eq!(on_n as usize, TAB_COUNT as usize - hidden);
     }
 
@@ -3754,8 +3900,17 @@ mod tests {
         assert!(tall.portrait && !tall.rails && !tall.menu, "{tall:?}");
         let phone = screen_layout([800, 480], 3.0);
         assert!(!phone.menu, "a short panel still uses the floating bar {phone:?}");
-        let full = Shown { gm: true, time: true, progress: true, treasure: true, bestiary: true };
-        let bare = Shown { gm: false, time: false, progress: false, treasure: false, bestiary: false };
+        let full = Shown::all();
+        let bare = Shown {
+            gm: false,
+            time: false,
+            progress: false,
+            treasure: false,
+            bestiary: false,
+            pets: false,
+            blue: false,
+            fishing: false,
+        };
         let wide_page = screen_for([900, 1200], 2.0, full);
         let slim_page = screen_for([900, 1200], 2.0, bare);
         assert_eq!(wide_page.body, slim_page.body, "hiding tabs does not shrink the page");
@@ -3819,7 +3974,7 @@ mod tests {
                 chrome.push(bar.more);
                 chrome.push(bar.shrink);
                 no_overlap(&chrome);
-                let shown = Shown { gm: true, time: true, progress: true, treasure: true, bestiary: true };
+                let shown = Shown::all();
                 let (ids, n) = sheet_ids(shown, &[], 0);
                 let sheet = nav_sheet(&l, &ids, n);
                 let mut cells = Vec::new();
@@ -5021,10 +5176,12 @@ mod tests {
     #[test]
     fn a_sixth_pin_is_refused_and_an_unpin_frees_the_slot() {
         let on = Shown::with_gm(true);
-        let mut pins = DEFAULT_NAV_PINS;
-        let mut n = 5u8;
+        let (mut pins, mut n) = sanitize_pins(&DEFAULT_NAV_PINS);
         assert!(toggle_pin(&pins, n, PROGRESS_TAB, on).is_err(), "five pins, Progress is a sixth");
-        assert_eq!(sanitize_pins(&[0, 7, 2, 1, 3, PROGRESS_TAB]).1, 5, "a saved sixth is dropped");
+        let (six, sn) = sanitize_pins(&[0, 7, 2, 1, 3, PROGRESS_TAB]);
+        assert_eq!(sn, 6, "a saved sixth is kept so a hidden job pin can sit beside five");
+        assert_eq!(visible_pins(&six, sn, on).1, 5, "the bar still draws five");
+        assert_eq!(sanitize_pins(&(0..20).map(|i| i as u8).collect::<Vec<_>>()).1, NAV_PIN_SAVED as u8);
         (pins, n) = toggle_pin(&pins, n, CHAT_TAB, on).unwrap();
         assert_eq!(n, 4);
         assert!(!pins[..n as usize].contains(&CHAT_TAB));
@@ -5049,6 +5206,67 @@ mod tests {
     }
 
     #[test]
+    fn a_job_pin_takes_the_last_slot_when_the_bar_is_full() {
+        let mut on = Shown::with_gm(true);
+        on.pets = true;
+        let saved = [0u8, PETS_TAB, CHAT_TAB, 2, 1];
+        let (vis, n) = visible_pins(&saved, 5, on);
+        assert_eq!(n, 5);
+        assert_eq!(&vis[..], &[0, CHAT_TAB, 2, 1, PETS_TAB]);
+        on.pets = false;
+        let (vis, n) = visible_pins(&saved, 5, on);
+        assert_eq!(n, 4, "a hidden job pin does not count, and the rest keep their order");
+        assert_eq!(&vis[..n as usize], &[0, CHAT_TAB, 2, 1]);
+    }
+
+    #[test]
+    fn a_hidden_job_pin_stays_beside_five_visible_and_returns_last() {
+        let mut on = Shown::with_gm(true);
+        on.pets = true;
+        let (pins, n) = toggle_pin(&DEFAULT_NAV_PINS, 5, 3, on).unwrap();
+        assert_eq!(n, 4, "unpin Items");
+        let (pins, n) = toggle_pin(&pins, n, PETS_TAB, on).unwrap();
+        assert!(pins[..n as usize].contains(&PETS_TAB));
+        assert_eq!(visible_pins(&pins, n, on).1, 5);
+        on.pets = false;
+        let (vis, vn) = visible_pins(&pins, n, on);
+        assert_eq!(vn, 4);
+        assert!(!vis[..vn as usize].contains(&PETS_TAB));
+        let (pins, n) = toggle_pin(&pins, n, 3, on).unwrap();
+        assert!(pins[..n as usize].contains(&PETS_TAB), "the hidden Pets pin is not evicted");
+        assert!(pins[..n as usize].contains(&3));
+        assert!(n > NAV_PIN_MAX as u8);
+        let (vis, vn) = visible_pins(&pins, n, on);
+        assert_eq!(vn, 5);
+        assert_eq!(vis[4], 3, "Items fills the bar while Pets is hidden");
+        assert!(!vis[..vn as usize].contains(&PETS_TAB));
+        on.pets = true;
+        let (vis, vn) = visible_pins(&pins, n, on);
+        assert_eq!(vn, 5);
+        assert_eq!(&vis[..], &[0, CHAT_TAB, 2, 1, PETS_TAB], "Pets takes the last slot");
+        assert!(pins[..n as usize].contains(&3), "Items stays saved");
+        on.pets = false;
+        let (vis, vn) = visible_pins(&pins, n, on);
+        assert_eq!(vis[4], 3, "Items is back in the last slot off the pet job");
+        assert_eq!(vn, 5);
+    }
+
+    #[test]
+    fn a_full_sheet_stays_inside_a_short_panel() {
+        for density in [2.0_f32, 2.5, 3.0] {
+            let l = screen_layout([800, 480], density);
+            let ids: Vec<u8> = (0..TAB_COUNT as u8).collect();
+            let sheet = nav_sheet(&l, &ids, TAB_COUNT as u8);
+            assert_eq!(sheet.n, TAB_COUNT as u8);
+            assert!(sheet.n.div_ceil(4) >= 5, "seventeen tabs are five rows");
+            assert!(holds([0.0, 0.0, l.size[0] as f32, l.size[1] as f32], sheet.panel), "panel on screen");
+            for (_, r) in sheet.cells.iter().take(sheet.n as usize) {
+                assert!(holds(sheet.panel, *r), "cell inside the panel {r:?} d={density}");
+            }
+        }
+    }
+
+    #[test]
     fn default_bar_is_map_chat_party_gear_items() {
         assert_eq!(DEFAULT_NAV_PINS, [0, CHAT_TAB, 2, 1, 3]);
         assert_eq!(DEFAULT_NAV_PINS.map(tab_name), ["Map", "Chat", "Party", "Gear", "Items"]);
@@ -5059,7 +5277,16 @@ mod tests {
         assert!(ids[..n as usize].contains(&PROGRESS_TAB), "Progress stays in the More sheet");
         assert!(ids[..n as usize].contains(&CROSSBAR_TAB), "Crossbar stays in the More sheet");
         // Gear and Items have no hide setting. A bar of the default still draws all five.
-        let hidden = Shown { gm: false, time: false, progress: false, treasure: false, bestiary: false };
+        let hidden = Shown {
+            gm: false,
+            time: false,
+            progress: false,
+            treasure: false,
+            bestiary: false,
+            pets: false,
+            blue: false,
+            fishing: false,
+        };
         let (vis, vn) = visible_pins(&DEFAULT_NAV_PINS, 5, hidden);
         assert_eq!(vn, 5);
         assert_eq!(vis, DEFAULT_NAV_PINS);
@@ -5079,7 +5306,7 @@ mod tests {
     fn nav_pins_round_trip_and_a_missing_row_is_the_default() {
         let (pins, n) = sanitize_pins(&DEFAULT_NAV_PINS);
         assert_eq!(n, 5);
-        assert_eq!(pins, DEFAULT_NAV_PINS);
+        assert_eq!(&pins[..n as usize], &DEFAULT_NAV_PINS);
         let (empty, en) = sanitize_pins(&[]);
         assert_eq!(en, 0, "an explicit empty row stays empty");
         assert_eq!(empty[0], 0);
@@ -5123,7 +5350,7 @@ mod tests {
         let on_btn = [shrunk.pill[0] + 4.0, shrunk.pill[1] + 4.0];
         assert_eq!(nav_hit(&shrunk, None, on_btn), Some(NavHit::Shrink));
         assert!(nav_hit(&shrunk, None, page).is_none());
-        let shown = Shown { gm: true, time: true, progress: true, treasure: true, bestiary: true };
+        let shown = Shown::all();
         let (ids, n) = sheet_ids(shown, &[], 0);
         let sheet = nav_sheet(&layout, &ids, n);
         assert_eq!(sheet.n, n);
