@@ -165,14 +165,29 @@ impl Sprite {
     }
 }
 
-/// One cell's texels with a border of one texel round them: the texels next to the cell's rectangle in its image,
-/// wrapping past the image's edge as the UI sampler does, in the colour of the cell's nearest edge. Drawn with the
-/// uv one texel in, a filtered sample at the cell's edge mixes in the texels the game's own draw of the cell from its
-/// image mixes in, in both UIs (the classic UI's sampler repeats, egui's clamps; neither is reached). The colour and
-/// the alpha test are still per texel here, where the game applies them after filtering, so the edge's alpha can
-/// still differ from the game's for blend-off and opaque cells.
-/// The border is for drawing the cell over its own corners; a cell tiled past its texels (a window's background,
-/// `UiBatch::push_cell_rect`) must be drawn from its image with wrapping, not from this.
+/// One cell's texels with a border of one texel round them, drawn with the uv one texel in, so what a filtered sample
+/// at the cell's edge mixes in is the border, whatever the sampler does past a texture's edge (the classic UI's
+/// repeats, egui's clamps; neither is reached).
+///
+/// Ours, not retail's. Retail magnifies UI textures with POINT and minifies with LINEAR (FUN_10161b70 in 30261204_0,
+/// the UI pass's states), so an enlarged sprite there mixes in no neighbour at all. Both our UIs filter linearly
+/// either way, so the border is chosen to add no line at the cell's edge rather than to copy retail's texels:
+/// - a texel beside the cell inside its image is that texel in the edge's colour (bled if transparent, below): what
+///   linear minification mixes in, as retail's does;
+/// - past the image's edge it is the cell's own edge texel, not the image's far side. Seen at 8x on 2026-12-15 with
+///   the wrapped border: keytops3 516, the home point crystal, is one turned blend-off cell over its whole 32 x 32
+///   image (maphp), whose bottom row is the crystal's tip and whose top row is empty, so the tip was mixed into the
+///   top edge and the blend-off cut drew it solid, a hairline beside the crystal (both UIs); keytops3 501's first
+///   frame cell ends at its image's right edge (buttonto, u 16..63 of 64), so column 0's half-transparent texels
+///   made a faint line at the button's seam (clear in the classic UI, barely seen in the modern one);
+/// - a transparent border texel takes the colour of the cell's edge texel beside it (alpha bleeding). The classic
+///   UI filters straight colour and alpha, so a transparent neighbour's own colour shows through at an enlarged
+///   cell's edge (the modern UI premultiplies, so it does not): 501's second frame cell ends beside transparent
+///   black texels (buttonto u 40), which would darken the button's right edge there.
+///
+/// The colour and the alpha test are still per texel here, applied before filtering. The border is for drawing the
+/// cell over its own corners; a cell tiled past its texels (a window's background, `UiBatch::push_cell_rect`) must be
+/// drawn from its image with wrapping, not from this.
 fn bake_cell(c: &Cell, img: &UiImage, origin: [i16; 2]) -> Option<BakedCell> {
     let (w, h) = (c.size[0].max(1) as u32, c.size[1].max(1) as u32);
     let (bw, bh) = (w + 2, h + 2);
@@ -201,8 +216,14 @@ fn bake_cell(c: &Cell, img: &UiImage, origin: [i16; 2]) -> Option<BakedCell> {
                 let bottom = col[2][i] + (col[3][i] - col[2][i]) * fx;
                 top + (bottom - top) * fy
             });
-            let u = (c.uv[0] as i64 + tx).rem_euclid(iw as i64) as u32;
-            let v = (c.uv[1] as i64 + ty).rem_euclid(ih as i64) as u32;
+            // A border texel past the image's edge is the cell's own edge texel; the cell's texels themselves wrap as
+            // the UI sampler's ADDRESSU/V = WRAP does.
+            let src = |t: i64, n: u32, at: u16, len: u32| -> u32 {
+                let outside = (t < 0 || t >= len as i64) && !(0..n as i64).contains(&(at as i64 + t));
+                let t = if outside { t.clamp(0, len as i64 - 1) } else { t };
+                (at as i64 + t).rem_euclid(n as i64) as u32
+            };
+            let (u, v) = (src(tx, iw, c.uv[0], w), src(ty, ih, c.uv[1], h));
             let si = ((v * img.width + u) * 4) as usize;
             let Some(s) = img.rgba.get(si..si + 4) else { continue };
             let p: [f32; 4] = std::array::from_fn(|i| (s[i] as f32 / 255.0 * k[i]).min(1.0));
@@ -217,6 +238,19 @@ fn bake_cell(c: &Cell, img: &UiImage, origin: [i16; 2]) -> Option<BakedCell> {
             for i in 0..4 {
                 rgba[di + i] = (p[i] * 255.0).round() as u8;
             }
+        }
+    }
+    // Alpha bleeding: a transparent border texel takes the colour of the cell's texel beside it (see above: 501).
+    for by in 0..bh {
+        for bx in 0..bw {
+            let inside = (1..bw - 1).contains(&bx) && (1..bh - 1).contains(&by);
+            let di = ((by * bw + bx) * 4) as usize;
+            if inside || rgba[di + 3] != 0 {
+                continue;
+            }
+            let ei = ((by.clamp(1, bh - 2) * bw + bx.clamp(1, bw - 2)) * 4) as usize;
+            let edge = [rgba[ei], rgba[ei + 1], rgba[ei + 2]];
+            rgba[di..di + 3].copy_from_slice(&edge);
         }
     }
     let (mut u0, mut u1) = (1.0 / bw as f32, (bw - 1) as f32 / bw as f32);
@@ -650,8 +684,8 @@ mod tests {
         assert_eq!(s.cells[0].corners, [[0.0, 7.0], [9.0, 0.0], [7.0, 16.0], [16.0, 9.0]]);
     }
 
-    /// The border is the texels beside the cell in its image (wrapping past the image's edge, as the sampler does), in
-    /// its nearest edge's colour, so a filtered sample at the cell's edge mixes in what the game's draw mixes in.
+    /// The border is the texels beside the cell in its image, in its nearest edge's colour; past the image's edge it is
+    /// the cell's own edge texel, not the image's far side.
     #[test]
     fn bake_borders_the_cell_with_its_neighbours() {
         let mut c =
@@ -667,13 +701,40 @@ mod tests {
         let mid = row(1);
         assert_eq!(mid.iter().map(|p| p[3]).collect::<Vec<_>>(), [10, 20, 30, 40]);
         assert!(mid[0][0] > mid[0][2] && mid[3][2] > mid[3][0], "{mid:?}");
-        // The image is one row high, so the rows above and below wrap to it.
+        // The image is one row high, so the rows above and below are past its edge: the cell's own rows.
         assert_eq!(row(0), mid);
         assert_eq!(row(2), mid);
-        // At the image's left edge the left border wraps to its last texel.
+        // At the image's left edge the left border is the cell's own first texel (10), not the image's last (40).
         c.uv = [0, 0];
         let e = bake(c, &px);
-        assert_eq!(e.rgba[4 * 4 + 3], 40);
+        assert_eq!(e.rgba[4 * 4 + 3], 10);
+    }
+
+    /// keytops3 516's case: a blend-off cell over its whole image, empty in its top row and solid in its bottom one.
+    /// The border above the cell is its own empty top row, so nothing of the bottom is mixed into the top edge.
+    #[test]
+    fn bake_border_does_not_wrap_past_the_image() {
+        let mut c = cell([0, 0, 2, 1], WHITE, 0);
+        (c.size, c.corners) = ([1, 2], [[0, 0], [1, 0], [0, 2], [1, 2]]);
+        let img = UiImage { width: 1, height: 2, rgba: vec![0, 0, 0, 0, 90, 120, 200, 255] };
+        let b = Sprite { cells: vec![c] }.bake(&HashMap::from([("t".to_string(), img)])).unwrap().cells.remove(0);
+        assert_eq!(b.size, [3, 4]);
+        let a = |x: usize, y: usize| b.rgba[(y * 3 + x) * 4 + 3];
+        assert_eq!((a(1, 0), a(1, 1), a(1, 2), a(1, 3)), (0, 0, 255, 255));
+    }
+
+    /// A transparent border texel takes the colour of the cell's texel beside it (keytops3 501's right edge, beside
+    /// transparent black): its alpha stays 0, so the classic UI's straight filtering mixes in no other colour.
+    #[test]
+    fn bake_bleeds_the_edge_colour_into_a_transparent_border() {
+        let mut c = cell([1, 0, 1, 0], WHITE, 0);
+        c.uv = [1, 0];
+        // Texel 0 transparent blue, 1 and 2 opaque red (the cell), 3 transparent green.
+        let px = [0, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 0];
+        let b = bake(c, &px);
+        let at = |x: usize| b.rgba[(4 + x) * 4..][..4].to_vec();
+        assert_eq!((at(0), at(3)), (vec![255, 0, 0, 0], vec![255, 0, 0, 0]));
+        assert_eq!(at(1), [255, 0, 0, 255]);
     }
 
     /// A subtracted cell's stand-in is black, as opaque as the cell is bright.
@@ -704,6 +765,10 @@ mod tests {
         let px = inner(c, &c.rgba);
         let shown = px.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
         assert!(shown * 4 > px.len() / 4, "{shown} of {:?}", c.size);
+        // Its image's bottom row is the crystal's tip and its top row is empty: the border above the top edge is the
+        // top row, not the tip (the hairline beside it at 8x when it wrapped).
+        let top = &c.rgba[..c.size[0] as usize * 4];
+        assert!(top.as_chunks::<4>().0.iter().all(|p| p[3] == 0), "{top:?}");
     }
 
     /// A library is found by its name as the files pad it (16 bytes) and in any case, and through lang_lib's

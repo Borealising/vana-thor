@@ -41,11 +41,22 @@ Nothing of retail's is claimed: the game has no mods.
   turned cell (516, 525, 526) that pair is a diagonal, so its placement of those differs; whether retail's does was not
   read (its FUN_101ee7b0 citation is from a build before 30261102_0). Tested with the game's files
   (`hud_sprite_info_reads_the_game`, which also runs hud.md's example; skipped where the game is not installed).
-- Each baked cell has a border of one texel: the texels beside it in its image, wrapping past the image's edge, in its
-  nearest edge's colour; its uv sit one texel in (`bake_cell`). The game draws a cell straight from its image, so a
-  filtered sample at the cell's edge mixes in the image's next texel. A cell baked alone instead mixed in its own far
-  edge in the classic UI (its sampler repeats) and its own edge texel in the modern one (egui clamps); with the
-  border both mix in the neighbour (`bake_borders_the_cell_with_its_neighbours`). The colour and the alpha test are
-  still baked per texel, where the game applies them after filtering, so a blend-off or opaque cell's edge alpha can
-  still differ. Only for a cell drawn over its own corners: a tiled piece (a window's background) is drawn from its
-  image with wrapping.
+- Each baked cell has a border of one texel, its uv one texel in (`bake_cell`), so what a filtered sample at the
+  cell's edge mixes in is the border in both UIs, whatever their samplers do past a texture's edge (the classic UI
+  repeats, egui clamps). Ours, not retail's: retail magnifies UI textures with POINT and minifies with LINEAR
+  (FUN_10161b70 in 30261204_0, the UI pass's states), so an enlarged sprite there mixes in nothing; both our UIs
+  filter linearly (`render::ui`'s sampler, `Modern::texture`'s LINEAR). The border is chosen to add no edge line:
+  - beside the cell inside its image: that texel in the edge's colour (bled if transparent): what minification
+    mixes in, as retail's does
+    (`bake_borders_the_cell_with_its_neighbours`);
+  - past the image's edge: the cell's own edge texel, not the image's far side
+    (`bake_border_does_not_wrap_past_the_image`). Wrapped, as first written, it drew at 8x (seen 2026-12-15) a
+    hairline beside keytops3 516 (the crystal's tip, its image's bottom row, mixed into the empty top edge and cut
+    solid; both UIs) and a faint line at keytops3 501's seam (its first frame cell ends at buttonto's right edge;
+    clear in the classic UI, barely seen in the modern one);
+  - transparent: the colour of the cell's edge texel beside it, alpha 0 (alpha bleeding;
+    `bake_bleeds_the_edge_colour_into_a_transparent_border`). The classic UI filters straight colour and alpha, so
+    a transparent neighbour's colour shows at an enlarged edge: 501's second frame cell ends beside transparent
+    black (buttonto u 40). The modern UI premultiplies and is not affected.
+  Only for a cell drawn over its own corners: a tiled piece (a window's background) is drawn from its image with
+  wrapping.
