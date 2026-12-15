@@ -247,6 +247,22 @@ On the Thor the bottom screen is display 4 (1240×1080, flagged as a presentatio
 means Android exposed only one display to the app. Rust then logs `thor: companion surface <W>x<H> <format>` once
 the bottom screen is drawing.
 
+## Companion window on PC
+
+On Windows and Linux the companion pages can open in a second window of the game. It is off until you turn
+**Companion window** on in Settings, or start with `--companion-window`. The window is titled
+"vana-client companion". It opens beside the game when the monitor has room, otherwise over it, and it remembers
+where you left it. The default size is the Thor's bottom screen, 1240×1080, and it can be resized.
+
+Left click is a touch. The wheel scrolls the list under the pointer. Right click is Back. Typing works in the
+text fields (chat, find, pin names) while that window is focused. The game window's mouse and keyboard stay on
+the game.
+
+Closing the companion window hides it until the next time the game starts, as long as the setting stays on.
+Closing the game closes both. The Wiki tab opens the page in your browser. Settings that exist only on the Thor,
+such as moving the crossbar onto the game screen, stay as they are there; the held crossbar layer still follows
+the gamepad.
+
 ## How it works
 
 - `android/app/src/main/java/org/vanaclient/ThorScreen.java` finds the other display with `DisplayManager`, shows a

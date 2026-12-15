@@ -1652,7 +1652,6 @@ impl Model {
 
     /// `apply`, with each event's arrival time (same length as `events`; a missing stamp is the frame clock).
     /// Fling speed is measured over these, so a frame that carries several samples still reads their spacing.
-    #[cfg(any(test, target_os = "android"))]
     pub fn apply_stamped(
         &mut self,
         w: Option<&mut super::World>,
@@ -1667,7 +1666,6 @@ impl Model {
     }
 
     /// The companion is animating a fling: pace it like a touch.
-    #[cfg(any(test, target_os = "android"))]
     pub(super) fn flinging(&self) -> bool {
         self.fling.active()
     }
@@ -1898,8 +1896,62 @@ impl Model {
         self.down_at.is_some()
     }
 
+    /// Chat, find, a pin name, or another companion text field is up, so the desktop window's keys go there.
+    #[cfg(not(target_os = "android"))]
+    pub(super) fn accepts_keys(&self) -> bool {
+        self.pin_edit.is_some()
+            || self.finding()
+            || self.typing_search()
+            || self.ask.is_some()
+            || self.tell.is_some()
+            || self.tab == 4
+    }
+
+    /// Characters from the desktop window's keyboard or IME. The on-screen keys use the same path.
+    #[cfg(not(target_os = "android"))]
+    pub(super) fn desktop_type(&mut self, mut w: Option<&mut super::World>, text: &str) {
+        if self.pin_edit.is_some() {
+            for ch in text.chars() {
+                self.push_pin_char(ch);
+            }
+            return;
+        }
+        for ch in text.chars() {
+            if !ch.is_control() {
+                self.type_char(w.as_deref_mut(), ch);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub(super) fn desktop_backspace(&mut self, w: Option<&mut super::World>) {
+        self.backspace(w);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub(super) fn desktop_enter(&mut self, w: Option<&mut super::World>) {
+        if self.pin_edit.is_some() {
+            self.commit_pin_name();
+            return;
+        }
+        self.enter(w);
+    }
+
+    /// The wheel over a list. A notch is about one row. The map is left alone: the wheel is for the list under the pointer.
+    #[cfg(not(target_os = "android"))]
+    pub(super) fn wheel_scroll(&mut self, x: f32, y: f32, notches: f32, layout: [u32; 2], screen: [u32; 2]) {
+        if notches == 0.0 || !notches.is_finite() {
+            return;
+        }
+        let p = thor_logic::to_layout([x, y], screen, layout);
+        let Some(kind) = self.hit(p) else { return };
+        let saved = self.press;
+        self.press = Some(kind);
+        self.scroll_by([0.0, notches * 48.0], layout, screen);
+        self.press = saved;
+    }
+
     /// The pinch pair has started. One finger may still be anchored. Map zoom uses that pair.
-    #[cfg(any(test, target_os = "android"))]
     pub(super) fn pinching(&self) -> bool {
         self.pinch.is_some()
     }
@@ -10293,7 +10345,9 @@ impl Model {
             self.keys_page(gu, w, layout, band, true);
         }
         if let Some(b) = placed.banner {
-            gu.companion_text("External site", b[0] + 4.0, mid(b), 0, YELLOW);
+            // Android: the WebView is showing some other site. Desktop has no WebView; the page opens in the browser.
+            let banner = if cfg!(target_os = "android") { "External site" } else { "opens in your browser" };
+            gu.companion_text(banner, b[0] + 4.0, mid(b), 0, YELLOW);
         }
     }
 
@@ -13579,6 +13633,21 @@ mod tests {
         m.apply_at(None, &mut cfg, &[], box_, box_, &mut span, t0 + std::time::Duration::from_millis(500));
         assert_eq!(m.pin_name, "Ca", "a held Back repeats on the pin name");
         assert_eq!(m.keys_sent, 0);
+    }
+
+    /// Desktop keys while a pin name is open edit that name. Enter commits it. They do not open game chat.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn renaming_a_pin_from_the_desktop_keyboard_edits_the_pin() {
+        let mut m = Model::new();
+        m.map_pins.push(super::super::thor_map::Pin { x: 1.0, z: 2.0, colour: 0, name: "Camp".into() });
+        m.pin_edit = Some(0);
+        m.pin_name = "Camp".into();
+        m.desktop_type(None, " 9");
+        assert_eq!(m.pin_name, "Camp 9");
+        m.desktop_enter(None);
+        assert!(m.pin_edit.is_none());
+        assert_eq!(m.map_pins[0].name, "Camp 9");
     }
 
     #[test]

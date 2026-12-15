@@ -137,6 +137,8 @@ const PAGES: [(&str, &str, &[Item]); 17] = [
             #[cfg(not(target_os = "android"))]
             Ours("Window Mode"),
             #[cfg(not(target_os = "android"))]
+            Ours("Companion window"),
+            #[cfg(not(target_os = "android"))]
             Ours("Resolution"),
             #[cfg(not(target_os = "android"))]
             Ours("Monitor"),

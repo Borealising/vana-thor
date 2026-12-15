@@ -71,22 +71,15 @@ pub(super) fn best_set_name(sets: impl Iterator<Item = Set>, worn: &[Option<u16>
     best.map(|(_, name)| name)
 }
 
-#[cfg(target_os = "android")]
 use super::{Gfx, Phase};
-#[cfg(target_os = "android")]
 use std::sync::Mutex;
-#[cfg(target_os = "android")]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "android")]
 use std::time::{Duration, Instant};
 
 /// A finger, a fling, or a held crossbar layer. The same gap as the trigger read.
-#[cfg(target_os = "android")]
 const ACTIVE: Duration = super::thor_cross::READ_GAP;
 /// The world moved (mobs walking, bars ticking) but nobody is touching the panel: 10 Hz is plenty for dots.
-#[cfg(target_os = "android")]
 const MOVING: Duration = Duration::from_millis(100);
-#[cfg(target_os = "android")]
 const IDLE: Duration = Duration::from_millis(200);
 #[cfg(target_os = "android")]
 #[link(name = "android")]
@@ -96,7 +89,6 @@ unsafe extern "C" {
     fn ANativeWindow_release(window: *mut std::ffi::c_void);
 }
 
-#[cfg(any(test, target_os = "android"))]
 #[derive(Clone, Copy)]
 pub(crate) struct TouchEv {
     pub(crate) action: i32,
@@ -109,7 +101,6 @@ pub(crate) struct TouchEv {
     pub(crate) at: Option<std::time::Instant>,
 }
 
-#[cfg(target_os = "android")]
 struct View {
     window: usize,
     surface: wgpu::Surface<'static>,
@@ -128,7 +119,6 @@ struct View {
     set_name: Option<String>,
 }
 
-#[cfg(target_os = "android")]
 struct Shared {
     window: usize,
     width: u32,
@@ -144,9 +134,11 @@ struct Shared {
     pad_zoom: bool,
     /// When the Map tab's auto Wide Scan last sent c2s 0x0F4.
     auto_scan_at: Option<Instant>,
+    /// Do not rebuild the surface before this. A failed open or paint sets it so the next game frames
+    /// wait instead of warning again.
+    retry_at: Option<Instant>,
 }
 
-#[cfg(target_os = "android")]
 impl Shared {
     const fn empty() -> Self {
         Self {
@@ -160,6 +152,7 @@ impl Shared {
             span_hold: None,
             pad_zoom: false,
             auto_scan_at: None,
+            retry_at: None,
         }
     }
 }
@@ -189,26 +182,22 @@ pub(super) fn eat_cancel(world: &mut super::World, down: bool) -> bool {
     shared().model.eat_cancel(down, Some(world))
 }
 
-#[cfg(target_os = "android")]
 fn shared() -> std::sync::MutexGuard<'static, Shared> {
     static SHARED: Mutex<Shared> = Mutex::new(Shared::empty());
     SHARED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[cfg(target_os = "android")]
 struct TouchQ {
     ev: Vec<TouchEv>,
     /// Set when the queue overflowed and was cleared. The game thread resets pointer state, then drops the flag.
     reset: bool,
 }
 
-#[cfg(target_os = "android")]
 fn touches() -> &'static Mutex<TouchQ> {
     static TOUCHES: Mutex<TouchQ> = Mutex::new(TouchQ { ev: Vec::new(), reset: false });
     &TOUCHES
 }
 
-#[cfg(target_os = "android")]
 pub(super) fn touch_pending() -> bool {
     let q = touches().lock().unwrap_or_else(|e| e.into_inner());
     q.reset || !q.ev.is_empty()
@@ -228,24 +217,24 @@ static SHOWING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 /// The companion has a native window of non-zero size. While the main surface is gone, the loop schedules a
 /// frame only when this is true and `second_screen` is on.
-#[cfg(target_os = "android")]
 pub(super) fn has_window() -> bool {
     let g = shared();
     g.window != 0 && g.width > 0 && g.height > 0
 }
 
-#[cfg(target_os = "android")]
 fn release_window(window: usize) {
+    #[cfg(target_os = "android")]
     if window != 0 {
         // SAFETY: `window` is an ANativeWindow we acquired with ANativeWindow_fromSurface, and the wgpu
         // surface that used it has already been dropped.
         unsafe { ANativeWindow_release(window as *mut std::ffi::c_void) };
     }
+    #[cfg(not(target_os = "android"))]
+    let _ = window;
 }
 
 /// Drops the wgpu surface first, then releases the native window. Holds the companion lock, so a present
 /// on the game thread finishes before the window goes away.
-#[cfg(target_os = "android")]
 fn drop_surface(g: &mut Shared) {
     g.model.cancel();
     g.view = None;
@@ -255,9 +244,13 @@ fn drop_surface(g: &mut Shared) {
     g.height = 0;
     clear_touches();
     reset_wiki();
+    #[cfg(not(target_os = "android"))]
+    {
+        *desktop_window().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        clear_desktop_input();
+    }
 }
 
-#[cfg(target_os = "android")]
 pub(super) fn after_frame(
     phase: &mut Phase,
     cfg: &mut crate::config::Config,
@@ -265,13 +258,15 @@ pub(super) fn after_frame(
     gu: Option<&mut super::game_ui::GameUi>,
     foreground: bool,
 ) -> Option<Instant> {
+    #[cfg(target_os = "android")]
     sync_enabled(cfg.second_screen, cfg.second_screen_user);
+    let host_on = host_enabled(cfg);
     // Every game frame, whatever tab is up: a scanned NM seen in the entity list stays off the scan dots.
     if let Phase::World(w) = phase {
         let (zone, ents) = (w.pos_zone, &w.entities);
         note_scan_seen(&mut w.scan, zone, |id| ents.contains_key(&id));
     }
-    if !cfg.second_screen {
+    if !host_on {
         let mut g = shared();
         g.model.note_screen(false);
         push_wiki(&super::thor_ui::WikiCmd {
@@ -301,19 +296,29 @@ pub(super) fn after_frame(
         auto_scan_tick(&mut g.auto_scan_at, w, cfg.thor_auto_scan, map_tab, foreground, Instant::now());
     }
     if g.view.as_ref().is_none_or(|v| v.window != g.window) {
+        // The last open or paint failed. Wait out that deadline instead of warning on every game frame.
+        if let Some(at) = g.retry_at.filter(|t| Instant::now() < *t) {
+            drop(g);
+            return Some(at);
+        }
         g.view = None;
         match View::open(gfx, g.window, g.width, g.height) {
-            Ok(v) => g.view = Some(v),
+            Ok(v) => {
+                g.view = Some(v);
+                g.retry_at = None;
+            }
             Err(e) => {
                 log::warn!("thor: creating the companion surface: {e}");
                 // Queued touches would make about_to_wait wake at once instead of waiting for this retry.
                 // The UP in that queue is discarded, so the finger is not still held.
                 g.model.cancel();
+                let at = Instant::now() + Duration::from_millis(500);
+                g.retry_at = Some(at);
                 drop(g);
                 clear_touches();
                 // No frame until the retry: queued keyboard lines are refused now, so Java keeps them.
                 refuse_ime_input();
-                return Some(Instant::now() + Duration::from_millis(500));
+                return Some(at);
             }
         }
     }
@@ -338,7 +343,7 @@ pub(super) fn after_frame(
     if g.model.pull_inbox() {
         g.hot_until = Some(now + Duration::from_millis(400));
     }
-    let pending = touch_pending() || ime_pending();
+    let pending = touch_pending() || ime_pending() || desk_pending();
     // A finger still down (held Backspace) is touched, even after the 400 ms hot window.
     // A fling animates like a held finger (ACTIVE pacing), and only while it moves.
     let finger = g.model.finger_down() || g.model.flinging();
@@ -444,6 +449,8 @@ pub(super) fn after_frame(
             ime_answers.push((seq, taken, tell));
         }
     }
+    #[cfg(not(target_os = "android"))]
+    desktop_input(&mut g, phase, layout.size, [width, height], now);
     if g.model.tab != tab0 {
         g.hot_until = Some(now + Duration::from_millis(400));
     }
@@ -465,10 +472,12 @@ pub(super) fn after_frame(
             // Pointer state used to live on the view, so dropping it ended the hold.
             g.model.abandon();
             g.view = None;
+            let at = Instant::now() + Duration::from_millis(500);
+            g.retry_at = Some(at);
             drop(g);
             clear_touches();
             answer_ime(&ime_answers);
-            return Some(Instant::now() + Duration::from_millis(500));
+            return Some(at);
         }
     }
     let tab_now = g.model.tab;
@@ -520,7 +529,6 @@ pub(super) fn after_frame(
 
 /// Auto Wide Scan: while the companion's Map tab shows, Wide Scan runs by itself every `secs` (config
 /// `thor_auto_scan`), silently: no window, no busy strip, the map's scanlist untouched. No scan while tracking.
-#[cfg(target_os = "android")]
 fn auto_scan_tick(
     at: &mut Option<Instant>,
     w: &mut super::World,
@@ -553,12 +561,10 @@ fn auto_scan_tick(
 }
 
 /// How long an unconfirmed track ask keeps auto scans off.
-#[cfg(any(test, target_os = "android"))]
 const TRACK_ASK_HOLD_SECS: f32 = 10.0;
 
 /// For the auto scan only: a track asked for or running. An ask the server has not confirmed within 2 s is gone
 /// (it refuses silently; the same 2 s rule as the modern panel), so it no longer holds auto scans until zoning.
-#[cfg(any(test, target_os = "android"))]
 fn track_held(scan: &super::widescan::Scan, now: std::time::Instant) -> bool {
     scan.track.index != 0
         && (scan.tracking().is_some()
@@ -569,7 +575,6 @@ fn track_held(scan: &super::widescan::Scan, now: std::time::Instant) -> bool {
 /// The silent auto scan's c2s 0x0F4, through the client's own `start` (a fresh list), marked silent. The last list
 /// stays until the server answers (`start_held`), and the new origin (where we stand) is taken then. Never 0x0F6
 /// (the last list still open) and never over a track: None then, nothing changed.
-#[cfg(any(test, target_os = "android"))]
 fn auto_scan_packet(
     scan: &mut super::widescan::Scan,
     origin: (f32, f32),
@@ -688,7 +693,6 @@ fn device_dump() -> String {
     .unwrap_or_else(|e| format!("device info unavailable: {e:#}\n"))
 }
 
-#[cfg(target_os = "android")]
 fn stored_span(phase: &Phase, cfg: &crate::config::Config) -> f32 {
     match phase {
         Phase::World(w) => w.minimap_span,
@@ -701,7 +705,6 @@ fn span_in_range(span: f32) -> bool {
     span >= MAP_SPAN.0 && span <= MAP_SPAN.1
 }
 
-#[cfg(target_os = "android")]
 fn apply_span(phase: &mut Phase, cfg: &mut crate::config::Config, span: f32, save: bool) {
     let span = span.clamp(MAP_SPAN.0, MAP_SPAN.1);
     if let Phase::World(w) = phase {
@@ -719,7 +722,6 @@ fn apply_span(phase: &mut Phase, cfg: &mut crate::config::Config, span: f32, sav
 
 /// What the view itself holds that a tab draws: the map picture's key (a later HD image of the same region) and the
 /// matched equip-set name. Both change without anything in the world moving.
-#[cfg(target_os = "android")]
 fn view_key(view: Option<&View>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut s = std::collections::hash_map::DefaultHasher::new();
@@ -730,7 +732,6 @@ fn view_key(view: Option<&View>) -> u64 {
     s.finish()
 }
 
-#[cfg(target_os = "android")]
 fn state_hash(
     phase: &Phase,
     model: &super::thor_ui::Model,
@@ -746,6 +747,9 @@ fn state_hash(
     h = mix(h, model.cross_held.map(|side| side as u64 + 1).unwrap_or(0));
     h ^= WIKI_EXTERNAL.load(Ordering::Relaxed) as u64;
     h ^= density.to_bits() as u64;
+    // Every tab, not only the map. A resize has to dirty the frame or the new swapchain sits unpresented.
+    h = mix(h, screen[0] as u64);
+    h = mix(h, screen[1] as u64);
     let Phase::World(w) = phase else { return h ^ 0x9e37 };
     // The floating card is drawn on every tab. A new drop, a lot, or a pass has to wake the panel.
     h = mix(h, model.loot_card_bits());
@@ -849,7 +853,6 @@ fn state_hash(
     }
 }
 
-#[cfg(any(test, target_os = "android"))]
 fn hash_map(
     mut h: u64,
     w: &super::World,
@@ -892,7 +895,6 @@ fn hash_map(
     mix(h, acc)
 }
 
-#[cfg(target_os = "android")]
 fn hash_gear(mut h: u64, w: &super::World) -> u64 {
     if let Some((hp, mp, tp, _, _)) = w.vitals {
         h = mix(h, hp as u64);
@@ -935,7 +937,6 @@ fn hash_gear(mut h: u64, w: &super::World) -> u64 {
     h
 }
 
-#[cfg(target_os = "android")]
 fn hash_party(mut h: u64, w: &super::World) -> u64 {
     h = mix(h, w.target.unwrap_or(0) as u64);
     if let Some(e) = w.target.and_then(|id| w.entities.get(&id)) {
@@ -959,7 +960,6 @@ fn hash_party(mut h: u64, w: &super::World) -> u64 {
     h
 }
 
-#[cfg(target_os = "android")]
 fn hash_items(mut h: u64, w: &super::World, bag: u8) -> u64 {
     h = mix(h, w.inv.gil() as u64);
     h ^= w.mh_floors as u64;
@@ -983,7 +983,6 @@ fn hash_items(mut h: u64, w: &super::World, bag: u8) -> u64 {
     mix(h, acc)
 }
 
-#[cfg(target_os = "android")]
 fn hash_gmtell(mut h: u64, w: &super::World) -> u64 {
     let Some(prompt) = w.gmtell.open.as_ref() else {
         return mix(h, 0);
@@ -1003,7 +1002,6 @@ fn hash_gmtell(mut h: u64, w: &super::World) -> u64 {
     h
 }
 
-#[cfg(target_os = "android")]
 fn hash_keys(mut h: u64, w: &super::World) -> u64 {
     h ^= w.typing as u64;
     h = mix(h, w.chat_input.len() as u64);
@@ -1015,7 +1013,6 @@ fn hash_keys(mut h: u64, w: &super::World) -> u64 {
 
 /// Pool slots, and the second while a drop is showing. An empty pool does not redraw every second.
 /// File stamps are the ones the tab cached; this does not touch the disk.
-#[cfg(target_os = "android")]
 fn hash_pool(mut h: u64, w: &super::World, model: &super::thor_ui::Model) -> u64 {
     let live = w.treasure.iter().any(|s| s.state == 2 && s.item != 0);
     if live {
@@ -1043,24 +1040,20 @@ fn hash_pool(mut h: u64, w: &super::World, model: &super::thor_ui::Model) -> u64
     h
 }
 
-#[cfg(any(test, target_os = "android"))]
 fn mix(h: u64, v: u64) -> u64 {
     h.wrapping_mul(0x100000001b3).wrapping_add(v)
 }
 
-#[cfg(target_os = "android")]
 fn worn_id(w: &super::World, slot: usize) -> Option<u16> {
     let (c, i) = w.inv.equip.get(slot).copied().flatten()?;
     let (id, _) = w.inv.slots.get(&(c, i)).copied()?;
     (id != 0).then_some(id)
 }
 
-#[cfg(target_os = "android")]
 fn worn_ids(w: &super::World) -> [Option<u16>; 16] {
     std::array::from_fn(|slot| worn_id(w, slot))
 }
 
-#[cfg(target_os = "android")]
 fn paint_side(
     g: &mut Shared,
     gfx: &mut Gfx,
@@ -1137,14 +1130,12 @@ fn paint_side(
     result
 }
 
-#[cfg(target_os = "android")]
 fn facing_of(phase: &Phase) -> f32 {
     let Phase::World(w) = phase else { return 0.0 };
     w.net.me.lock().ok().map(|m| super::event::rad_of(m.dir)).unwrap_or(0.0)
 }
 
 /// One map dot. The notable-monster name is the catalog entry for the full server id.
-#[cfg(any(test, target_os = "android"))]
 fn dot_of(id: u32, x: f32, z: f32, kind: super::thor_ui::Mark, target: bool) -> super::thor_ui::Dot {
     super::thor_ui::Dot { id, x, z, kind, target, nm: super::nmcat::name(id), scan: false }
 }
@@ -1152,7 +1143,6 @@ fn dot_of(id: u32, x: f32, z: f32, kind: super::thor_ui::Mark, target: bool) -> 
 /// NMs from the last Wide Scan list (s2c 0x0F4) that no live dot already shows: monsters only, at the scan's
 /// position (origin + offset), inside the map window `half` around `me`. Each entry's ActIndex is mapped to the
 /// server id with the zone, then looked up in the NM catalog. Drawn hollow (`scan`) until the live one is in range.
-#[cfg(any(test, target_os = "android"))]
 fn scan_nm_dots<'a>(
     zone: u16,
     entries: impl IntoIterator<Item = &'a super::widescan::Entry>,
@@ -1191,12 +1181,10 @@ fn scan_nm_dots<'a>(
 /// The scan list is still drawn: not empty, and it last changed (`Scan::changed`, stamped when the list arrives)
 /// within [`thor_logic::SCAN_TTL_SECS`] + [`thor_logic::SCAN_GRACE_SECS`] (or a track holds auto scans), whether or
 /// not the map was open then.
-#[cfg(any(test, target_os = "android"))]
 fn scan_fresh(w: &super::World) -> bool {
     scan_fresh_at(&w.scan, std::time::Instant::now())
 }
 
-#[cfg(any(test, target_os = "android"))]
 fn scan_fresh_at(scan: &super::widescan::Scan, now: std::time::Instant) -> bool {
     // While a track holds auto scans the list cannot refresh, so it stays drawn (no TTL) until the
     // track ends; otherwise TTL + grace.
@@ -1207,7 +1195,6 @@ fn scan_fresh_at(scan: &super::widescan::Scan, now: std::time::Instant) -> bool 
 
 /// The zone actors (id >> 24 == 1) in the entity list, shown or not: a hidden, untargetable or dead NM still there
 /// suppresses its Wide Scan spot (it is no longer where the scan saw it).
-#[cfg(any(test, target_os = "android"))]
 fn live_npcs<'a>(ids: impl IntoIterator<Item = &'a u32>) -> std::collections::HashSet<u32> {
     ids.into_iter().copied().filter(|id| id >> 24 == 1).collect()
 }
@@ -1215,7 +1202,6 @@ fn live_npcs<'a>(ids: impl IntoIterator<Item = &'a u32>) -> std::collections::Ha
 /// Owner rule ("the NM disappeared once the corpse despawned"): a listed monster that has been in the entity list
 /// at any point since the scan (live, dead or hidden) never gets its scan dot back for that scan; once its corpse
 /// despawns it is gone from the map until a new scan lists it again. `Scan::start` and the zone change clear it.
-#[cfg(any(test, target_os = "android"))]
 fn note_scan_seen(scan: &mut super::widescan::Scan, zone: u16, present: impl Fn(u32) -> bool) {
     let super::widescan::Scan { entries, seen, .. } = scan;
     for e in entries.values().filter(|e| e.kind == 2) {
@@ -1227,7 +1213,6 @@ fn note_scan_seen(scan: &mut super::widescan::Scan, zone: u16, present: impl Fn(
 }
 
 /// The scanned ids whose scan spot is not drawn: in the entity list now, or seen there since the scan.
-#[cfg(any(test, target_os = "android"))]
 fn scan_hidden<'a>(
     ids: impl IntoIterator<Item = &'a u32>,
     seen: &std::collections::HashSet<u32>,
@@ -1239,7 +1224,6 @@ fn scan_hidden<'a>(
 
 /// The Wide Scan NMs a live entity hides (`scan_nm_dots` skips them), order-free: when one spawns or despawns
 /// anywhere, the map hash changes even though the entity is outside the window.
-#[cfg(any(test, target_os = "android"))]
 fn scan_live_hash<'a>(
     zone: u16,
     entries: impl IntoIterator<Item = &'a super::widescan::Entry>,
@@ -1256,7 +1240,6 @@ fn scan_live_hash<'a>(
 }
 
 /// One kept dot in the map hash: id, 0.1-yalm position, claim, status, call for help, flags, mob bit.
-#[cfg(any(test, target_os = "android"))]
 fn mix_dot(id: u32, x: f32, z: f32, claim: u32, status: u8, yell: bool, flags: u8, mob: bool) -> u64 {
     let mut eh = mix(0, id as u64);
     eh = mix(eh, (x * 10.0) as i32 as u64);
@@ -1267,7 +1250,6 @@ fn mix_dot(id: u32, x: f32, z: f32, claim: u32, status: u8, yell: bool, flags: u
 
 /// `map_halves`, widened by `|pan|` and the 8 px clip `map_page` uses, both converted to yalms.
 /// The centre stays on the player: a pan can bring in a mob that was just outside the zoom, on either side.
-#[cfg(any(test, target_os = "android"))]
 fn hash_halves(
     span: f32,
     region: super::map::Region,
@@ -1283,13 +1265,11 @@ fn hash_halves(
     Some((half_w + yalm(pan[0].abs() + 8.0), half_h + yalm(pan[1].abs() + 8.0)))
 }
 
-#[cfg(any(test, target_os = "android"))]
 fn in_hash_box(me: (f32, f32), at: (f32, f32), half: (f32, f32)) -> bool {
     (at.0 - me.0).abs() <= half.0 && (at.1 - me.1).abs() <= half.1
 }
 
 /// The dots `dots_for` keeps. `keep` is [`map_keeps`]. Order is the entity map's order.
-#[cfg(any(test, target_os = "android"))]
 fn kept_dots<'a>(
     my_id: u32,
     target: Option<u32>,
@@ -1308,7 +1288,6 @@ fn kept_dots<'a>(
 }
 
 /// Half-width and half-height of the map window, in world units, plus a yalm so an edge marker is not popped.
-#[cfg(any(test, target_os = "android"))]
 fn map_halves(span: f32, region: super::map::Region, screen: [u32; 2], density: f32) -> Option<(f32, f32)> {
     let ppu = super::minimap::px_per_unit(&region);
     if ppu <= 0.0 {
@@ -1325,7 +1304,6 @@ fn map_halves(span: f32, region: super::map::Region, screen: [u32; 2], density: 
 /// skip. `event::hides` is not used: /hidetrust takes the model and leaves the radar dot. A status-0x31 NPC
 /// has no colour, so it is not drawn. The zone nibble is not checked: zoning clears the entity list.
 /// The zoom window is not part of it.
-#[cfg(any(test, target_os = "android"))]
 fn map_keeps(w: &super::World, id: u32, e: &super::Entity) -> bool {
     let coloured =
         super::radar::colour(super::radar::kind_bits(w, id, e), e.monstrosity, e.motion.status, true).is_some();
@@ -1333,7 +1311,6 @@ fn map_keeps(w: &super::World, id: u32, e: &super::Entity) -> bool {
 }
 
 /// `radar::shown`, and not parked, and the minimap has a colour for it.
-#[cfg(any(test, target_os = "android"))]
 fn entity_kept(e: &super::Entity, parked: bool, coloured: bool) -> bool {
     super::radar::shown(e) && !parked && coloured
 }
@@ -1341,7 +1318,6 @@ fn entity_kept(e: &super::Entity, parked: bool, coloured: bool) -> bool {
 /// Retail name colours, as distinct shapes: party cyan, alliance blue, other players white, NPCs green,
 /// mobs pale yellow / red / alliance blend / magenta / orange (unclaimed, our claim, another alliance
 /// party, someone else, call for help).
-#[cfg(any(test, target_os = "android"))]
 fn mark_of(w: &super::World, id: u32, e: &super::Entity) -> super::thor_ui::Mark {
     use super::thor_ui::Mark;
     // Same order as the name plate: dead, then claim, then party, then call for help.
@@ -1375,7 +1351,6 @@ fn mark_of(w: &super::World, id: u32, e: &super::Entity) -> super::thor_ui::Mark
     if monster { Mark::Mob } else { Mark::Npc }
 }
 
-#[cfg(target_os = "android")]
 fn dots_for(
     phase: &Phase,
     view: &View,
@@ -1391,7 +1366,6 @@ fn dots_for(
 
 /// Live dots are every entity the minimap would show, not only those inside the zoom: the picture clips them.
 /// Wide Scan spots use the panned centre, so a pan brings in an NM the unpanned window would miss.
-#[cfg(any(test, target_os = "android"))]
 fn dots_for_world(
     w: &super::World,
     region: super::map::Region,
@@ -1421,7 +1395,6 @@ fn dots_for_world(
 }
 
 /// Once per zone: an NM id just became a map dot. `log::debug` is silent unless FFXI_LOG=debug.
-#[cfg(any(test, target_os = "android"))]
 fn note_nm(zone: u16, id: u32, name: &str) {
     use std::sync::Mutex;
     static SEEN: Mutex<(u16, Vec<u32>)> = Mutex::new((u16::MAX, Vec::new()));
@@ -1436,7 +1409,6 @@ fn note_nm(zone: u16, id: u32, name: &str) {
     log::debug!("companion map: NM {name} id {id} ({id:#x}) zone {zone}");
 }
 
-#[cfg(target_os = "android")]
 fn take_touches() -> (Vec<super::thor_ui::Touch>, Vec<Option<Instant>>) {
     let (batch, reset) = {
         let mut q = touches().lock().unwrap_or_else(|e| e.into_inner());
@@ -1449,7 +1421,6 @@ fn take_touches() -> (Vec<super::thor_ui::Touch>, Vec<Option<Instant>>) {
 }
 
 /// Each gesture event's arrival, index for index with [`gesture_from_batch`].
-#[cfg(any(test, target_os = "android"))]
 pub(crate) fn gesture_stamps(batch: &[TouchEv], reset: bool) -> Vec<Option<std::time::Instant>> {
     let mut out = Vec::with_capacity(batch.len() + usize::from(reset));
     if reset {
@@ -1461,7 +1432,6 @@ pub(crate) fn gesture_stamps(batch: &[TouchEv], reset: bool) -> Vec<Option<std::
 
 /// Each platform sample, in order. Palm rejection, rollover, and pinch happen when the model
 /// applies these, one at a time. A queue overflow is a cancel, then whatever the queue kept.
-#[cfg(any(test, target_os = "android"))]
 pub(crate) fn gesture_from_batch(batch: Vec<TouchEv>, reset: bool) -> Vec<super::thor_ui::Touch> {
     use super::thor_ui::Touch;
     let mut out = Vec::with_capacity(batch.len() + usize::from(reset));
@@ -1481,20 +1451,26 @@ pub(crate) fn gesture_from_batch(batch: Vec<TouchEv>, reset: bool) -> Vec<super:
     out
 }
 
-#[cfg(target_os = "android")]
 static NOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The game frame just appended `swkbd_out` into its input. The chip-enter token stays until the
 /// next companion pass, so this frame can still match the Enter it just took.
-#[cfg(target_os = "android")]
 pub(super) fn note_swkbd_drained() {
+    // Desktop with the window closed: the model is idle. Android still counts every frame, as before.
+    #[cfg(not(target_os = "android"))]
+    if !companion_showing() {
+        return;
+    }
     shared().model.note_swkbd_drained();
 }
 
 /// A sent line that is a short `/` command (one argument word, or a macro target). Hardware and
 /// companion Enter both come through here.
-#[cfg(target_os = "android")]
 pub(super) fn note_command(line: &str) {
+    #[cfg(not(target_os = "android"))]
+    if !companion_showing() {
+        return;
+    }
     let Some(cmd) = super::thor_logic::command_chip(line) else { return };
     let mut v = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     v.retain(|c| c != &cmd);
@@ -1502,13 +1478,11 @@ pub(super) fn note_command(line: &str) {
     v.truncate(8);
 }
 
-#[cfg(target_os = "android")]
 fn drain_noted() -> Vec<String> {
     std::mem::take(&mut *NOTED.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-#[cfg(target_os = "android")]
-static WIKI_EXTERNAL: AtomicBool = AtomicBool::new(false);
+static WIKI_EXTERNAL: AtomicBool = AtomicBool::new(cfg!(not(target_os = "android")));
 
 #[cfg(target_os = "android")]
 static WIKI_SENT: Mutex<Option<(bool, String, [i32; 4])>> = Mutex::new(None);
@@ -1557,7 +1531,6 @@ fn set_wiki(cmd: &super::thor_ui::WikiCmd) -> anyhow::Result<()> {
         Ok(())
     })
 }
-#[cfg(target_os = "android")]
 fn prepare_map(phase: &mut Phase, view: &mut View) {
     let Phase::World(w) = phase else {
         view.overlay = None;
@@ -1619,7 +1592,6 @@ fn prepare_map(phase: &mut Phase, view: &mut View) {
     }
 }
 
-#[cfg(target_os = "android")]
 fn refresh_set(phase: &Phase, view: &mut View) {
     let Phase::World(w) = phase else {
         view.worn_key = None;
@@ -1635,22 +1607,11 @@ fn refresh_set(phase: &Phase, view: &mut View) {
     view.set_name = w.equipsets.as_ref().and_then(|sets| best_set_name((0..200).filter_map(|id| sets.get(id)), &worn));
 }
 
-#[cfg(target_os = "android")]
 impl View {
     fn open(gfx: &Gfx, window: usize, width: u32, height: u32) -> Result<Self, String> {
         // The queue was cleared in `on_surface` / `drop_surface` with the old view. Clearing again here
         // drops taps that arrived after the surface callback and before this game-thread open.
-        let ptr = std::ptr::NonNull::new(window as *mut std::ffi::c_void).ok_or("null window")?;
-        let window_handle = wgpu::rwh::AndroidNdkWindowHandle::new(ptr);
-        let display_handle = wgpu::rwh::AndroidDisplayHandle::new();
-        // SAFETY: `window` is a live ANativeWindow. It is released only after this surface is dropped.
-        let surface = unsafe {
-            gfx.gpu.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Android(display_handle)),
-                raw_window_handle: wgpu::rwh::RawWindowHandle::AndroidNdk(window_handle),
-            })
-        }
-        .map_err(|e| e.to_string())?;
+        let surface = companion_surface(gfx, window, width, height)?;
         let caps = surface.get_capabilities(&gfx.gpu.adapter);
         let mut config = surface
             .get_default_config(&gfx.gpu.adapter, width.max(1), height.max(1))
@@ -1683,10 +1644,8 @@ impl View {
     }
 }
 
-#[cfg(any(test, target_os = "android"))]
 const TOUCH_CAP: usize = 64;
 
-#[cfg(target_os = "android")]
 fn clear_touches() {
     let mut q = touches().lock().unwrap_or_else(|e| e.into_inner());
     q.ev.clear();
@@ -1697,7 +1656,6 @@ fn clear_touches() {
 /// dropped from the front so a DOWN or an UP stays. If the queue is still over the cap, it is cleared and
 /// the caller resets pointer state: a run of only DOWN and UP would otherwise grow without a bound, and
 /// dropping those without a reset sticks a finger.
-#[cfg(any(test, target_os = "android"))]
 pub(super) fn note_touch(q: &mut Vec<TouchEv>, ev: TouchEv) -> bool {
     q.push(ev);
     let mut i = 0;
@@ -1719,7 +1677,6 @@ pub(super) fn note_touch(q: &mut Vec<TouchEv>, ev: TouchEv) -> bool {
     false
 }
 
-#[cfg(target_os = "android")]
 fn push_touch(ev: TouchEv) {
     let mut q = touches().lock().unwrap_or_else(|e| e.into_inner());
     if note_touch(&mut q.ev, ev) {
@@ -1736,42 +1693,48 @@ fn on_surface(env: &jni::JNIEnv<'_>, surface: &jni::objects::JObject<'_>, width:
         log::warn!("thor: ANativeWindow_fromSurface returned null");
         return;
     }
-    let mut g = shared();
-    // One surface per window: drop the previous wgpu surface before releasing its window.
-    // The queue belongs to that view; a DOWN left in it would land on the new one. The UP does too,
-    // so a finger that was held is not still down on the new surface.
-    g.model.cancel();
-    g.view = None;
-    clear_touches();
-    reset_wiki();
-    release_window(g.window);
-    g.window = window as usize;
-    g.width = width.max(0) as u32;
-    g.height = height.max(0) as u32;
-    if density > 0.0 {
-        g.density = density;
-    }
+    begin_surface(window as usize, width, height, density);
 }
 
-#[cfg(target_os = "android")]
 fn on_resized(width: i32, height: i32, density: f32) {
     let mut g = shared();
+    #[cfg(not(target_os = "android"))]
+    if width <= 0 || height <= 0 {
+        // Minimised. Drop the surface and pause. The window token stays, so a later size reopens it
+        // without attaching again, and nothing here tries to present a 0×0 swapchain.
+        g.width = 0;
+        g.height = 0;
+        g.view = None;
+        if density > 0.0 {
+            g.density = density;
+        }
+        return;
+    }
     if width > 0 && height > 0 {
-        g.width = width as u32;
-        g.height = height as u32;
+        let (next_w, next_h) = (width as u32, height as u32);
+        // A DPI change can keep the same physical size. The idle gap would otherwise hold the old density
+        // for up to 200 ms, so a new density wakes and repaints at once, the same as a new size.
+        let density_changed = density > 0.0 && g.density != density;
+        if g.width != next_w || g.height != next_h || density_changed {
+            g.hot_until = Some(Instant::now() + Duration::from_millis(400));
+            g.retry_at = None;
+            if let Some(view) = g.view.as_mut() {
+                view.presented = None;
+            }
+        }
+        g.width = next_w;
+        g.height = next_h;
     }
     if density > 0.0 {
         g.density = density;
     }
 }
 
-#[cfg(target_os = "android")]
 fn on_destroyed() {
     let mut g = shared();
     drop_surface(&mut g);
 }
 
-#[cfg(target_os = "android")]
 fn on_touch(action: i32, id: i32, x: f32, y: f32, tool: u8) {
     push_touch(TouchEv { action, id, x, y, tool, at: Some(Instant::now()) });
 }
@@ -1989,7 +1952,6 @@ impl ImeQueue {
 
 /// The box is up and enabled (Keyboard tab, Android mode, in the game world). Read on the UI thread, so a line
 /// typed outside the world is refused at once and stays in the box.
-#[cfg(target_os = "android")]
 static IME_READY: AtomicBool = AtomicBool::new(false);
 
 /// The text box state last sent to Java, so an unchanged frame makes no JNI call.
@@ -2118,8 +2080,233 @@ pub extern "system" fn Java_org_vanaclient_ThorScreen_nativeImeCancel(
     }
 }
 
+/// The Thor follows Second screen. The desktop follows the companion window, including a close that lasts
+/// only until the next launch.
+fn host_enabled(cfg: &crate::config::Config) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        cfg.second_screen
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        cfg.companion_window_live()
+    }
+}
+
+/// One surface per window: drop the previous wgpu surface before releasing its window.
+/// The queue belongs to that view; a DOWN left in it would land on the new one. The UP does too,
+/// so a finger that was held is not still down on the new surface.
+fn begin_surface(window: usize, width: i32, height: i32, density: f32) {
+    let mut g = shared();
+    g.model.cancel();
+    g.view = None;
+    clear_touches();
+    reset_wiki();
+    release_window(g.window);
+    g.window = window;
+    g.width = width.max(0) as u32;
+    g.height = height.max(0) as u32;
+    if density > 0.0 {
+        g.density = density;
+    }
+}
+
+#[cfg(target_os = "android")]
+fn companion_surface(gfx: &Gfx, window: usize, width: u32, height: u32) -> Result<wgpu::Surface<'static>, String> {
+    let _ = (width, height);
+    let ptr = std::ptr::NonNull::new(window as *mut std::ffi::c_void).ok_or("null window")?;
+    let window_handle = wgpu::rwh::AndroidNdkWindowHandle::new(ptr);
+    let display_handle = wgpu::rwh::AndroidDisplayHandle::new();
+    // SAFETY: `window` is a live ANativeWindow. It is released only after this surface is dropped.
+    unsafe {
+        gfx.gpu.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Android(display_handle)),
+            raw_window_handle: wgpu::rwh::RawWindowHandle::AndroidNdk(window_handle),
+        })
+    }
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+fn desktop_window() -> &'static Mutex<Option<std::sync::Arc<winit::window::Window>>> {
+    static SLOT: Mutex<Option<std::sync::Arc<winit::window::Window>>> = Mutex::new(None);
+    &SLOT
+}
+
+#[cfg(not(target_os = "android"))]
+fn companion_surface(gfx: &Gfx, _window: usize, _width: u32, _height: u32) -> Result<wgpu::Surface<'static>, String> {
+    let window = desktop_window().lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or("no companion window")?;
+    // The game's device and queue: `window` is only the target.
+    gfx.gpu.instance.create_surface(window).map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+enum DeskKey {
+    Text(String),
+    Backspace,
+    Enter,
+}
+
+#[cfg(not(target_os = "android"))]
+struct DeskIn {
+    back: bool,
+    wheel: Vec<(f32, f32, f32)>,
+    keys: Vec<DeskKey>,
+}
+
+#[cfg(not(target_os = "android"))]
+fn desk_in() -> &'static Mutex<DeskIn> {
+    static IN: Mutex<DeskIn> = Mutex::new(DeskIn { back: false, wheel: Vec::new(), keys: Vec::new() });
+    &IN
+}
+
+/// Wheel, right click and keys waiting on the desktop companion. False on Android.
+fn desk_pending() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        false
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let q = desk_in().lock().unwrap_or_else(|e| e.into_inner());
+        q.back || !q.wheel.is_empty() || !q.keys.is_empty()
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn clear_desktop_input() {
+    let mut q = desk_in().lock().unwrap_or_else(|e| e.into_inner());
+    *q = DeskIn { back: false, wheel: Vec::new(), keys: Vec::new() };
+}
+
+/// The winit companion window is up. The token is 1; the `Window` lives beside the Android pointer slot.
+#[cfg(not(target_os = "android"))]
+pub(super) fn desktop_attach(window: std::sync::Arc<winit::window::Window>, width: u32, height: u32, density: f32) {
+    *desktop_window().lock().unwrap_or_else(|e| e.into_inner()) = Some(window);
+    begin_surface(1, width as i32, height as i32, density);
+}
+
+#[cfg(not(target_os = "android"))]
+pub(super) fn desktop_resize(width: u32, height: u32, density: f32) {
+    on_resized(width as i32, height as i32, density);
+}
+
+#[cfg(not(target_os = "android"))]
+pub(super) fn desktop_destroy() {
+    on_destroyed();
+}
+
+#[cfg(not(target_os = "android"))]
+pub(super) fn desktop_touch(action: i32, x: f32, y: f32) {
+    on_touch(action, 0, x, y, 1);
+}
+
+#[cfg(not(target_os = "android"))]
+pub(super) fn desktop_back() {
+    desk_in().lock().unwrap_or_else(|e| e.into_inner()).back = true;
+}
+
+#[cfg(not(target_os = "android"))]
+pub(super) fn desktop_wheel(x: f32, y: f32, notches: f32) {
+    if notches != 0.0 && notches.is_finite() {
+        desk_in().lock().unwrap_or_else(|e| e.into_inner()).wheel.push((x, y, notches));
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub(super) fn desktop_text(text: &str) {
+    if !text.is_empty() {
+        desk_in().lock().unwrap_or_else(|e| e.into_inner()).keys.push(DeskKey::Text(text.to_string()));
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub(super) fn desktop_backspace() {
+    desk_in().lock().unwrap_or_else(|e| e.into_inner()).keys.push(DeskKey::Backspace);
+}
+
+#[cfg(not(target_os = "android"))]
+pub(super) fn desktop_enter() {
+    desk_in().lock().unwrap_or_else(|e| e.into_inner()).keys.push(DeskKey::Enter);
+}
+
+#[cfg(not(target_os = "android"))]
+fn desktop_input(g: &mut Shared, phase: &mut Phase, layout: [u32; 2], screen: [u32; 2], now: Instant) {
+    let (back, wheels, keys) = {
+        let mut q = desk_in().lock().unwrap_or_else(|e| e.into_inner());
+        let back = q.back;
+        q.back = false;
+        (back, std::mem::take(&mut q.wheel), std::mem::take(&mut q.keys))
+    };
+    if back {
+        let world = match phase {
+            Phase::World(w) => Some(w.as_mut()),
+            _ => None,
+        };
+        let _ = g.model.system_back(world);
+        g.hot_until = Some(now + Duration::from_millis(400));
+    }
+    if !wheels.is_empty() {
+        for (x, y, n) in wheels {
+            g.model.wheel_scroll(x, y, n, layout, screen);
+        }
+        g.hot_until = Some(now + Duration::from_millis(400));
+    }
+    if keys.is_empty() {
+        return;
+    }
+    if !g.model.accepts_keys() {
+        return;
+    }
+    let mut world = match phase {
+        Phase::World(w) => Some(w.as_mut()),
+        _ => None,
+    };
+    for key in keys {
+        match key {
+            DeskKey::Text(t) => g.model.desktop_type(world.as_deref_mut(), &t),
+            DeskKey::Backspace => g.model.desktop_backspace(world.as_deref_mut()),
+            DeskKey::Enter => g.model.desktop_enter(world.as_deref_mut()),
+        }
+    }
+    g.hot_until = Some(now + Duration::from_millis(400));
+}
+
+#[cfg(not(target_os = "android"))]
+fn push_wiki(cmd: &super::thor_ui::WikiCmd) {
+    if !cmd.url.is_empty() {
+        super::deskcomp::open_browser(&cmd.url);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn reset_wiki() {
+    WIKI_EXTERNAL.store(true, Ordering::Relaxed);
+}
+
+#[cfg(not(target_os = "android"))]
+fn ime_pending() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "android"))]
+fn take_ime_input() -> Vec<(i32, String, bool)> {
+    Vec::new()
+}
+
+#[cfg(not(target_os = "android"))]
+fn refuse_ime_input() {}
+
+#[cfg(not(target_os = "android"))]
+fn answer_ime(_: &[(i32, bool, bool)]) {}
+
+#[cfg(not(target_os = "android"))]
+fn push_ime(_: super::thor_ui::ImeCmd) {}
+
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     #[test]
@@ -2163,6 +2350,39 @@ mod tests {
     }
 
     #[test]
+    fn a_dpi_change_at_the_same_size_wakes_the_companion() {
+        let saved = {
+            let g = shared();
+            (g.width, g.height, g.density, g.hot_until)
+        };
+        on_resized(900, 500, 1.0);
+        {
+            let mut g = shared();
+            g.hot_until = None;
+            g.retry_at = Some(Instant::now() + Duration::from_secs(10));
+        }
+        on_resized(900, 500, 1.0);
+        {
+            let g = shared();
+            assert!(g.hot_until.is_none(), "the same size and density stays idle");
+            assert!(g.retry_at.is_some());
+            assert!(g.view.as_ref().is_none_or(|v| v.presented.is_none()));
+        }
+        on_resized(900, 500, 2.0);
+        {
+            let g = shared();
+            assert!(g.hot_until.is_some(), "a dpi change wakes at once");
+            assert!(g.retry_at.is_none());
+            assert_eq!((g.width, g.height), (900, 500));
+            assert_eq!(g.density, 2.0);
+            // No surface in this test, so presented is already absent. The wake branch clears it when a view exists.
+            assert!(g.view.as_ref().is_none_or(|v| v.presented.is_none()));
+        }
+        on_resized(saved.0 as i32, saved.1 as i32, saved.2);
+        shared().hot_until = saved.3;
+    }
+
+    #[test]
     fn a_too_close_saved_span_opens_wide() {
         assert_eq!(companion_span(40.0), 192.0);
         assert_eq!(companion_span(52.0), 52.0);
@@ -2197,7 +2417,6 @@ mod tests {
         assert!(!overlap, "label {label:?} sits on the player arrow {arrow:?}");
     }
 
-    #[cfg(target_os = "android")]
     #[test]
     fn touch_queue_keeps_downs_and_ups() {
         let move_ev = |x| TouchEv { action: 2, id: 1, x, y: 0.0, tool: 1, at: None };
@@ -2230,7 +2449,6 @@ mod tests {
         assert!(ups2.is_empty());
     }
 
-    #[cfg(target_os = "android")]
     #[test]
     fn cancel_and_overflow_drop_the_press() {
         use super::super::thor_ui::{Model, Touch};

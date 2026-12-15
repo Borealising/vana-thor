@@ -15,6 +15,9 @@ use std::time::Duration;
 #[derive(Parser)]
 #[command(version, about = "Native FINAL FANTASY XI installer and client")]
 struct Cli {
+    /// Open the companion pages in a second window for this run. Does not change the saved setting.
+    #[arg(long, global = true)]
+    companion_window: bool,
     #[command(subcommand)]
     /// Without a subcommand the game client opens.
     cmd: Option<Cmd>,
@@ -1354,8 +1357,9 @@ pub fn entry() -> Result<()> {
         windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
     }
     // Android passes unpredictable argv; clap can exit the process before logging is ready.
+    // The companion window is a desktop flag. It stays off here, where there is no second winit window.
     #[cfg(target_os = "android")]
-    let cli = Cli { cmd: None };
+    let cli = Cli { companion_window: false, cmd: None };
     #[cfg(not(target_os = "android"))]
     let cli = Cli::parse();
     // The client also logs to a file (the last run's kept as .prev), its effect lines included for now; Windows logs
@@ -1397,8 +1401,11 @@ pub fn entry() -> Result<()> {
     // The process's language, as retail's global DAT_10457bd8 +8 that PlayOnline fills before the game starts: every
     // language file, menu library and per-language rule reads it from here on.
     dat::lang::set(config::Config::load().client_language());
+    let companion_window = cli.companion_window;
     let Some(cmd) = cli.cmd else {
-        return client::run(config::Config::load(), client::Drive::default());
+        let mut cfg = config::Config::load();
+        cfg.companion_cli = companion_window;
+        return client::run(cfg, client::Drive::default());
     };
     match cmd {
         Cmd::Play { credentials, character, walk, goto, screenshot, after, quit, input, chase } => {
@@ -1436,7 +1443,9 @@ pub fn entry() -> Result<()> {
                 chase,
                 ..Default::default()
             };
-            client::run(config::Config::load(), drive)
+            let mut cfg = config::Config::load();
+            cfg.companion_cli = companion_window;
+            client::run(cfg, drive)
         }
         Cmd::KnownBuild { dll, version, write } => {
             let (bytes, version) = match dll {

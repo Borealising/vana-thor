@@ -69,6 +69,14 @@ pub struct Settings {
     pub monitor: String,
     /// The Thor's companion view (config `second_screen`).
     pub second_screen: bool,
+    /// Desktop companion window, as the row shows it (config `companion_window`, or off for this run after a close).
+    pub companion_window: bool,
+    /// The row was changed this visit. A store writes the switch only then, so closing the window (off for this
+    /// run) is not saved by leaving Settings untouched. Once set, every later change in the visit is written,
+    /// including turning the saved option off while the window is already closed for this run. Closing the
+    /// window with its X clears this ([`Self::note_companion_closed`]), so a later change of another row does
+    /// not open the window again.
+    pub companion_touched: bool,
     /// The companion's GM tab (config `thor_gm_tab`). Off by default.
     pub thor_gm_tab: bool,
     /// The companion's Time tab (config `thor_time_tab`). On by default.
@@ -196,6 +204,8 @@ impl Settings {
             retail_aspect: c.retail_aspect,
             monitor: c.monitor.clone(),
             second_screen: c.second_screen,
+            companion_window: c.companion_window_live(),
+            companion_touched: false,
             thor_gm_tab: c.thor_gm_tab,
             thor_time_tab: c.thor_time_tab,
             thor_progress_tab: c.thor_progress_tab,
@@ -236,9 +246,21 @@ impl Settings {
         }
     }
 
+    /// The companion window was closed with its X. This visit must not open it again until the row changes.
+    pub fn note_companion_closed(&mut self) {
+        self.companion_touched = false;
+    }
+
     pub fn store(&self, c: &mut Config) {
         c.monitor = self.monitor.clone();
         c.second_screen = self.second_screen;
+        if self.companion_touched {
+            c.companion_window = self.companion_window;
+            c.companion_suppressed = false;
+            if !self.companion_window {
+                c.companion_cli = false;
+            }
+        }
         c.thor_gm_tab = self.thor_gm_tab;
         c.thor_time_tab = self.thor_time_tab;
         c.thor_progress_tab = self.thor_progress_tab;
@@ -478,6 +500,9 @@ enum Val {
     Monitor,
     /// The Thor's second display (config `second_screen`).
     SecondScreen,
+    /// Desktop: the companion in a second window (config `companion_window`).
+    #[cfg(not(target_os = "android"))]
+    CompanionWindow,
     /// The companion's GM tab (config `thor_gm_tab`).
     GmTab,
     /// The companion's Time tab (config `thor_time_tab`).
@@ -1007,6 +1032,16 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Tool("0000"),
             OFF_ON,
             NextZone,
+        ),
+        // After MIP Mapping: General's first two rows are what `pages_turn` walks (a slider, then a button row
+        // whose saved value is the first button). This switch is OFF by default, so it cannot sit on that row.
+        #[cfg(not(target_os = "android"))]
+        row(
+            "Companion window",
+            "Opens the companion pages in a second window. Left click is a touch, the wheel scrolls the list under the pointer, and right click is Back. It can sit on another monitor, or on this one beside the game. Closing the window hides it until the next time the game starts, if this stays on. Off leaves the game as one window.",
+            CompanionWindow,
+            OFF_ON,
+            Now,
         ),
         row(
             "Gamma Base",
@@ -2307,6 +2342,8 @@ impl SettingsUi {
             Val::CursorSize => self.s.cursor_size,
             Val::KeysHideCursor => self.s.keys_hide_cursor as u32,
             Val::SecondScreen => self.s.second_screen as u32,
+            #[cfg(not(target_os = "android"))]
+            Val::CompanionWindow => self.s.companion_window as u32,
             Val::GmTab => self.s.thor_gm_tab as u32,
             Val::TimeTab => self.s.thor_time_tab as u32,
             Val::ProgressTab => self.s.thor_progress_tab as u32,
@@ -2458,6 +2495,11 @@ impl SettingsUi {
             Val::CursorSize => self.s.cursor_size = x,
             Val::KeysHideCursor => self.s.keys_hide_cursor = x != 0,
             Val::SecondScreen => self.s.second_screen = x != 0,
+            #[cfg(not(target_os = "android"))]
+            Val::CompanionWindow => {
+                self.s.companion_window = x != 0;
+                self.s.companion_touched = true;
+            }
             Val::GmTab => self.s.thor_gm_tab = x != 0,
             Val::TimeTab => self.s.thor_time_tab = x != 0,
             Val::ProgressTab => self.s.thor_progress_tab = x != 0,
@@ -4756,6 +4798,55 @@ mod tests {
         ui.key(egui::Key::ArrowRight);
         ui.key(egui::Key::ArrowRight);
         assert_eq!(ui.tab, 4);
+    }
+
+    /// Turning Companion window on and back off in one visit stores both. After the window was closed this
+    /// run the row reads Off; choosing Off again clears the saved switch. Leaving the row alone does not.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn companion_window_stores_each_change_once_the_row_is_touched() {
+        let mut c = Config::default();
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        assert!(!ui.s.companion_window && !ui.s.companion_touched);
+        ui.s.store(&mut c);
+        assert!(!c.companion_window, "an untouched row does not write the switch");
+        // OFF_ON is ON then OFF.
+        ui.item_set("Companion window", 0, true);
+        assert!(ui.s.companion_window && ui.s.companion_touched && ui.dirty);
+        ui.s.store(&mut c);
+        assert!(c.companion_window);
+        ui.item_set("Companion window", 1, true);
+        ui.s.store(&mut c);
+        assert!(!c.companion_window && !c.companion_suppressed);
+        // Closed this run: the row shows Off while the saved switch is still on.
+        c.companion_window = true;
+        c.companion_suppressed = true;
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        assert!(!ui.s.companion_window);
+        ui.s.store(&mut c);
+        assert!(c.companion_window && c.companion_suppressed, "opening Settings does not clear a close");
+        ui.item_set("Companion window", 1, true);
+        ui.s.store(&mut c);
+        assert!(!c.companion_window && !c.companion_suppressed);
+    }
+
+    /// The window's X while Settings stays open must stick. Changing another row afterwards does not clear the close.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn closing_the_companion_with_its_x_does_not_reopen_on_another_change() {
+        let mut c = Config::default();
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        ui.item_set("Companion window", 0, true);
+        ui.s.store(&mut c);
+        assert!(c.companion_window && !c.companion_suppressed);
+        // The X: off for this run, and this visit no longer rewrites that.
+        c.companion_suppressed = true;
+        ui.s.note_companion_closed();
+        ui.s.second_screen = !ui.s.second_screen;
+        ui.s.store(&mut c);
+        assert!(c.companion_suppressed, "another row must not open the window again");
+        assert!(c.companion_window, "the saved switch stays on");
+        assert_eq!(c.second_screen, ui.s.second_screen);
     }
 
     /// DAT Packs: ON / OFF mark a pack; Move carries it with Up / Down, Enter places it, Escape puts the order back.

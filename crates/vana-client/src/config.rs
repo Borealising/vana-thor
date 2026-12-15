@@ -692,6 +692,21 @@ pub struct Config {
     /// missing display. Default off, so an older config (the feature already on) stays quiet.
     #[serde(default)]
     pub second_screen_user: bool,
+    /// Desktop: the companion pages in a second window (client/deskcomp.rs). Default off. The Thor's second
+    /// display is [`Self::second_screen`]. Closing the window sets [`Self::companion_suppressed`] for this run;
+    /// the saved value is what the next launch opens with.
+    #[serde(default)]
+    pub companion_window: bool,
+    /// Outer position and inner size of the companion window, physical pixels: x, y, width, height.
+    /// None until the window has been moved or resized. A rect on a monitor that is gone is placed again.
+    #[serde(default)]
+    pub companion_rect: Option<[i32; 4]>,
+    /// The companion window was closed this run. Not saved: the next launch follows [`Self::companion_window`].
+    #[serde(skip)]
+    pub companion_suppressed: bool,
+    /// `--companion-window` for this run. Not saved.
+    #[serde(skip)]
+    pub companion_cli: bool,
     /// The companion's GM tab. Off, the tab is not in the row. Default off, including a config saved before
     /// this field existed and an install that already used the tab.
     #[serde(default)]
@@ -1316,6 +1331,10 @@ impl Default for Config {
             monitor: String::new(),
             second_screen: true,
             second_screen_user: false,
+            companion_window: false,
+            companion_rect: None,
+            companion_suppressed: false,
+            companion_cli: false,
             thor_gm_tab: false,
             thor_time_tab: true,
             thor_time_group: 0,
@@ -1554,6 +1573,12 @@ pub fn game_files_missing(ffxi_dir: &std::path::Path) -> Option<&'static str> {
 }
 
 impl Config {
+    /// The desktop companion window should be open this run. The saved switch, or the CLI flag, unless the
+    /// window was closed since launch. Closing does not change the saved switch.
+    pub fn companion_window_live(&self) -> bool {
+        (self.companion_window || self.companion_cli) && !self.companion_suppressed
+    }
+
     /// The cursor's on-screen scale for a window `height` pixels high.
     pub fn cursor_scale(&self, height: u32) -> f32 {
         match self.cursor_size {
@@ -2822,6 +2847,24 @@ mod tests {
         );
         let url = store.url_for(&["login:example:54030".into()], "mods.json").unwrap();
         assert!(url.starts_with("https://raw.githubusercontent.com/"));
+    }
+
+    #[test]
+    fn companion_window_stays_off_until_asked_and_a_close_is_this_run_only() {
+        let c = Config::default();
+        assert!(!c.companion_window);
+        assert!(c.companion_rect.is_none());
+        assert!(!c.companion_window_live());
+        let mut c = c;
+        c.companion_window = true;
+        assert!(c.companion_window_live());
+        c.companion_suppressed = true;
+        assert!(!c.companion_window_live());
+        assert!(c.companion_window, "closing does not clear the saved switch");
+        c.companion_window = false;
+        c.companion_suppressed = false;
+        c.companion_cli = true;
+        assert!(c.companion_window_live());
     }
 
     #[test]
