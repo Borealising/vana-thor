@@ -57,6 +57,8 @@ pub enum Mark {
     Mob,
     /// Claimed by us or our party.
     Ours,
+    /// Claimed by another party of our alliance. The colour is the nameplate's red and magenta blend.
+    Allied,
     /// Claimed by someone else.
     Other,
     /// Call for help.
@@ -812,6 +814,9 @@ pub struct Model {
     guide_steps: u32,
     /// Dots from the last paint, so a tap can name one without building the list again.
     seen: Vec<super::thor_map::DotSeen>,
+    /// `(id, nm)` to the index in `seen`. Rebuilt once a frame so a lookup is not a scan of every dot.
+    /// A `BTreeMap` so `Model::new` can stay `const` (`HashMap::new` is not).
+    seen_ix: std::collections::BTreeMap<(u32, bool), usize>,
     /// Kinds and notable monsters plotted in this zone, for the track list.
     zone_kinds: Vec<ZoneKind>,
     kind_order: Vec<usize>,
@@ -1277,6 +1282,7 @@ impl Model {
             guide_said: false,
             guide_steps: 0,
             seen: Vec::new(),
+            seen_ix: std::collections::BTreeMap::new(),
             zone_kinds: Vec::new(),
             kind_order: Vec::new(),
             kind_pick: Vec::new(),
@@ -1391,6 +1397,11 @@ impl Model {
             }
         }
         h
+    }
+
+    /// Layout-pixel pan of the companion map. The repaint hash and the Wide Scan dots follow it.
+    pub(super) fn map_pan(&self) -> [f32; 2] {
+        self.map_pan
     }
 
     pub fn stamp(&self) -> u64 {
@@ -8677,6 +8688,7 @@ impl Model {
         for s in &mut self.seen {
             s.live = false;
         }
+        self.index_seen();
         for d in map.dots {
             if !dot_shown(d.kind, d.nm.is_some(), self.filters) {
                 continue;
@@ -8691,15 +8703,17 @@ impl Model {
             }
             let name = dot_name(w, d);
             let dist = (d.x - map.pos.0).hypot(d.z - map.pos.1);
-            let monster = matches!(d.kind, Mark::Mob | Mark::Ours | Mark::Other | Mark::Aggro);
+            let monster = matches!(d.kind, Mark::Mob | Mark::Ours | Mark::Allied | Mark::Other | Mark::Aggro);
             let nm = d.nm.is_some();
+            let claimed = matches!(d.kind, Mark::Ours | Mark::Allied | Mark::Other);
+            let aggro = d.kind == Mark::Aggro;
             let tint = (monster && !nm && !name.is_empty()).then(|| super::thor_map::dot_rgba(name));
             if d.scan {
                 draw_scan_mark(gu, at);
             } else {
                 draw_mark(gu, at, d.kind, d.target, nm, tint);
             }
-            self.note_seen(d.id, name, dist, at, d.x, d.z, monster, nm);
+            self.note_seen(d.id, name, dist, at, d.x, d.z, monster, nm, claimed, aggro);
             if self.show_names
                 && let Some(nm_name) = d.nm
             {
@@ -8709,6 +8723,7 @@ impl Model {
             }
         }
         self.seen.retain(|s| s.live);
+        self.index_seen();
         // The toggle only hides the shade. Marks are kept either way, with the same cap.
         self.record_habitats();
         if self.show_names {
@@ -8739,8 +8754,14 @@ impl Model {
                     nm_chip(gu, text, x, y, *scan);
                 }
             }
-            let kind_dots: Vec<(f32, f32, f32, f32)> =
-                self.kinds.iter().map(|slot| (slot.at[0], slot.at[1], slot.dist, gu.text_width(&slot.name))).collect();
+            // Rank, not distance. `nearest_monsters` already ordered a call for help, then a claim, then the
+            // nearest. A close plain kind must not take the chip from one of those when the names collide.
+            let kind_dots: Vec<(f32, f32, f32, f32)> = self
+                .kinds
+                .iter()
+                .enumerate()
+                .map(|(i, slot)| (slot.at[0], slot.at[1], i as f32, gu.text_width(&slot.name)))
+                .collect();
             let kind_at = thor_logic::place_labels_into(
                 &kind_dots,
                 line_h,
@@ -8778,11 +8799,23 @@ impl Model {
     }
 
     /// Keeps the name string for a dot that is still on screen. A new id allocates once.
-    fn note_seen(&mut self, id: u32, name: &str, dist: f32, at: [f32; 2], x: f32, z: f32, monster: bool, nm: bool) {
+    fn note_seen(
+        &mut self,
+        id: u32,
+        name: &str,
+        dist: f32,
+        at: [f32; 2],
+        x: f32,
+        z: f32,
+        monster: bool,
+        nm: bool,
+        claimed: bool,
+        aggro: bool,
+    ) {
         if name.is_empty() {
             return;
         }
-        let found = self.seen.iter().position(|s| s.id == id && s.nm == nm);
+        let found = self.seen_ix.get(&(id, nm)).copied();
         if let Some(i) = found {
             let s = &mut self.seen[i];
             s.live = true;
@@ -8791,6 +8824,8 @@ impl Model {
             s.x = x;
             s.z = z;
             s.monster = monster;
+            s.claimed = claimed;
+            s.aggro = aggro;
             if s.name != name {
                 s.name = name.to_string();
             }
@@ -8799,6 +8834,7 @@ impl Model {
         if found.is_some() {
             return;
         }
+        let i = self.seen.len();
         self.seen.push(super::thor_map::DotSeen {
             id,
             name: name.to_string(),
@@ -8809,7 +8845,18 @@ impl Model {
             monster,
             nm,
             live: true,
+            claimed,
+            aggro,
         });
+        self.seen_ix.insert((id, nm), i);
+    }
+
+    /// First `(id, nm)` wins, matching the old linear search.
+    fn index_seen(&mut self) {
+        self.seen_ix.clear();
+        for (i, s) in self.seen.iter().enumerate() {
+            self.seen_ix.entry((s.id, s.nm)).or_insert(i);
+        }
     }
 
     /// A short tap on the map picture, not on a button. The nearest dot within a finger's width opens its card.
@@ -9106,6 +9153,7 @@ impl Model {
         self.clear_guide();
         self.popup = None;
         self.seen.clear();
+        self.seen_ix.clear();
         self.zone_kinds.clear();
         self.map_note.clear();
         self.map_note_until = None;
@@ -9120,6 +9168,7 @@ impl Model {
         self.map_xf = None;
         self.map_area = [0.0; 4];
         self.seen.clear();
+        self.seen_ix.clear();
         self.popup = None;
     }
 
@@ -12104,15 +12153,20 @@ fn draw_mark(gu: &mut GameUi, at: [f32; 2], kind: Mark, target: bool, nm: bool, 
         Mark::Pc => diamond(gu, x, y, 3.0 * k, [0.95, 0.95, 0.95, 1.0], edge),
         Mark::Npc => triangle(gu, x, y, 4.2 * k, [0.25, 0.82, 0.32, 1.0], edge),
         Mark::Mob => square(gu, x, y, 2.4 * k, tint.unwrap_or([0.93, 0.88, 0.4, 1.0]), edge),
-        Mark::Ours => square(gu, x, y, 3.2 * k, tint.unwrap_or([0.9, 0.18, 0.14, 1.0]), edge),
-        Mark::Other => square(gu, x, y, 3.2 * k, tint.unwrap_or([0.82, 0.28, 0.75, 1.0]), edge),
+        Mark::Ours => square(gu, x, y, 3.2 * k, tint.unwrap_or(super::thor_map::CLAIM_OURS), edge),
+        Mark::Allied => {
+            let blend = super::thor_map::claim_rgba(super::thor_map::ClaimTint::Alliance);
+            square(gu, x, y, 3.2 * k, tint.unwrap_or(blend), edge)
+        }
+        Mark::Other => square(gu, x, y, 3.2 * k, tint.unwrap_or(super::thor_map::CLAIM_OTHER), edge),
         Mark::Aggro => triangle(gu, x, y, 5.0 * k, tint.unwrap_or([1.0, 0.52, 0.12, 1.0]), edge),
         Mark::Dead => square(gu, x, y, 1.6, [0.4, 0.4, 0.4, 1.0], edge),
     }
     // A claimed or calling monster keeps a small mark in the claim colour, so the kind colour does not hide it.
     let claim = match kind {
-        Mark::Ours => Some([0.9, 0.18, 0.14, 1.0]),
-        Mark::Other => Some([0.82, 0.28, 0.75, 1.0]),
+        Mark::Ours => Some(super::thor_map::CLAIM_OURS),
+        Mark::Allied => Some(super::thor_map::claim_rgba(super::thor_map::ClaimTint::Alliance)),
+        Mark::Other => Some(super::thor_map::CLAIM_OTHER),
         Mark::Aggro => Some([1.0, 0.52, 0.12, 1.0]),
         _ => None,
     };
@@ -12574,7 +12628,7 @@ fn dot_shown(kind: Mark, nm: bool, filters: u8) -> bool {
     let bit = match kind {
         Mark::Party | Mark::Alliance | Mark::Pc => 1,
         Mark::Npc => 2,
-        Mark::Mob | Mark::Ours | Mark::Other | Mark::Aggro | Mark::Dead => 4,
+        Mark::Mob | Mark::Ours | Mark::Allied | Mark::Other | Mark::Aggro | Mark::Dead => 4,
     };
     filters & bit != 0
 }
@@ -13550,6 +13604,8 @@ mod tests {
             monster: true,
             nm: false,
             live: true,
+            claimed: false,
+            aggro: false,
         });
         m.zone_kinds.push(super::ZoneKind { name: "Goblin".into(), nm: false, x: 1.0, z: 2.0 });
         m.map_note = "Goblin is on Wide Scan.".into();
@@ -13593,6 +13649,8 @@ mod tests {
             monster: true,
             nm: false,
             live: true,
+            claimed: false,
+            aggro: false,
         });
         m.popup = Some(super::MapPopup {
             name: "Bee".into(),
@@ -13642,6 +13700,8 @@ mod tests {
             monster: true,
             nm: false,
             live: true,
+            claimed: false,
+            aggro: false,
         });
         m.record_habitats();
         assert!(m.habitats.iter().any(|k| k.name == "Goblin"), "the shade toggle does not stop recording");
@@ -16334,6 +16394,8 @@ mod tests {
             monster: true,
             nm: false,
             live: true,
+            claimed: false,
+            aggro: false,
         });
         m.guide = Some((9.0, 8.0));
         m.map_area = [0.0, 0.0, sl.size[0] as f32, sl.size[1] as f32];
@@ -16444,13 +16506,9 @@ mod tests {
         assert!((super::WINDOW_BOTTOM[3] - super::WINDOW_TOP[3]).abs() < 0.001);
         assert!((super::POPUP_SCRIM[3] - 0.40).abs() < 0.001, "scrim");
         let src = include_str!("thor_ui.rs");
-        for name in [
-            "fn draw_map_tools",
-            "fn draw_sheet",
-            "fn paint_rules_sheet",
-            "fn help_window",
-            "fn paint_beast_card",
-        ] {
+        for name in
+            ["fn draw_map_tools", "fn draw_sheet", "fn paint_rules_sheet", "fn help_window", "fn paint_beast_card"]
+        {
             let body = method_body(src, name);
             assert!(body.contains("draw_ffxi_window"), "{name} does not use the window");
             assert!(body.contains("draw_popup_scrim"), "{name} does not dim the page");
