@@ -40,33 +40,59 @@ bottom screen stay there: they never move your character or reach the game.
 
 ### Pictures
 
-The top screen is the game; the bottom screen is the companion. These are from a Thor running 0.3.10.
+The top screen is the game; the bottom screen is the companion. These are from a Thor running 0.6.4.
+
+<p align="center"><img src="docs/screenshots/thor/064-grid.jpg" alt="All 0.6.4 screenshots in one grid: three top-screen game shots, then every companion page" width="100%"><br><sub>Everything at a glance; each picture is below at full size</sub></p>
 
 The **GM** tab is off until Companion settings → GM tab is turned on, including on an install that already used it.
 **Camps** is not in this build. It is a development tool (see Building).
 
-<p align="center"><img src="docs/screenshots/thor/top.jpg" alt="Top screen: the game, with the character standing in Konschtat Highlands" width="70%"><br><sub>Top screen: the game itself, unchanged</sub></p>
+<table>
+<tr>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-field-commands-top.jpg" alt="Top screen: the character in Jugner Forest with the Commands menu open" width="100%"><br><sub>Top screen: the game itself, unchanged</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-treasure-top.jpg" alt="Top screen: a treasure chest beside the character after a kill" width="100%"><br><sub>A drop, also shown as a bubble below</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-field-goblin-top.jpg" alt="Top screen: the character in Jugner Forest with a Goblin Weaver nearby" width="100%"><br><sub>Out in the field</sub></td>
+</tr>
+</table>
 
 <table>
 <tr>
-<td align="center" width="33%"><img src="docs/screenshots/thor/map.png" alt="Map tab: zone map centred on you" width="100%"><br><sub><b>Map</b>: the zone map, centred on you. This picture predates the tools button</sub></td>
-<td align="center" width="33%"><img src="docs/screenshots/thor/gear.png" alt="Gear tab: equipment grid beside jobs, HP, MP, attributes and resistances" width="100%"><br><sub><b>Gear</b>: equipped slots, the status panel, and job and craft levels under the grid. This picture predates the levels</sub></td>
-<td align="center" width="33%"><img src="docs/screenshots/thor/gear-detail.png" alt="Gear tab with an item description open for the main weapon" width="100%"><br><sub><b>Gear</b>: tap a slot for the item's description</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-map.png" alt="Map tab: zone map of Jugner Forest with mobs labelled by name" width="100%"><br><sub><b>Map</b>: the zone map with mobs, NMs, party members and pins</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-map-tools-sheet.png" alt="Map tools sheet over the map: zoom, PC / NPC / Mob / NM filters, Wide Scan, Names, Pins, Draw, Clear" width="100%"><br><sub><b>Map tools</b>: one button opens zoom, filters, scan and pins</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-loot-bubbles.png" alt="Party tab with a Bat Wing drop shown as a bubble with Lot and Pass buttons" width="100%"><br><sub><b>Loot bubbles</b>: Lot or Pass a drop from any tab</sub></td>
 </tr>
 <tr>
-<td align="center" width="33%"><img src="docs/screenshots/thor/items.png" alt="Items tab: inventory list with bag buttons and a Sort button" width="100%"><br><sub><b>Items</b>: every bag, the gil total and Sort</sub></td>
-<td align="center" width="33%"><img src="docs/screenshots/thor/items-detail.png" alt="Items tab with an item description open" width="100%"><br><sub><b>Items</b>: tap an item for its description</sub></td>
-<td align="center" width="33%"><img src="docs/screenshots/thor/party.png" alt="Party tab showing one member's HP, MP and TP" width="100%"><br><sub><b>Party</b>: your target and each member's HP, MP and TP</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-gear.png" alt="Gear tab: equipment grid, stats, and job and craft levels below" width="100%"><br><sub><b>Gear</b>: equipment, stats, and job and craft levels</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-items.png" alt="Items tab: inventory list with bags, gil and Sort" width="100%"><br><sub><b>Items</b>: every bag, the gil total and Sort</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-party.png" alt="Party tab showing each member's HP, MP and TP" width="100%"><br><sub><b>Party</b>: your target and each member's HP, MP and TP</sub></td>
 </tr>
 <tr>
-<td align="center" width="33%"><img src="docs/screenshots/thor/keyboard.png" alt="Keyboard tab: channel buttons and a text box" width="100%"><br><sub><b>Keyboard</b>: types into the chat line on the top screen, by channel</sub></td>
-<td align="center" width="33%"><img src="docs/screenshots/thor/chat.png" alt="Chat tab: the log with Find" width="100%"><br><sub><b>Chat</b>: the log under a channel pill, with Find (server messages blurred)</sub></td>
-<td align="center" width="33%"><img src="docs/screenshots/thor/wiki.png" alt="Wiki tab: a wiki page with back, forward, Home and Search" width="100%"><br><sub><b>Wiki</b>: the wiki in a page on the bottom screen</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-chat.png" alt="Chat tab, All channel: party chat with a bot, a treasure line and system messages" width="100%"><br><sub><b>Chat</b>: All, with channel badges and Find</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-chat-battle-loot.png" alt="Chat tab, Battle and Loot channel: hits, defeats, experience and drops" width="100%"><br><sub><b>Chat</b>: battle and loot lines in their own tab</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-chat-pill.png" alt="Chat tab with the bottom bar shrunk to a small Chat pill" width="100%"><br><sub><b>Bottom bar</b>: shrinks to a pill for more room</sub></td>
 </tr>
 <tr>
-<td align="center" width="33%"><img src="docs/screenshots/thor/gm.png" alt="GM tab: command buttons such as Pos, Goto, Bring, Zone and Weather" width="100%"><br><sub><b>GM</b>: buttons for standard LandSandBoat GM commands</sub></td>
-<td></td>
-<td></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-chat-emote.png" alt="Chat tab on the Emote channel: a channel pill and rows of emote buttons" width="100%"><br><sub><b>Chat</b>: channel pill, emote buttons, Battle &amp; Loot tab</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-time.png" alt="Time tab: Vana'diel date, moon and weather, and ferry and airship departures with real-time countdowns" width="100%"><br><sub><b>Time</b>: departures with real-time countdowns</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-more.png" alt="All tabs sheet listing every companion tab" width="100%"><br><sub><b>All tabs</b>: the quick bar is Map, Chat, Party, Gear and Items</sub></td>
+</tr>
+<tr>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-bestiary-list.png" alt="Bestiary tab: seen and defeated counts and the monster list" width="100%"><br><sub><b>Bestiary</b>: what you have seen and defeated</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-bestiary-detail.png" alt="Bestiary detail card for Amanita: family, zones, level, defeats" width="100%"><br><sub><b>Bestiary</b>: tap a monster for its card</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-progress-skills.png" alt="Progress tab, Skills page: combat skill levels" width="100%"><br><sub><b>Progress</b>: quests, warps, spells, trusts, key items, skills</sub></td>
+</tr>
+<tr>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-progress-warps-home-points.png" alt="Warps page: Home Points by region with locked and unlocked points" width="100%"><br><sub><b>Warps</b>: Home Points</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-progress-warps-survival-guides.png" alt="Warps page: Survival Guides by region" width="100%"><br><sub><b>Warps</b>: Survival Guides</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/064-progress-warps-outposts.png" alt="Warps page: Outpost warps by region" width="100%"><br><sub><b>Warps</b>: Outpost warps, Telepoints and Waypoints</sub></td>
+</tr>
+</table>
+
+<table>
+<tr>
+<td align="center" width="33%"><img src="docs/screenshots/thor/keyboard.png" alt="Keyboard tab: channel buttons and a text box" width="100%"><br><sub><b>Keyboard</b>: types into the chat line on the top screen (0.3.10)</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/wiki.png" alt="Wiki tab: a wiki page with back, forward, Home and Search" width="100%"><br><sub><b>Wiki</b>: the wiki on the bottom screen (0.3.10)</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/gm.png" alt="GM tab: command buttons such as Pos, Goto, Bring, Zone and Weather" width="100%"><br><sub><b>GM</b>: standard LandSandBoat GM commands (0.3.10)</sub></td>
 </tr>
 </table>
 
