@@ -268,6 +268,24 @@ pub fn depart_text(at: u16, wait: u32) -> String {
     format!("Departs {:02}:{:02} {}", at / 60, at % 60, wait_text(wait))
 }
 
+/// Width left inside the departure column after the pad that keeps the glyphs off its edge.
+pub fn depart_room(time_w: f32) -> f32 {
+    (time_w - 4.0).max(1.0)
+}
+
+/// The departure label that fits in `room`. "Departs" goes first, then the clock time.
+/// The countdown is returned whole rather than cut off the right.
+pub fn depart_label(at: u16, wait: u32, room: f32, width: impl Fn(&str) -> f32) -> String {
+    let full = depart_text(at, wait);
+    if width(&full) <= room {
+        return full;
+    }
+    let at = at % DAY_MIN;
+    let wait = wait_text(wait);
+    let clock = format!("{:02}:{:02} {wait}", at / 60, at % 60);
+    if width(&clock) <= room { clock } else { wait }
+}
+
 /// Filter chips. All is 0. A saved value that is not one of these is All.
 pub const GROUP_ALL: u8 = 0;
 pub const GROUP_FERRY: u8 = 1;
@@ -540,26 +558,73 @@ fn next_open(weekday: u8, hour: u8, open: u8, holiday: u8) -> (u32, u16) {
     if tomorrow == holiday { (2, at) } else { (1, at) }
 }
 
-/// The shop line. The clock time stays Vana'diel. The wait beside it is Earth seconds from `now`.
-pub fn shop_text(g: &Guild, now: u64) -> String {
+/// Place, the full status, and the holiday status with "today  opens" left out.
+struct ShopRow {
+    place: &'static str,
+    status: String,
+    brief: String,
+    wait: String,
+}
+
+/// The shop's place and its status. The clock time stays Vana'diel. The wait is Earth seconds from `now`.
+fn shop_row(g: &Guild, now: u64) -> ShopRow {
     let p = VanaParts::of(now);
     let day = p.weekday.min(7) as u8;
     let hour = p.hour.clamp(0, 23) as u8;
     match shop_state(g.open, g.shut, g.holiday, day, hour) {
         Shop::Holiday => {
             let (days, at) = next_open(day, hour, g.open, g.holiday);
-            let wait = seconds_until_day(now, days, at);
-            format!("{}  closed today  opens {:02}:00  {}", g.place, g.open, wait_text(wait))
+            let wait = wait_text(seconds_until_day(now, days, at));
+            let status = format!("closed today  opens {:02}:00  {wait}", g.open);
+            // "closed  03:00": the same clock time, without "today  opens".
+            let brief = format!("closed  {:02}:00  {wait}", g.open);
+            ShopRow { place: g.place, status, brief, wait }
         }
         Shop::Open => {
-            let wait = seconds_until(now, (g.shut as u16) * 60);
-            format!("{}  closes {:02}:00  {}", g.place, g.shut, wait_text(wait))
+            let wait = wait_text(seconds_until(now, (g.shut as u16) * 60));
+            let status = format!("closes {:02}:00  {wait}", g.shut);
+            ShopRow { place: g.place, brief: status.clone(), status, wait }
         }
         Shop::Closed => {
             let (days, at) = next_open(day, hour, g.open, g.holiday);
-            let wait = seconds_until_day(now, days, at);
-            format!("{}  opens {:02}:00  {}", g.place, g.open, wait_text(wait))
+            let wait = wait_text(seconds_until_day(now, days, at));
+            let status = format!("opens {:02}:00  {wait}", g.open);
+            ShopRow { place: g.place, brief: status.clone(), status, wait }
         }
+    }
+}
+
+/// The shop line. The clock time stays Vana'diel. The wait beside it is Earth seconds from `now`.
+pub fn shop_text(g: &Guild, now: u64) -> String {
+    let row = shop_row(g, now);
+    format!("{}  {}", row.place, row.status)
+}
+
+/// One guild row. The heading has no place. `brief` is the holiday status once "today  opens" is gone.
+#[derive(Debug)]
+pub struct GuildRow {
+    pub heading: bool,
+    pub place: &'static str,
+    pub status: String,
+    pub brief: String,
+    pub wait: String,
+    pub ink: [u8; 4],
+}
+
+/// Width the guild status may use. The place is drawn in whatever is left of the row.
+pub fn guild_room(list_w: f32) -> f32 {
+    (list_w - 8.0).max(1.0)
+}
+
+/// Status text that fits in `room`. A holiday line shortens before the countdown would be cut,
+/// and the countdown itself is never returned as a prefix.
+pub fn guild_label<'a>(row: &'a GuildRow, room: f32, width: impl Fn(&str) -> f32) -> &'a str {
+    if row.heading || width(&row.status) <= room {
+        &row.status
+    } else if width(&row.brief) <= room {
+        &row.brief
+    } else {
+        &row.wait
     }
 }
 
@@ -604,17 +669,41 @@ fn head(text: &str) -> Line {
     Line { text: text.into(), ink: YELLOW }
 }
 
-/// Guild heading and each shop. Empty until the clock is in. The page draws this under All.
+/// Guild heading and each shop, one line each. Empty until the clock is in.
+/// The page paints [`guild_rows`]: the place can be shortened without cutting the wait.
 pub fn guild_lines(now: &Now) -> Vec<Line> {
+    guild_rows(now)
+        .into_iter()
+        .map(|r| Line { text: if r.heading { r.status } else { format!("{}  {}", r.place, r.status) }, ink: r.ink })
+        .collect()
+}
+
+/// Heading plus each shop, split so the page can keep the countdown on the right.
+pub fn guild_rows(now: &Now) -> Vec<GuildRow> {
     let Some(t) = now.vana else { return Vec::new() };
     let p = VanaParts::of(t);
     let day = p.weekday.min(7) as u8;
     let hour = p.hour.clamp(0, 23) as u8;
     let mut out = Vec::with_capacity(1 + GUILDS.len());
-    out.push(head("Guilds"));
+    out.push(GuildRow {
+        heading: true,
+        place: "",
+        status: "Guilds".into(),
+        brief: "Guilds".into(),
+        wait: String::new(),
+        ink: YELLOW,
+    });
     for g in GUILDS {
         let ink = if shop_state(g.open, g.shut, g.holiday, day, hour) == Shop::Open { OPEN } else { GREY };
-        out.push(Line { text: shop_text(g, t), ink });
+        let row = shop_row(g, t);
+        out.push(GuildRow {
+            heading: false,
+            place: row.place,
+            status: row.status,
+            brief: row.brief,
+            wait: row.wait,
+            ink,
+        });
     }
     out
 }
@@ -806,6 +895,11 @@ mod tests {
         // Firesday (0) at 3:00 is Chaupire's holiday. Earthsday at 10:00 is open; at 3:00 it is shut.
         let g = &GUILDS.iter().find(|g| g.place.starts_with("Chaupire")).unwrap();
         assert_eq!(shop_text(g, earth_on(0, 3)), "Chaupire, Northern San d'Oria  closed today  opens 06:00  1 h 4 m");
+        let holiday = guild_rows(&Now { vana: Some(earth_on(0, 3)), local_hour: 0, local_minute: 0, weather: 0 });
+        let cha = holiday.iter().find(|r| r.place.starts_with("Chaupire")).unwrap();
+        assert_eq!(cha.status, "closed today  opens 06:00  1 h 4 m");
+        assert_eq!(cha.brief, "closed  06:00  1 h 4 m");
+        assert_eq!(cha.wait, "1 h 4 m");
         assert_eq!(shop_text(g, earth_on(1, 10)), "Chaupire, Northern San d'Oria  closes 21:00  26:24");
         assert_eq!(shop_text(g, earth_on(1, 3)), "Chaupire, Northern San d'Oria  opens 06:00  7:12");
         // One real second into the open hour: the close is a second sooner. The hour on the clock is unchanged.
@@ -919,6 +1013,135 @@ mod tests {
             let max = time_scroll(content, g.list[3], nav);
             assert!(max > 0.0, "guilds still scroll d={density}");
             assert!((content - max - (g.list[3] - nav)).abs() < 0.6, "last guild clears the pill d={density}");
+        }
+    }
+
+    fn glyphs(s: &str) -> f32 {
+        super::super::thor_logic::label_width(s)
+    }
+
+    /// What `fit_label` keeps: a prefix. Used to show the place is the side that shortens.
+    fn prefix(s: &str, max_w: f32) -> String {
+        if glyphs(s) <= max_w {
+            return s.to_string();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            let next = format!("{out}{ch}");
+            if glyphs(&next) > max_w {
+                break;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    /// Every guild, every hour, on the Thor panel, a portrait phone and a narrow landscape.
+    /// The status is one of the whole forms, so the countdown is not a cut-off prefix.
+    #[test]
+    fn guild_countdowns_stay_whole_on_narrow_panels() {
+        use super::super::thor_logic;
+        let labels: Vec<&str> = group_chips().into_iter().map(|(_, s)| s).collect();
+        let screens = [([1240, 1080], 2.5_f32), ([1080, 1920], 3.0), ([800, 480], 2.0)];
+        let cha = guild_rows(&Now { vana: Some(earth_on(0, 3)), local_hour: 0, local_minute: 0, weather: 0 });
+        let cha = cha.iter().find(|r| r.place.starts_with("Chaupire")).unwrap();
+        assert_eq!(guild_label(cha, glyphs(&cha.status), glyphs), cha.status.as_str());
+        assert_eq!(guild_label(cha, glyphs(&cha.status) - 1.0, glyphs), cha.brief.as_str());
+        assert_eq!(guild_label(cha, glyphs(&cha.brief) - 1.0, glyphs), cha.wait.as_str());
+        assert_eq!(guild_label(cha, 1.0, glyphs), "1 h 4 m");
+        for (px, density) in screens {
+            let layout = thor_logic::screen_layout(px, density);
+            let geom = time_geom(layout.body, layout.target, &labels, true);
+            let room = guild_room(geom.list[2]);
+            for day in 0..8u8 {
+                for hour in 0..24u8 {
+                    let t = earth_on(day, hour);
+                    let rows = guild_rows(&Now { vana: Some(t), local_hour: 0, local_minute: 0, weather: 0 });
+                    assert_eq!(rows.len(), 1 + GUILDS.len());
+                    assert!(rows[0].heading && rows[0].status == "Guilds");
+                    for (g, row) in GUILDS.iter().zip(rows.iter().skip(1)) {
+                        assert_eq!(row.place, g.place);
+                        assert!(!row.heading);
+                        assert_eq!(shop_text(g, t), format!("{}  {}", row.place, row.status));
+                        let shown = guild_label(row, room, glyphs);
+                        let whole = if glyphs(&row.status) <= room {
+                            row.status.as_str()
+                        } else if glyphs(&row.brief) <= room {
+                            row.brief.as_str()
+                        } else {
+                            row.wait.as_str()
+                        };
+                        assert_eq!(shown, whole, "{} on {px:?} @{density}", row.place);
+                        assert!(
+                            glyphs(shown) <= room,
+                            "{} on {px:?} @{density}: {shown} is {} wide, room {room}",
+                            row.place,
+                            glyphs(shown)
+                        );
+                        assert!(shown.ends_with(row.wait.as_str()), "{shown} lost {}", row.wait);
+                        assert!(shown.contains(":00"), "{} on {px:?} @{density} dropped the clock: {shown}", row.place);
+                        if row.brief != row.status && shown == row.brief {
+                            assert!(shown.starts_with("closed  ") && !shown.contains("today"), "{shown}");
+                        }
+                        let place_room = (room - 4.0 - glyphs(shown)).max(0.0);
+                        let place = prefix(row.place, place_room);
+                        assert!(row.place.starts_with(&place), "{}", row.place);
+                        if glyphs(row.place) > place_room {
+                            assert!(place.chars().count() < row.place.chars().count(), "{}", row.place);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// "Departs HH:MM <wait>" loses words from the left when the column is short. The digits stay.
+    #[test]
+    fn departure_countdowns_keep_their_digits() {
+        use super::super::thor_logic;
+        let labels: Vec<&str> = group_chips().into_iter().map(|(_, s)| s).collect();
+        // The widths where a right-cut used to turn "Departs 08:00 10:00" into "Departs 08:00 10:".
+        assert_eq!(depart_label(8 * 60, 600, 140.0, glyphs), "08:00 10:00");
+        assert_eq!(depart_label(8 * 60, 600, 131.0, glyphs), "08:00 10:00");
+        assert_eq!(depart_label(8 * 60, 600, 113.0, glyphs), "08:00 10:00");
+        assert_eq!(depart_label(8 * 60, 600, glyphs("08:00 10:00") - 1.0, glyphs), "10:00");
+        assert_eq!(depart_label(8 * 60, 600, 1.0, glyphs), "10:00");
+        assert_eq!(depart_label(23 * 60 + 59, 3599, glyphs("Departs 23:59 59:59"), glyphs), "Departs 23:59 59:59");
+        assert_eq!(depart_label(23 * 60 + 59, 3599, glyphs("23:59 59:59"), glyphs), "23:59 59:59");
+        assert_eq!(depart_label(23 * 60 + 59, 3599, glyphs("23:59 59:59") - 1.0, glyphs), "59:59");
+        let screens = [([1240, 1080], 2.5_f32), ([1080, 1920], 3.0), ([800, 480], 2.0)];
+        let stamps = [0u16, 230, 480, 1000, 1400];
+        for (px, density) in screens {
+            let layout = thor_logic::screen_layout(px, density);
+            let geom = time_geom(layout.body, layout.target, &labels, true);
+            let room = depart_room(geom.time_w);
+            let worst = depart_label(23 * 60 + 59, 3599, room, glyphs);
+            assert!(glyphs(&worst) <= room, "{worst} on {px:?} @{density} room {room}");
+            assert!(worst.ends_with("59:59"), "{worst}");
+            for minute in stamps {
+                let rows = departures(minute_earth(minute) as u64, GROUP_ALL);
+                assert_eq!(rows.len(), ROUTES.len());
+                for row in &rows {
+                    let wait = wait_text(row.wait);
+                    let at = row.at % DAY_MIN;
+                    let full = depart_text(row.at, row.wait);
+                    let clock = format!("{:02}:{:02} {wait}", at / 60, at % 60);
+                    let shown = depart_label(row.at, row.wait, room, glyphs);
+                    let whole = if glyphs(&full) <= room {
+                        full.as_str()
+                    } else if glyphs(&clock) <= room {
+                        clock.as_str()
+                    } else {
+                        wait.as_str()
+                    };
+                    assert_eq!(shown, whole, "{} on {px:?} @{density} room {room}", row.name);
+                    assert!(glyphs(&shown) <= room, "{} {shown} room {room}", row.name);
+                    assert!(shown.ends_with(&wait), "{shown} lost {wait}");
+                    if glyphs(&clock) <= room {
+                        assert!(shown.contains(&format!("{:02}:{:02}", at / 60, at % 60)), "{shown}");
+                    }
+                }
+            }
         }
     }
 }
