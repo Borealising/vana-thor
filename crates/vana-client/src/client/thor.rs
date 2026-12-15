@@ -748,7 +748,7 @@ fn state_hash(
     h = hash_gmtell(h, w);
     match model.tab {
         0 => {
-            let mut h = hash_map(h, w, span, region, screen, density);
+            let mut h = hash_map(h, w, span, region, screen, density, model.map_pan());
             // A tracked monster can leave the map window. Its position still has to wake the panel,
             // or the edge arrow freezes until something else on screen moves.
             if let Some((how, id, name)) = model.track_wake() {
@@ -843,7 +843,7 @@ fn state_hash(
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
 fn hash_map(
     mut h: u64,
     w: &super::World,
@@ -851,6 +851,7 @@ fn hash_map(
     region: Option<super::map::Region>,
     screen: [u32; 2],
     density: f32,
+    pan: [f32; 2],
 ) -> u64 {
     h ^= w.pos_zone as u64;
     h = mix(h, (w.pos.x * 10.0) as i32 as u64);
@@ -864,25 +865,16 @@ fn hash_map(
         h = mix(h, m.id as u64 ^ (m.flags as u64) << 32 ^ (m.zone as u64) << 48 ^ (m.away as u64) << 40);
     }
     let Some(region) = region else { return h };
-    // No picture, no dots. The window no longer decides which entities count: a pan has to see one
-    // that was outside the zoom.
-    if map_halves(span, region, screen, density).is_none() {
-        return h;
-    }
+    // A mob walking off the picture must not hold the panel at 10 Hz. The window is the zoom, widened
+    // by the pan and by the 8 px `map_page` keeps past the picture. Dots themselves stay unwindowed.
+    let Some(half) = hash_halves(span, region, screen, density, pan) else { return h };
+    let me = (w.pos.x, w.pos.z);
     let mut acc = 0u64;
     for (id, e) in &w.entities {
-        if *id == w.my_id || !map_keeps(w, id, e) {
+        if *id == w.my_id || !map_keeps(w, *id, e) || !in_hash_box(me, (e.pos.x, e.pos.z), half) {
             continue;
         }
-        let mut eh = mix(0, *id as u64);
-        eh = mix(eh, (e.pos.x * 10.0) as i32 as u64);
-        eh = mix(eh, (e.pos.z * 10.0) as i32 as u64);
-        eh = mix(eh, e.claim as u64);
-        eh = mix(
-            eh,
-            e.motion.status as u64 ^ ((e.marks.yell as u64) << 8) ^ ((e.flags as u64) << 16) ^ ((e.mob as u64) << 24),
-        );
-        acc ^= eh;
+        acc ^= mix_dot(*id, e.pos.x, e.pos.z, e.claim, e.motion.status, e.marks.yell, e.flags, e.mob);
     }
     // Wide Scan NMs: a new list, its age-out, and which of its NMs a live entity hides (anywhere in the zone).
     let fresh = scan_fresh(w);
@@ -1084,7 +1076,7 @@ fn paint_side(
         };
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let format = view.config.format;
-        let dots = dots_for(phase, view, span, screen, density);
+        let dots = dots_for(phase, view, span, screen, density, model.map_pan());
         let set_name = view.set_name.clone();
         let map_name = view.map_key.clone();
         let map_size = view.map_size;
@@ -1193,9 +1185,9 @@ fn scan_nm_dots<'a>(
 /// The scan list is still drawn: not empty, and it last changed (`Scan::changed`, stamped when the list arrives)
 /// within [`thor_logic::SCAN_TTL_SECS`] + [`thor_logic::SCAN_GRACE_SECS`] (or a track holds auto scans), whether or
 /// not the map was open then.
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
 fn scan_fresh(w: &super::World) -> bool {
-    scan_fresh_at(&w.scan, Instant::now())
+    scan_fresh_at(&w.scan, std::time::Instant::now())
 }
 
 #[cfg(any(test, target_os = "android"))]
@@ -1257,8 +1249,60 @@ fn scan_live_hash<'a>(
     acc
 }
 
+/// One kept dot in the map hash: id, 0.1-yalm position, claim, status, call for help, flags, mob bit.
+#[cfg(any(test, target_os = "android"))]
+fn mix_dot(id: u32, x: f32, z: f32, claim: u32, status: u8, yell: bool, flags: u8, mob: bool) -> u64 {
+    let mut eh = mix(0, id as u64);
+    eh = mix(eh, (x * 10.0) as i32 as u64);
+    eh = mix(eh, (z * 10.0) as i32 as u64);
+    eh = mix(eh, claim as u64);
+    mix(eh, status as u64 ^ ((yell as u64) << 8) ^ ((flags as u64) << 16) ^ ((mob as u64) << 24))
+}
+
+/// `map_halves`, widened by `|pan|` and the 8 px clip `map_page` uses, both converted to yalms.
+/// The centre stays on the player: a pan can bring in a mob that was just outside the zoom, on either side.
+#[cfg(any(test, target_os = "android"))]
+fn hash_halves(
+    span: f32,
+    region: super::map::Region,
+    screen: [u32; 2],
+    density: f32,
+    pan: [f32; 2],
+) -> Option<(f32, f32)> {
+    let (half_w, half_h) = map_halves(span, region, screen, density)?;
+    let ppu = super::minimap::px_per_unit(&region);
+    let map = super::thor_logic::map_layout(&super::thor_logic::screen_layout(screen, density)).map;
+    let z = map[2] / span.max(1.0);
+    let yalm = |px: f32| px / (z * ppu).max(1e-6);
+    Some((half_w + yalm(pan[0].abs() + 8.0), half_h + yalm(pan[1].abs() + 8.0)))
+}
+
+#[cfg(any(test, target_os = "android"))]
+fn in_hash_box(me: (f32, f32), at: (f32, f32), half: (f32, f32)) -> bool {
+    (at.0 - me.0).abs() <= half.0 && (at.1 - me.1).abs() <= half.1
+}
+
+/// The dots `dots_for` keeps. `keep` is [`map_keeps`]. Order is the entity map's order.
+#[cfg(any(test, target_os = "android"))]
+fn kept_dots<'a>(
+    my_id: u32,
+    target: Option<u32>,
+    entities: impl IntoIterator<Item = (&'a u32, &'a super::Entity)>,
+    keep: impl Fn(u32, &super::Entity) -> bool,
+    mark: impl Fn(u32, &super::Entity) -> super::thor_ui::Mark,
+) -> Vec<super::thor_ui::Dot> {
+    let mut dots = Vec::new();
+    for (&id, e) in entities {
+        if id == my_id || !keep(id, e) {
+            continue;
+        }
+        dots.push(dot_of(id, e.pos.x, e.pos.z, mark(id, e), target == Some(id)));
+    }
+    dots
+}
+
 /// Half-width and half-height of the map window, in world units, plus a yalm so an edge marker is not popped.
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
 fn map_halves(span: f32, region: super::map::Region, screen: [u32; 2], density: f32) -> Option<(f32, f32)> {
     let ppu = super::minimap::px_per_unit(&region);
     if ppu <= 0.0 {
@@ -1270,23 +1314,28 @@ fn map_halves(span: f32, region: super::map::Region, screen: [u32; 2], density: 
     Some((half_w, half_h))
 }
 
-/// The minimap's rules for one entity (`thor_map::kept_on_map`): shown, this zone, not despawned, hidden,
-/// untargetable or waiting on a full update. The zoom window is not part of it.
-#[cfg(target_os = "android")]
+/// What the minimap draws: `radar::shown`, not parked, and a compass colour with monsters forced on.
+/// Parked is a despawn no event is holding (`event::is_parked`), which is what the radar and `game.entities`
+/// skip. `event::hides` is not used: /hidetrust takes the model and leaves the radar dot. A status-0x31 NPC
+/// has no colour, so it is not drawn. The zone nibble is not checked: zoning clears the entity list.
+/// The zoom window is not part of it.
+#[cfg(any(test, target_os = "android"))]
 fn map_keeps(w: &super::World, id: u32, e: &super::Entity) -> bool {
-    super::thor_map::kept_on_map(super::thor_map::MobFacts {
-        radar: super::radar::shown(e),
-        despawned: e.despawned,
-        hidden: super::event::hides(w, id),
-        untargetable: e.untargetable || e.radar_off,
-        stale: e.awaiting_full,
-        in_zone: super::thor_map::id_in_zone(w.pos_zone, id),
-    })
+    let coloured =
+        super::radar::colour(super::radar::kind_bits(w, id, e), e.monstrosity, e.motion.status, true).is_some();
+    entity_kept(e, super::event::is_parked(w, id), coloured)
+}
+
+/// `radar::shown`, and not parked, and the minimap has a colour for it.
+#[cfg(any(test, target_os = "android"))]
+fn entity_kept(e: &super::Entity, parked: bool, coloured: bool) -> bool {
+    super::radar::shown(e) && !parked && coloured
 }
 
 /// Retail name colours, as distinct shapes: party cyan, alliance blue, other players white, NPCs green,
-/// mobs pale yellow / red / magenta / orange (unclaimed, our claim, someone else's, call for help).
-#[cfg(target_os = "android")]
+/// mobs pale yellow / red / alliance blend / magenta / orange (unclaimed, our claim, another alliance
+/// party, someone else, call for help).
+#[cfg(any(test, target_os = "android"))]
 fn mark_of(w: &super::World, id: u32, e: &super::Entity) -> super::thor_ui::Mark {
     use super::thor_ui::Mark;
     // Same order as the name plate: dead, then claim, then party, then call for help.
@@ -1296,8 +1345,11 @@ fn mark_of(w: &super::World, id: u32, e: &super::Entity) -> super::thor_ui::Mark
     let monster = e.flags & 1 != 0 || e.mob;
     if monster && e.claim != 0 {
         let own = w.party.own_flags & 3;
-        let same = w.party.members().any(|m| m.id == e.claim && m.flags & 3 == own);
-        return match super::thor_map::claim_tint(e.claim, w.my_id, same) {
+        let member = w.party.members().find(|m| m.id == e.claim);
+        let same = member.is_some_and(|m| m.flags & 3 == own);
+        // name_colour: us or our party is red, another alliance party is the red/magenta blend, else magenta.
+        return match super::thor_map::claim_tint(e.claim, w.my_id, same, member.is_some()) {
+            super::thor_map::ClaimTint::Alliance => Mark::Allied,
             super::thor_map::ClaimTint::Other => Mark::Other,
             _ => Mark::Ours,
         };
@@ -1318,35 +1370,52 @@ fn mark_of(w: &super::World, id: u32, e: &super::Entity) -> super::thor_ui::Mark
 }
 
 #[cfg(target_os = "android")]
-fn dots_for(phase: &Phase, view: &View, span: f32, screen: [u32; 2], density: f32) -> Vec<super::thor_ui::Dot> {
+fn dots_for(
+    phase: &Phase,
+    view: &View,
+    span: f32,
+    screen: [u32; 2],
+    density: f32,
+    pan: [f32; 2],
+) -> Vec<super::thor_ui::Dot> {
     let Some(region) = view.map_region else { return Vec::new() };
     let Phase::World(w) = phase else { return Vec::new() };
+    dots_for_world(w, region, span, screen, density, pan)
+}
+
+/// Live dots are every entity the minimap would show, not only those inside the zoom: the picture clips them.
+/// Wide Scan spots use the panned centre, so a pan brings in an NM the unpanned window would miss.
+#[cfg(any(test, target_os = "android"))]
+fn dots_for_world(
+    w: &super::World,
+    region: super::map::Region,
+    span: f32,
+    screen: [u32; 2],
+    density: f32,
+    pan: [f32; 2],
+) -> Vec<super::thor_ui::Dot> {
     let Some(half) = map_halves(span, region, screen, density) else { return Vec::new() };
-    let mut dots = Vec::new();
     // The live entity wins over its scan spot, wherever it is now and whether or not it is drawn; one seen since the
-    // scan (a despawned corpse) keeps it off too. Live dots are every entity the minimap would show in this zone,
-    // not only those inside the zoom window: the picture clips them, and a pan can bring one on.
+    // scan (a despawned corpse) keeps it off too.
     let live = scan_hidden(w.entities.keys(), &w.scan.seen);
-    for (id, e) in &w.entities {
-        if *id == w.my_id || !map_keeps(w, id, e) {
-            continue;
-        }
-        let dot = dot_of(*id, e.pos.x, e.pos.z, mark_of(w, *id, e), w.target == Some(*id));
+    let mut dots =
+        kept_dots(w.my_id, w.target, w.entities.iter(), |id, e| map_keeps(w, id, e), |id, e| mark_of(w, id, e));
+    for dot in &dots {
         if let Some(name) = dot.nm {
-            note_nm(w.pos_zone, *id, name);
+            note_nm(w.pos_zone, dot.id, name);
         }
-        dots.push(dot);
     }
     // Out past the entity range: the NMs Wide Scan found, until the scan ages out. None when the job has no scan.
     if scan_fresh(w) {
-        let me = (w.pos.x, w.pos.z);
-        dots.extend(scan_nm_dots(w.pos_zone, w.scan.entries.values(), w.scan.origin, &live, me, half));
+        let map = super::thor_logic::map_layout(&super::thor_logic::screen_layout(screen, density)).map;
+        let centre = super::thor_map::panned_centre(&region, map[2], span, pan, (w.pos.x, w.pos.z));
+        dots.extend(scan_nm_dots(w.pos_zone, w.scan.entries.values(), w.scan.origin, &live, centre, half));
     }
     dots
 }
 
 /// Once per zone: an NM id just became a map dot. `log::debug` is silent unless FFXI_LOG=debug.
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
 fn note_nm(zone: u16, id: u32, name: &str) {
     use std::sync::Mutex;
     static SEEN: Mutex<(u16, Vec<u32>)> = Mutex::new((u16::MAX, Vec::new()));
@@ -2530,5 +2599,170 @@ mod tests {
         let ev = gesture_from_batch(batch, true);
         assert_eq!(ev.len(), stamps.len());
         assert_eq!(stamps, vec![None, at(0), at(16), at(32)]);
+    }
+
+    fn map_region() -> super::super::map::Region {
+        super::super::map::Region { zone: 100, key: 0, num: 0, flags: 0, scale: 1, ki: -1, file: 0, ox: 0, oy: 0 }
+    }
+
+    /// An NPC slot. Callers set the one flag under test; the rest stay as a live monster the radar would show.
+    fn mob(id: u32) -> super::super::Entity {
+        use super::super::net::EntityKind;
+        let mut e = super::super::new_entity(&super::super::net::test_entity(
+            0x00E,
+            0x48,
+            &[(4, &id.to_le_bytes()), (8, &1u16.to_le_bytes())],
+            EntityKind::Npc,
+        ));
+        e.mob = true;
+        e.flags = 1;
+        e
+    }
+
+    /// Compass colour with monsters forced on, and no party. Party bits do not remove a monster or a normal NPC.
+    fn colour_of(id: u32, e: &super::super::Entity) -> bool {
+        let pc = id >> 24 == 0;
+        let mut bits = if pc {
+            1
+        } else if e.mob {
+            0x10
+        } else {
+            2
+        };
+        if !pc && e.marks.charm {
+            bits |= 0x100;
+        }
+        super::super::radar::colour(bits, e.monstrosity, e.motion.status, true).is_some()
+    }
+
+    /// The gather `dots_for` uses. Each hidden kind is its own entity: a parked despawn, an event-held despawn,
+    /// untargetable, radar-off, a status-0x31 NPC, and a live mob. A stale slot and a trust stay, which is what
+    /// the radar does.
+    #[test]
+    fn dots_for_keeps_each_kind_on_its_own() {
+        const ME: u32 = 0x100;
+        const LIVE: u32 = 0x0100_0001;
+        const PARKED: u32 = 0x0100_0002;
+        const HELD: u32 = 0x0100_0003;
+        const UNTARGET: u32 = 0x0100_0004;
+        const RADAR_OFF: u32 = 0x0100_0005;
+        const STATUS: u32 = 0x0100_0006;
+        const STALE: u32 = 0x0100_0007;
+        const TRUST: u32 = 0x0100_0008;
+        let mut parked = mob(PARKED);
+        parked.despawned = true;
+        let mut held = mob(HELD);
+        held.despawned = true;
+        let mut untarget = mob(UNTARGET);
+        untarget.untargetable = true;
+        let mut radar_off = mob(RADAR_OFF);
+        radar_off.radar_off = true;
+        let mut status = mob(STATUS);
+        status.mob = false;
+        status.flags = 0;
+        status.motion.status = 0x31;
+        let mut stale = mob(STALE);
+        stale.awaiting_full = true;
+        let mut trust = mob(TRUST);
+        trust.marks.trust = true;
+        let entities = [
+            (ME, mob(ME)),
+            (LIVE, mob(LIVE)),
+            (PARKED, parked),
+            (HELD, held),
+            (UNTARGET, untarget),
+            (RADAR_OFF, radar_off),
+            (STATUS, status),
+            (STALE, stale),
+            (TRUST, trust),
+        ];
+        // Function items, not closures: `kept_dots` needs a keep/mark that works for any entity borrow.
+        fn keep(id: u32, e: &super::super::Entity) -> bool {
+            const ME: u32 = 0x100;
+            const HELD: u32 = 0x0100_0003;
+            // An event holding the slot is the only thing that keeps a despawn on the radar.
+            let parked = super::super::event::parked(e.despawned, id == HELD, id == ME);
+            entity_kept(e, parked, colour_of(id, e))
+        }
+        fn mark(_id: u32, _e: &super::super::Entity) -> super::super::thor_ui::Mark {
+            super::super::thor_ui::Mark::Mob
+        }
+        let dots = kept_dots(ME, None, entities.iter().map(|(id, e)| (id, e)), keep, mark);
+        let ids: std::collections::HashSet<u32> = dots.iter().map(|d| d.id).collect();
+        assert!(ids.contains(&LIVE), "a live mob is a dot");
+        assert!(ids.contains(&HELD), "an event-held despawn stays, as the radar's is_parked");
+        assert!(ids.contains(&STALE), "a slot waiting on a full update is still the one the game has");
+        assert!(ids.contains(&TRUST), "hidetrust hides the model and leaves the radar dot");
+        assert!(!ids.contains(&PARKED), "a parked despawn is not a dot");
+        assert!(!ids.contains(&UNTARGET), "untargetable is its own exclusion");
+        assert!(!ids.contains(&RADAR_OFF), "radar-off is its own exclusion");
+        assert!(!ids.contains(&STATUS), "a status-0x31 NPC has no radar colour");
+        assert!(!ids.contains(&ME), "we are not a dot");
+        assert_eq!(ids.len(), 4);
+    }
+
+    #[test]
+    fn an_off_screen_mob_does_not_change_the_hash() {
+        let region = map_region();
+        let screen = [800u32, 480];
+        let half = hash_halves(48.0, region, screen, 2.0, [0.0, 0.0]).expect("a picture");
+        let me = (0.0, 0.0);
+        let hash = |rows: &[(u32, f32, f32)]| {
+            let mut acc = 0u64;
+            for &(id, x, z) in rows {
+                if in_hash_box(me, (x, z), half) {
+                    acc ^= mix_dot(id, x, z, 0, 0, false, 1, true);
+                }
+            }
+            acc
+        };
+        let off = (half.0 + 50.0, 0.0);
+        let base = hash(&[(1, 0.0, 0.0), (2, off.0, off.1)]);
+        assert_eq!(base, hash(&[(1, 0.0, 0.0), (2, off.0 + 30.0, off.1)]), "off-screen movement stays quiet");
+        assert_ne!(base, hash(&[(1, 1.0, 0.0), (2, off.0, off.1)]), "on-screen movement wakes the panel");
+    }
+
+    #[test]
+    fn a_pan_widens_the_hash_window() {
+        let region = map_region();
+        let screen = [800u32, 480];
+        let still = hash_halves(160.0, region, screen, 2.0, [0.0, 0.0]).unwrap();
+        let panned = hash_halves(160.0, region, screen, 2.0, [80.0, 0.0]).unwrap();
+        let just_out = (still.0 + 1.0, 0.0);
+        assert!(!in_hash_box((0.0, 0.0), just_out, still));
+        assert!(in_hash_box((0.0, 0.0), just_out, panned), "the pan reaches a mob just outside the zoom");
+    }
+
+    #[test]
+    fn wide_scan_dots_follow_the_pan() {
+        let region = map_region();
+        let centre = super::super::thor_map::panned_centre(&region, 300.0, 160.0, [40.0, 0.0], (0.0, 0.0));
+        assert!(centre.0 > 40.0, "the centre moves with the pan: {centre:?}");
+        let entries = [scan_entry(0x17C, 2, centre.0.round() as i16, 0)];
+        let live = std::collections::HashSet::new();
+        let half = (4.0, 4.0);
+        let at_player = scan_nm_dots(107, entries.iter(), (0.0, 0.0), &live, (0.0, 0.0), half);
+        let at_pan = scan_nm_dots(107, entries.iter(), (0.0, 0.0), &live, centre, half);
+        assert!(at_player.is_empty(), "the unpanned window misses the NM");
+        assert_eq!(at_pan.len(), 1, "the panned centre includes it");
+    }
+
+    /// `map_keeps`, `mark_of` and `dots_for_world` take a World, so the host tests call the pieces they share.
+    /// Naming the functions compiles the Android call sites (the id is `*id`, not `&u32`).
+    #[test]
+    fn host_compiles_the_map_filters() {
+        let _ = hash_map
+            as fn(u64, &super::super::World, f32, Option<super::super::map::Region>, [u32; 2], f32, [f32; 2]) -> u64;
+        let _ = map_keeps as fn(&super::super::World, u32, &super::super::Entity) -> bool;
+        let _ = mark_of as fn(&super::super::World, u32, &super::super::Entity) -> super::super::thor_ui::Mark;
+        let _ = dots_for_world
+            as fn(
+                &super::super::World,
+                super::super::map::Region,
+                f32,
+                [u32; 2],
+                f32,
+                [f32; 2],
+            ) -> Vec<super::super::thor_ui::Dot>;
     }
 }

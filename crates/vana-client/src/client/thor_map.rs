@@ -105,6 +105,15 @@ impl Xform {
     }
 }
 
+/// World point at the middle of the picture after `pan` (layout pixels, the same shift [`xform`] applies).
+/// X follows the pan; Z is flipped with the map, matching [`Xform::world`].
+pub fn panned_centre(region: &Region, area_w: f32, span: f32, pan: [f32; 2], me: (f32, f32)) -> (f32, f32) {
+    let ppu = minimap::px_per_unit(region);
+    let z = area_w / span.max(1.0);
+    let yalm = |px: f32| px / (z * ppu).max(1e-6);
+    (me.0 + yalm(pan[0]), me.1 - yalm(pan[1]))
+}
+
 /// One axis label. `text` is static (`"A"` .. `"Z"`, `"1"` .. `"32"`). `at` is the top-left of the glyphs,
 /// already on the map's top or left edge. The caller does not allocate a string.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -194,7 +203,7 @@ fn on_sheet(origin: i32, centre: i32) -> bool {
     (0..=512).contains(&(centre - origin))
 }
 
-/// How many kind-names the map labels. The nearest kind wins a slot; the rest wait.
+/// How many kind-names the map labels. A call for help, then a claim, then the nearest; the rest wait.
 pub const KIND_CAP: usize = 8;
 
 /// Colours that stay apart on the parchment map. Index is [`colour_index`], stable for a name.
@@ -340,7 +349,7 @@ pub struct DotSeen {
     pub aggro: bool,
 }
 
-/// One kind's label, on the nearest dot of that name.
+/// One kind's label, on the dot chosen for that name: a call for help, then a claim, then the nearest.
 #[derive(Clone, Debug)]
 pub struct KindSlot {
     pub name: String,
@@ -348,63 +357,62 @@ pub struct KindSlot {
     pub at: [f32; 2],
 }
 
-/// Whether this entity is one the minimap would put on the zone map.
-///
-/// `radar` is `radar::shown` (hidden, untargetable, invisible, radar-off, object, door, unlisted).
-/// The compass disk's range, height cutoff and job gate are not applied: the minimap includes every
-/// monster. A despawn, a hide the model test misses, another zone's NPC id, or a slot still waiting
-/// on a full update (`stale`) is not drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MobFacts {
-    pub radar: bool,
-    pub despawned: bool,
-    pub hidden: bool,
-    pub untargetable: bool,
-    pub stale: bool,
-    pub in_zone: bool,
-}
-
-/// True when the minimap would draw it: the compass's `shown` rules, still in this zone, and not a
-/// despawn, a hide, an untargetable, or a slot waiting on a full update.
-pub fn kept_on_map(f: MobFacts) -> bool {
-    f.radar && f.in_zone && !f.despawned && !f.hidden && !f.untargetable && !f.stale
-}
-
-/// An NPC id carries its zone in bits 12..23 (`thor_logic::npc_id`). Players do not. Any other
-/// top byte stays: we only drop an id we can read as another zone.
-pub fn id_in_zone(zone: u16, id: u32) -> bool {
-    if id >> 24 != 1 {
-        return true;
-    }
-    ((id >> 12) & 0xfff) as u16 == zone & 0xfff
-}
-
-/// Nameplate claim: us or our party, or someone else. `same_party` is the member check `mark_of` already makes
-/// (same party flags, not merely on the alliance list).
+/// Nameplate claim. `same_party` is our party (the same party-number bits). `alliance` means the claimer
+/// is on the alliance list: another party of it is the nameplate's red/magenta blend (`name_colour`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimTint {
     None,
     Party,
+    /// Another party of our alliance.
+    Alliance,
     Other,
 }
 
-pub fn claim_tint(claim: u32, mine: u32, same_party: bool) -> ClaimTint {
+/// Our claim and our party's, the colour `draw_mark` paints for [`crate::client::thor_ui::Mark::Ours`].
+pub const CLAIM_OURS: [f32; 4] = [0.9, 0.18, 0.14, 1.0];
+/// Someone outside the alliance. [`crate::client::thor_ui::Mark::Other`].
+pub const CLAIM_OTHER: [f32; 4] = [0.82, 0.28, 0.75, 1.0];
+
+pub fn claim_tint(claim: u32, mine: u32, same_party: bool, alliance: bool) -> ClaimTint {
     if claim == 0 {
         ClaimTint::None
     } else if claim == mine || same_party {
         ClaimTint::Party
+    } else if alliance {
+        ClaimTint::Alliance
     } else {
         ClaimTint::Other
     }
 }
 
-/// Label rank: a call for help, then a claim, then everyone else. Distance breaks the tie.
-fn label_rank(d: &DotSeen) -> u8 {
-    if d.aggro { 0 } else if d.claimed { 1 } else { 2 }
+/// The square colour. Alliance is half of ours and half of someone else's, the nameplate blend
+/// `(c(6) >> 1) + (c(7) >> 1)` in these colours.
+pub fn claim_rgba(tint: ClaimTint) -> [f32; 4] {
+    match tint {
+        ClaimTint::None | ClaimTint::Party => CLAIM_OURS,
+        ClaimTint::Other => CLAIM_OTHER,
+        ClaimTint::Alliance => [
+            (CLAIM_OURS[0] + CLAIM_OTHER[0]) * 0.5,
+            (CLAIM_OURS[1] + CLAIM_OTHER[1]) * 0.5,
+            (CLAIM_OURS[2] + CLAIM_OTHER[2]) * 0.5,
+            1.0,
+        ],
+    }
 }
 
-/// The indices in `dots` to label: one per monster name, at most `cap`. A call for help is named first, then a
-/// claim, then the nearest kinds. `order` is scratch. NMs and empty names are skipped (`monster` is false for those).
+/// Label rank: a call for help, then a claim, then everyone else. Distance breaks the tie.
+fn label_rank(d: &DotSeen) -> u8 {
+    if d.aggro {
+        0
+    } else if d.claimed {
+        1
+    } else {
+        2
+    }
+}
+
+/// The indices in `dots` to label: one per monster name, at most `cap`. Order is a call for help, then a
+/// claim, then the nearest. `order` is scratch. NMs and empty names are skipped (`monster` is false for those).
 pub fn nearest_monsters(dots: &[DotSeen], cap: usize, order: &mut Vec<usize>, out: &mut Vec<usize>) {
     order.clear();
     for (i, d) in dots.iter().enumerate() {
@@ -682,9 +690,18 @@ pub fn note_habitat(kinds: &mut Vec<Habitat>, name: &str, x: f32, z: f32) -> boo
 /// room for another, so a full list of visible kinds does not rewrite the file every frame. A point
 /// that a visible mob is still standing on is not the one dropped when a kind is full.
 pub fn note_habitats(kinds: &mut Vec<Habitat>, spots: &[(&str, f32, f32)]) -> bool {
+    // Present names and each name's spots, once. `note_one` used to scan `spots` again for every kind and point.
+    let mut present = std::collections::HashSet::with_capacity(spots.len());
+    let mut by_name: std::collections::HashMap<&str, Vec<(f32, f32)>> =
+        std::collections::HashMap::with_capacity(spots.len());
+    for &(name, x, z) in spots {
+        present.insert(clip_name(name, 48));
+        by_name.entry(name).or_default().push((x, z));
+    }
     let mut changed = false;
     for &(name, x, z) in spots {
-        if note_one(kinds, name, x, z, spots) {
+        let near = by_name.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        if note_one(kinds, name, x, z, &present, near) {
             changed = true;
         }
     }
@@ -696,15 +713,21 @@ fn clipped_eq(stored: &str, raw: &str) -> bool {
     stored.chars().eq(raw.trim().chars().filter(|c| !c.is_control()).take(48))
 }
 
-fn note_one(kinds: &mut Vec<Habitat>, name: &str, x: f32, z: f32, spots: &[(&str, f32, f32)]) -> bool {
+fn note_one(
+    kinds: &mut Vec<Habitat>,
+    name: &str,
+    x: f32,
+    z: f32,
+    present: &std::collections::HashSet<String>,
+    near_spots: &[(f32, f32)],
+) -> bool {
     if !x.is_finite() || !z.is_finite() || !name.trim().chars().any(|c| !c.is_control()) {
         return false;
     }
-    let present = |n: &str| spots.iter().any(|s| clipped_eq(n, s.0));
     let idx = if let Some(i) = kinds.iter().position(|k| clipped_eq(&k.name, name)) {
         i
     } else if kinds.len() >= HAB_KINDS {
-        let Some(drop) = kinds.iter().position(|k| !present(&k.name)) else {
+        let Some(drop) = kinds.iter().position(|k| !present.contains(k.name.as_str())) else {
             return false;
         };
         kinds.remove(drop);
@@ -724,7 +747,7 @@ fn note_one(kinds: &mut Vec<Habitat>, name: &str, x: f32, z: f32, spots: &[(&str
         return false;
     }
     if k.points.len() >= HAB_POINTS {
-        let near = |p: &(f32, f32)| spots.iter().any(|s| s.0 == name && (s.1 - p.0).hypot(s.2 - p.1) < HAB_MERGE);
+        let near = |p: &(f32, f32)| near_spots.iter().any(|s| (s.0 - p.0).hypot(s.1 - p.1) < HAB_MERGE);
         let Some(drop) = k.points.iter().position(|p| !near(p)) else {
             return false;
         };
@@ -1731,28 +1754,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn live_mob() -> MobFacts {
-        MobFacts { radar: true, despawned: false, hidden: false, untargetable: false, stale: false, in_zone: true }
-    }
-
-    /// 60 live monsters, then one despawned, one event-hidden, one other zone, one stale, one untargetable.
-    fn crowd() -> Vec<MobFacts> {
-        let mut v = vec![live_mob(); 60];
-        v.push(MobFacts { despawned: true, ..live_mob() });
-        v.push(MobFacts { hidden: true, ..live_mob() });
-        v.push(MobFacts { in_zone: false, ..live_mob() });
-        v.push(MobFacts { stale: true, ..live_mob() });
-        v.push(MobFacts { untargetable: true, radar: false, ..live_mob() });
-        v
-    }
-
     #[test]
     fn a_dense_crowd_keeps_every_live_dot_and_caps_labels() {
-        let facts = crowd();
-        let drawn: Vec<usize> = facts.iter().enumerate().filter(|(_, f)| kept_on_map(**f)).map(|(i, _)| i).collect();
-        assert_eq!(drawn.len(), 60, "every live monster is a dot, and the five that the game hides are not");
-        assert!(drawn.iter().all(|&i| i < 60), "despawned, hidden, other-zone, stale and untargetable stay off");
-
         let mut dots = Vec::new();
         for i in 0..60 {
             let mut d = seen(&format!("Kind{i}"), i as f32);
@@ -1773,73 +1776,111 @@ mod tests {
     }
 
     #[test]
-    fn an_npc_id_from_another_zone_is_not_here() {
-        let here = super::super::thor_logic::npc_id(107, 0x17C);
-        let elsewhere = super::super::thor_logic::npc_id(100, 0x17C);
-        assert!(id_in_zone(107, here));
-        assert!(!id_in_zone(107, elsewhere));
-        assert!(id_in_zone(107, 0x0001_2345), "a player id has no zone nibble");
+    fn claim_colours_follow_the_nameplate() {
+        assert_eq!(claim_tint(0, 5, false, false), ClaimTint::None);
+        assert_eq!(claim_tint(5, 5, false, false), ClaimTint::Party);
+        assert_eq!(claim_tint(9, 5, true, true), ClaimTint::Party);
+        assert_eq!(claim_tint(9, 5, false, true), ClaimTint::Alliance);
+        assert_eq!(claim_tint(9, 5, false, false), ClaimTint::Other);
+        let ours = claim_rgba(ClaimTint::Party);
+        let other = claim_rgba(ClaimTint::Other);
+        let blend = claim_rgba(ClaimTint::Alliance);
+        for i in 0..3 {
+            assert!((blend[i] - (ours[i] + other[i]) * 0.5).abs() < 1e-5, "alliance is the nameplate blend");
+        }
     }
 
     #[test]
-    fn claim_colours_follow_the_nameplate() {
-        assert_eq!(claim_tint(0, 5, false), ClaimTint::None);
-        assert_eq!(claim_tint(5, 5, false), ClaimTint::Party);
-        assert_eq!(claim_tint(9, 5, true), ClaimTint::Party);
-        assert_eq!(claim_tint(9, 5, false), ClaimTint::Other);
+    fn a_farther_call_or_claim_names_the_kind() {
+        let mut plain = seen("Hare", 5.0);
+        plain.id = 1;
+        let mut calling = seen("Hare", 90.0);
+        calling.id = 2;
+        calling.aggro = true;
+        let mut claimed = seen("Crab", 80.0);
+        claimed.id = 3;
+        claimed.claimed = true;
+        let mut near = seen("Bee", 4.0);
+        near.id = 4;
+        // Same distance and rank: the earlier index keeps the label.
+        let mut tie_a = seen("Wasp", 10.0);
+        tie_a.id = 5;
+        let mut tie_b = seen("Wasp", 10.0);
+        tie_b.id = 6;
+        let dots = vec![plain, calling, near, claimed, tie_a, tie_b];
+        let mut order = Vec::new();
+        let mut out = Vec::new();
+        nearest_monsters(&dots, KIND_CAP, &mut order, &mut out);
+        let names: Vec<_> = out.iter().map(|&i| dots[i].name.as_str()).collect();
+        assert_eq!(dots[out[0]].id, 2, "the calling Hare is named, not the nearer plain one: {names:?}");
+        assert_eq!(dots[out[1]].id, 3, "a claim is next");
+        assert_eq!(out.iter().filter(|&&i| dots[i].name == "Hare").count(), 1);
+        let wasp = out.iter().find(|&&i| dots[i].name == "Wasp").copied().unwrap();
+        assert_eq!(dots[wasp].id, 5, "a distance tie keeps the earlier dot");
     }
 
-    /// 60 dots in the picture, eight names inside it and off the tools button, on the three companion panels.
+    /// 60 dots through the map transform, and more than one name, clear of each other and of the nav bar.
     #[test]
     fn a_crowd_stays_readable_on_companion_screens() {
+        use super::super::thor_logic::{
+            DEFAULT_NAV_PINS, KIND_LABEL_HOME, legend_gutters, map_label_blocks, map_layout, mm_to_px, nav_geom,
+            place_labels_into, screen_layout,
+        };
         let screens = [([1240u32, 1080], 2.5f32), ([1080, 1920], 3.0), ([800, 480], 2.0)];
+        let region = blank_region();
         for &(px, density) in &screens {
-            let layout = super::super::thor_logic::screen_layout(px, density);
-            let placed = super::super::thor_logic::map_layout(&layout);
+            let layout = screen_layout(px, density);
+            let placed = map_layout(&layout);
             let area = placed.map;
             let touch = layout.scale * placed.tools[2].min(placed.tools[3]);
-            let need = super::super::thor_logic::mm_to_px(7.0, density);
+            let need = mm_to_px(7.0, density);
             assert!(touch + 0.6 >= need, "{px:?} tools {touch} need {need}");
-            let bar = super::super::thor_logic::nav_geom(&layout, &[0, 1, 2, 3, 4], 5, false, 0).pill;
-            let (top, left) = super::super::thor_logic::legend_gutters(area);
-            // Room for a name to the right of the last labelled dot, and clear of the tools corner.
+            // The same bar `map_page` asks `current_nav` for on a fresh model.
+            let bar = nav_geom(&layout, &DEFAULT_NAV_PINS, 5, false, 0).pill;
+            let (top, left) = legend_gutters(area);
+            // How far the bar reaches up into the picture. The distance from the picture's top down to the
+            // bar used to be subtracted instead, which left the small panel with room for one name.
+            let bar_h = (area[1] + area[3] - bar[1]).max(0.0);
             let inner = [
                 area[0] + left[2] + 12.0,
                 area[1] + top[3] + 20.0,
                 (area[2] - left[2] - placed.tools[2] - 70.0).max(40.0),
-                (area[3] - top[3] - (bar[1] - area[1]).max(0.0).min(area[3] * 0.4) - 24.0).max(40.0),
+                (area[3] - top[3] - bar_h.min(area[3] * 0.4) - 24.0).max(40.0),
             ];
+            let xf = xform(&region, area, 160.0, [0.0; 2], (0.0, 0.0));
             let mut centres = Vec::new();
             for i in 0..60 {
                 let c = (i % 10) as f32;
                 let r = (i / 10) as f32;
-                let x = inner[0] + c * (inner[2] / 9.0);
-                let y = inner[1] + r * (inner[3] / 5.0);
+                let sx = inner[0] + (c + 0.5) * (inner[2] / 10.0);
+                let sy = inner[1] + (r + 0.5) * (inner[3] / 6.0);
+                let (x, z) = xf.ground([sx, sy]);
+                let at = xf.world(x, z);
                 assert!(
-                    x >= area[0] && x <= area[0] + area[2] && y >= area[1] && y <= area[1] + area[3],
-                    "{px:?} dot {x},{y} outside {area:?}"
+                    at[0] >= area[0] - 8.0
+                        && at[1] >= area[1] - 8.0
+                        && at[0] <= area[0] + area[2] + 8.0
+                        && at[1] <= area[1] + area[3] + 8.0,
+                    "{px:?} dot {at:?} outside the map clip {area:?}"
                 );
-                centres.push((x, y));
+                centres.push(at);
             }
-            let step = centres[1].0 - centres[0].0;
+            let step = (centres[1][0] - centres[0][0]).abs();
             assert!(step > 4.0, "{px:?} dots sit on top of each other ({step})");
-            // Names down the left, a row apart, so eight of them can sit when the picture is tall enough.
-            let gap = (inner[3] / KIND_CAP as f32).max(NM_ROW);
-            let labels: Vec<(f32, f32, f32, f32)> =
-                (0..KIND_CAP).map(|i| (inner[0] + 8.0, inner[1] + i as f32 * gap, i as f32, 48.0)).collect();
-            let mut occupied = super::super::thor_logic::map_label_blocks(&placed, bar);
-            let at = super::super::thor_logic::place_labels_into(
-                &labels,
-                NM_ROW,
-                &mut occupied,
-                area,
-                Some(super::super::thor_logic::KIND_LABEL_HOME),
-            );
-            let named = at.iter().filter(|p| p.is_some()).count();
-            let want = if area[3] >= 280.0 { KIND_CAP } else { 1 };
-            assert!(named >= want && named <= KIND_CAP, "{px:?} names {named}, area {area:?}");
-            let tools = placed.tools;
-            for spot in at.into_iter().flatten() {
+            // The first two kinds share a dot, so the chips collide. Priority is the rank index, as `map_page`
+            // passes it: a call for help, then a claim, then the nearest. The other kinds sit further down.
+            let labels: Vec<(f32, f32, f32, f32)> = (0..KIND_CAP)
+                .map(|i| {
+                    let at = if i < 2 { centres[0] } else { centres[i * 7] };
+                    (at[0], at[1], i as f32, 48.0)
+                })
+                .collect();
+            let mut occupied = map_label_blocks(&placed, bar);
+            let at = place_labels_into(&labels, NM_ROW, &mut occupied, area, Some(KIND_LABEL_HOME));
+            let named: Vec<(f32, f32)> = at.iter().flatten().copied().collect();
+            assert!(named.len() > 1 && named.len() <= KIND_CAP, "{px:?} names {}, area {area:?}", named.len());
+            let mut rects = Vec::new();
+            for spot in named {
                 let r = [spot.0, spot.1, 48.0, NM_ROW];
                 assert!(
                     r[0] >= area[0] - 0.5
@@ -1848,11 +1889,10 @@ mod tests {
                         && r[1] + r[3] <= area[1] + area[3] + 0.5,
                     "{px:?} label {r:?} outside {area:?}"
                 );
-                let overlap = r[0] < tools[0] + tools[2]
-                    && tools[0] < r[0] + r[2]
-                    && r[1] < tools[1] + tools[3]
-                    && tools[1] < r[1] + r[3];
-                assert!(!overlap, "{px:?} a name covers the tools button");
+                assert!(!rects_overlap(r, bar), "{px:?} a name covers the nav bar {r:?} {bar:?}");
+                assert!(!rects_overlap(r, placed.tools), "{px:?} a name covers the tools button");
+                assert!(rects.iter().all(|prev| !rects_overlap(r, *prev)), "{px:?} two names overlap {r:?}");
+                rects.push(r);
             }
         }
     }
