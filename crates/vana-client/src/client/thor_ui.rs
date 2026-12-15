@@ -6578,10 +6578,12 @@ impl Model {
         self.beast_max = geom.max_scroll;
         self.beast_scroll = self.beast_scroll.clamp(0.0, self.beast_max);
         let [x, y, fw, fh] = geom.plate;
-        gu.rect(x, y, fw, fh, [0.05, 0.06, 0.10, 1.0]);
+        // The same window and square X as an item card. A tap outside the plate still closes it.
+        let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
+        draw_popup_scrim(gu, lw, lh);
         self.hits.push((layout.body, Kind::Close));
         self.hits.push((geom.plate, Kind::List));
-        gu.plain_frame(x, y, fw, fh);
+        draw_ffxi_window(gu, geom.plate);
         // The title stays in the top band with the close control. The body scrolls under both.
         gu.parts().0.set_clip(Some(geom.plate));
         for line in geom.lines.iter().take(geom.title_n) {
@@ -6602,7 +6604,7 @@ impl Model {
             gu.companion_text(&line.text, line.x, ly, 0, WHITE);
         }
         gu.parts().0.set_clip(None);
-        self.button(gu, geom.close, "x", Kind::Close);
+        self.paint_close_x(gu, geom.plate, geom.close, Kind::Close);
     }
 
     /// The items this paint drew. A finger or a held button leaves the last draw alone, so the
@@ -12473,7 +12475,8 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Map => 4 << 16,
         Wid::Gear(s) => 5 << 16 | s as u64,
         Wid::Status => 6 << 16,
-        Wid::Levels => 69 << 16,
+        // 71, not 69: Warp, row Lot/Pass, Bestiary rows and emotes each took 69 on their own branch.
+        Wid::Levels => 71 << 16,
         Wid::Bag(i) => 7 << 16 | i as u64,
         Wid::Sort => 8 << 16,
         Wid::Pack => 31 << 16,
@@ -12507,19 +12510,22 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::GmBack => 44 << 16,
         Wid::GmFallback => 45 << 16,
         Wid::Guide(id, sub) => 49u64 << 32 | (id as u64) << 8 | sub as u64,
-        Wid::Warp(i) => 69 << 16 | i as u64,
+        // 72, not 69: that tag is the emote row. A group chip must not hash as an emote.
+        Wid::Warp(i) => 72 << 16 | i as u64,
         Wid::Prog(i) => 50 << 16 | i as u64,
         Wid::Time(i) => 64 << 16 | i as u64,
         Wid::QuestStep(id, sub) => 51u64 << 32 | (id as u64) << 8 | sub as u64,
         Wid::Pool(i) => 52 << 16 | i as u64,
         Wid::Loot(i) => 53 << 16 | i as u64,
         Wid::Bubble(i) => 68 << 16 | i as u64,
-        Wid::RowBubble(slot, which) => 69 << 16 | (slot as u64) << 8 | which as u64,
+        // 73, not 69: a row Lot must not hash as an emote or a warp chip.
+        Wid::RowBubble(slot, which) => 73 << 16 | (slot as u64) << 8 | which as u64,
         Wid::Rule(i) => 54 << 16 | i as u64,
         Wid::LootRules => 62 << 16,
         Wid::RulesBack => 63 << 16,
         Wid::Beast(i) => 55 << 16 | i as u64,
-        Wid::BeastRow(i) => 69 << 16 | i as u64,
+        // 74, not 69: a bestiary row must not hash as an emote, a warp chip, or a row Lot.
+        Wid::BeastRow(i) => 74 << 16 | i as u64,
         Wid::Cross(i) => 56 << 16 | i as u64,
         Wid::CrossBar(i) => 57 << 16 | i as u64,
         Wid::CrossRow(i) => 58u64 << 16 | i as u64,
@@ -15958,7 +15964,13 @@ mod tests {
         assert!((super::WINDOW_BOTTOM[3] - super::WINDOW_TOP[3]).abs() < 0.001);
         assert!((super::POPUP_SCRIM[3] - 0.40).abs() < 0.001, "scrim");
         let src = include_str!("thor_ui.rs");
-        for name in ["fn draw_map_tools", "fn draw_sheet", "fn paint_rules_sheet", "fn help_window"] {
+        for name in [
+            "fn draw_map_tools",
+            "fn draw_sheet",
+            "fn paint_rules_sheet",
+            "fn help_window",
+            "fn paint_beast_card",
+        ] {
             let body = method_body(src, name);
             assert!(body.contains("draw_ffxi_window"), "{name} does not use the window");
             assert!(body.contains("draw_popup_scrim"), "{name} does not dim the page");
@@ -16984,6 +16996,14 @@ mod tests {
         assert_ne!(super::wid_bits(Wid::Time(0)), super::wid_bits(Wid::LootRules));
         assert_eq!(super::wid_bits(Wid::Time(0)) >> 16, 64);
         assert_eq!(super::wid_bits(Wid::LootRules) >> 16, 62);
+        // Each of these took tag 69 on its own branch. They must stay apart, including a zero index.
+        assert_ne!(super::wid_bits(Wid::Emote(0)) >> 16, super::wid_bits(Wid::Levels) >> 16);
+        assert_ne!(super::wid_bits(Wid::Warp(0)) >> 16, super::wid_bits(Wid::Emote(0)) >> 16);
+        assert_ne!(super::wid_bits(Wid::RowBubble(0, 0)) >> 16, super::wid_bits(Wid::Warp(0)) >> 16);
+        assert_ne!(super::wid_bits(Wid::BeastRow(0)) >> 16, super::wid_bits(Wid::RowBubble(0, 0)) >> 16);
+        assert_ne!(super::wid_bits(Wid::EmoteMotion) >> 16, super::wid_bits(Wid::Emote(0)) >> 16);
+        assert_eq!(super::wid_bits(Wid::Emote(0)) >> 16, 69);
+        assert_eq!(super::wid_bits(Wid::EmoteMotion) >> 16, 70);
         assert_eq!(super::star_glyph(true), "★");
         assert_eq!(super::star_glyph(false), "☆");
         assert_eq!(super::button_w("All", 0.0), 0.0);
