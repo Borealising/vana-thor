@@ -388,9 +388,20 @@ pub struct RestModel {
     pub period: f32,
 }
 
-/// Map, Chat, Party, Progress, Crossbar. Used when a config has no pin row yet.
+/// Map, Chat, Party, Gear, Items. Used when a config has no pin row yet.
 fn default_nav_pins() -> Vec<u8> {
-    vec![0, 7, 2, 10, 13]
+    crate::client::thor_logic::DEFAULT_NAV_PINS.to_vec()
+}
+
+/// Map, Chat, Party, Progress, Crossbar. The bar's pins before Gear and Items took the last two slots.
+fn prev_nav_pins() -> Vec<u8> {
+    vec![
+        0,
+        crate::client::thor_logic::CHAT_TAB,
+        2,
+        crate::client::thor_logic::PROGRESS_TAB,
+        crate::client::thor_logic::CROSSBAR_TAB,
+    ]
 }
 
 /// A pin that is not a tab id is dropped. A value that is not a list of ids does not fail the file.
@@ -729,10 +740,14 @@ pub struct Config {
     /// vana-thor: the one-time Android frame-limit change (300 -> 60) has run. A limit picked after it stays.
     #[serde(default)]
     pub thor_fps_migrated: bool,
-    /// Tabs pinned on the companion's floating bar, at most five. Missing key: Map, Chat, Party, Progress, Crossbar.
+    /// Tabs pinned on the companion's floating bar, at most five. Missing key: Map, Chat, Party, Gear, Items.
     /// An empty list is a bar with only More and the shrink button.
     #[serde(default = "default_nav_pins", deserialize_with = "de_nav_pins")]
     pub thor_nav_pins: Vec<u8>,
+    /// The one-time change from Map, Chat, Party, Progress, Crossbar to Map, Chat, Party, Gear, Items.
+    /// A choice made after it stays, including pinning Progress again.
+    #[serde(default)]
+    pub thor_nav_pins_migrated: bool,
     /// The floating bar is folded to the corner button.
     #[serde(default)]
     pub thor_nav_shrunk: bool,
@@ -1302,6 +1317,7 @@ impl Default for Config {
             thor_crossbar_top_migrated: true,
             thor_fps_migrated: true,
             thor_nav_pins: default_nav_pins(),
+            thor_nav_pins_migrated: true,
             thor_nav_shrunk: false,
             thor_pins: Vec::new(),
             thor_pins_ready: false,
@@ -1575,6 +1591,7 @@ impl Config {
         c.migrate_material_maps();
         c.migrate_bump_default();
         c.migrate_crossbar_top();
+        c.migrate_nav_pins();
         c.follow_applied_version();
         // vana-thor: a config saved with upstream's 300 default renders uncapped on a 60 Hz handheld. Once.
         if cfg!(target_os = "android") && !c.thor_fps_migrated {
@@ -1671,6 +1688,21 @@ impl Config {
     /// Material Maps from before its strengths were dropped: Medium (2) and High (3) are On (1), Low's strength.
     pub fn migrate_material_maps(&mut self) {
         self.material_maps = self.material_maps.min(1);
+    }
+
+    /// A saved bar that is still Map, Chat, Party, Progress, Crossbar becomes Map, Chat, Party, Gear, Items,
+    /// once. A list the player changed is left alone. True only on the call that replaces the old default.
+    pub fn migrate_nav_pins(&mut self) -> bool {
+        if self.thor_nav_pins_migrated {
+            return false;
+        }
+        self.thor_nav_pins_migrated = true;
+        if self.thor_nav_pins == prev_nav_pins() {
+            self.thor_nav_pins = default_nav_pins();
+            log::info!("tab bar: Progress and Crossbar replaced by Gear and Items (vana-thor, once)");
+            return true;
+        }
+        false
     }
 
     /// A config that saved the game-screen crossbar on (the old default) turns it off, once.
@@ -2152,13 +2184,15 @@ mod tests {
         assert!(back.thor_gm_tab);
     }
 
-    /// A config from before the floating bar loads the five default pins, expanded. An empty row stays empty.
+    /// A config with no pin row loads Map, Chat, Party, Gear, Items. An empty row stays empty.
     #[test]
     fn nav_pins_default_when_missing_and_round_trip() {
-        assert_eq!(Config::default().thor_nav_pins, vec![0, 7, 2, 10, 13]);
+        let fresh = vec![0, 7, 2, 1, 3];
+        assert_eq!(Config::default().thor_nav_pins, fresh);
+        assert!(Config::default().thor_nav_pins_migrated);
         assert!(!Config::default().thor_nav_shrunk);
         let old: Config = serde_json::from_str("{}").unwrap();
-        assert_eq!(old.thor_nav_pins, vec![0, 7, 2, 10, 13]);
+        assert_eq!(old.thor_nav_pins, fresh);
         assert!(!old.thor_nav_shrunk);
         let saved: Config = serde_json::from_str(r#"{"thor_nav_pins":[0,1],"thor_nav_shrunk":true}"#).unwrap();
         assert_eq!(saved.thor_nav_pins, vec![0, 1]);
@@ -2171,7 +2205,46 @@ mod tests {
         let dropped: Config = serde_json::from_str(r#"{"thor_nav_pins":[0,300,-1,"Map",2]}"#).unwrap();
         assert_eq!(dropped.thor_nav_pins, vec![0, 2]);
         let wrong: Config = serde_json::from_str(r#"{"thor_nav_pins":"Map"}"#).unwrap();
-        assert_eq!(wrong.thor_nav_pins, vec![0, 7, 2, 10, 13]);
+        assert_eq!(wrong.thor_nav_pins, fresh);
+    }
+
+    /// The old default bar becomes Gear and Items, once. A row the player changed, and a later
+    /// choice that puts Progress and Crossbar back, stay.
+    #[test]
+    fn nav_pins_migrate_the_old_default_once() {
+        let fresh = vec![0, 7, 2, 1, 3];
+        let mut old: Config = serde_json::from_str(r#"{"thor_nav_pins":[0,7,2,10,13]}"#).unwrap();
+        assert_eq!(old.thor_nav_pins, prev_nav_pins());
+        assert!(!old.thor_nav_pins_migrated);
+        assert!(old.migrate_nav_pins());
+        assert_eq!(old.thor_nav_pins, fresh);
+        assert!(old.thor_nav_pins_migrated);
+        old.thor_nav_pins = prev_nav_pins();
+        assert!(!old.migrate_nav_pins(), "the flag stops a second migration");
+        assert_eq!(old.thor_nav_pins, prev_nav_pins(), "pinning Progress and Crossbar back stays");
+
+        let mut custom: Config = serde_json::from_str(r#"{"thor_nav_pins":[0,1,3]}"#).unwrap();
+        assert!(!custom.migrate_nav_pins());
+        assert_eq!(custom.thor_nav_pins, vec![0, 1, 3], "a custom list is left alone");
+        assert!(custom.thor_nav_pins_migrated);
+        let mut reordered: Config = serde_json::from_str(r#"{"thor_nav_pins":[0,7,2,13,10]}"#).unwrap();
+        assert!(!reordered.migrate_nav_pins());
+        assert_eq!(reordered.thor_nav_pins, vec![0, 7, 2, 13, 10]);
+
+        let path = std::env::temp_dir().join(format!("thor-nav-pins-{}", std::process::id()));
+        std::fs::write(&path, r#"{"thor_nav_pins":[0,7,2,10,13]}"#).unwrap();
+        let loaded = Config::load_from(&path);
+        assert_eq!(loaded.thor_nav_pins, fresh);
+        assert!(loaded.thor_nav_pins_migrated);
+        std::fs::write(&path, r#"{"thor_nav_pins":[4,5]}"#).unwrap();
+        let kept = Config::load_from(&path);
+        assert_eq!(kept.thor_nav_pins, vec![4, 5]);
+        assert!(kept.thor_nav_pins_migrated);
+        std::fs::write(&path, r#"{"thor_nav_pins":[0,7,2,10,13],"thor_nav_pins_migrated":true}"#).unwrap();
+        let again = Config::load_from(&path);
+        assert_eq!(again.thor_nav_pins, prev_nav_pins());
+        assert!(again.thor_nav_pins_migrated);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// The Time tab is on unless the setting says off, including a config saved before the field existed.
