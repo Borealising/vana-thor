@@ -279,14 +279,19 @@ impl Haptics {
 /// system stops one when its controller goes) is made again at the next level.
 pub fn rumble(level: u16) {
     HAPTICS.with_borrow_mut(|h| {
-        if level == h.as_ref().map_or(0, |h| h.level) {
+        if level == 0 && h.as_ref().is_none_or(|h| h.level == 0) {
             return;
         }
         if level != 0 {
+            // Asked before the level is compared: `Rumble::frame` repeats a held level, and the pad that plays can
+            // change under it.
             let pad = controllers().into_iter().next().map(|(c, _)| c);
-            if h.as_ref().is_some_and(|h| pad.as_ref().is_none_or(|c| !std::ptr::eq(&**c, &*h.controller))) {
-                // Another pad plays now: the old one's engine goes with it.
+            if h.as_ref().is_some_and(|h| pad.as_ref().is_none_or(|c| !same(c, &h.controller))) {
+                // Another pad plays now: the old one's engine goes with it (its player stopped on drop).
                 *h = None;
+            }
+            if h.as_ref().is_some_and(|h| h.level == level) {
+                return;
             }
             let Some(c) = pad else { return };
             if h.is_none() {
