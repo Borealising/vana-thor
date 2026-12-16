@@ -88,9 +88,11 @@ pub fn watch() {
             ]);
             // SAFETY: an array of matching dictionaries, as IOHIDManagerSetDeviceMatchingMultiple takes.
             unsafe { manager.set_device_matching_multiple(Some(matchers.as_opaque())) };
-            if manager.open(kIOHIDOptionsTypeNone) != kIOReturnSuccess {
-                log::warn!("gamepad: the HID report listener did not open; a pad gilrs cannot read stays with it");
-                return;
+            // A failure here may be one device's (one another program holds exclusively), so the listener goes on
+            // and counts whatever reports the manager does deliver (not checked which those are after a failure).
+            let opened = manager.open(kIOHIDOptionsTypeNone);
+            if opened != kIOReturnSuccess {
+                log::warn!("gamepad: the HID report listener's open returned {opened:#x}; listening to what opened");
             }
             let (Some(rl), Some(mode)) = (CFRunLoop::current(), (unsafe { kCFRunLoopDefaultMode })) else {
                 return;
