@@ -199,6 +199,7 @@ pub(crate) mod thor_logic;
 mod thor_loot;
 mod thor_map;
 mod thor_page;
+mod thor_blue;
 mod thor_pets;
 mod thor_quests;
 mod thor_time;
@@ -9477,6 +9478,8 @@ struct World {
     loot: Option<treasure::Loot>,
     /// Monsters this character has seen and defeated.
     bestiary: thor_bestiary::Book,
+    /// Blue spell teachers this character has seen. The tab reads it; it sends nothing.
+    blue: thor_blue::Book,
     res_rdy: ResRdy,
     /// The lobby reply's feature bits (u32 @0x24; 0x04..0x80 = Wardrobe 3..8).
     features: u32,
@@ -12313,6 +12316,7 @@ impl App {
                             treasure: Default::default(),
                             loot: None,
                             bestiary: Default::default(),
+                            blue: Default::default(),
                             linkshells: Default::default(),
                             held_text: Vec::new(),
                             ambient: None,
@@ -14361,6 +14365,7 @@ impl App {
                             .collect();
                         if !new.is_empty() {
                             log::info!("0x0AA: spells now known {new:?}");
+                            thor_blue::on_learned(world, &new);
                         }
                     }
                     world.spells_known = bits;
@@ -20360,6 +20365,8 @@ impl App {
         // FUN_10096640's waits come before its event start and check (`event::ready`, run with the network's events).
         if let Phase::World(w) = &mut self.phase {
             res_rdy(w);
+            // Before the packets, so a skill this frame is recorded against the file already loaded.
+            thor_blue::arm(w, self.cfg.thor_blue_tab, self.cfg.companion_window_live(), self.cfg.thor_blue_notice);
         }
         perf::timed(|| "network".into(), || self.poll_network());
         self.switch_area();
@@ -20370,6 +20377,7 @@ impl App {
             post::update(w);
             treasure::update(w);
             thor_bestiary::observe(w, self.cfg.thor_bestiary_tab);
+            thor_blue::observe(w);
             shop::update(w);
             trade::update(w);
             combat::battle_frame(w);

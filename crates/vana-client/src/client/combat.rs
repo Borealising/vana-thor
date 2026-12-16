@@ -1520,6 +1520,7 @@ fn track_cast(w: &mut World, a: &Action) {
 /// 0x028: messages per (target, result) record (FUN_1009c730: main, additional effect, reaction) with
 /// work = [cmd_arg, value, proc value, react value, bit]; melee waits for the attacker's hit.
 fn one_action(w: &mut World, a: &Action) {
+    super::thor_blue::on_action(w, a);
     track_cast(w, a);
     // Our cast finished (category 4, magic file 0xaf0): the spell's recast (asm 0x100a900d).
     if a.actor == w.my_id && a.category == category::MAGIC_FINISH {

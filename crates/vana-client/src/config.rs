@@ -758,10 +758,20 @@ pub struct Config {
     /// before this field existed. Off leaves it out of the row.
     #[serde(default = "default_on")]
     pub thor_pets_tab: bool,
-    /// The companion's Blue Magic tab. Saved for a later build. Default on. The tab stays hidden
-    /// until that page is drawn.
+    /// The companion's Blue Magic tab. On when Blue Mage is the main job or the sub job.
+    /// Default on, including a config saved before this field existed. Off leaves it out of the row.
     #[serde(default = "default_on")]
     pub thor_blue_tab: bool,
+    /// "Teaches:" on the target card when the monster teaches a blue spell this character is missing.
+    /// On by default. Main Blue Mage only. Written only when it is turned off.
+    #[serde(default = "default_on", skip_serializing_if = "is_on")]
+    pub thor_blue_notice: bool,
+    /// Which Blue Magic chip is showing. 0 all, 1 missing, 2 set, 3 seen teacher.
+    #[serde(default)]
+    pub thor_blue_chip: u8,
+    /// The family filter. 0 is every family.
+    #[serde(default)]
+    pub thor_blue_family: u8,
     /// The companion's Fishing tab. Saved for a later build. Default on. The tab stays hidden
     /// until that page is drawn.
     #[serde(default = "default_on")]
@@ -1370,6 +1380,9 @@ impl Default for Config {
             thor_bestiary_tab: true,
             thor_pets_tab: true,
             thor_blue_tab: true,
+            thor_blue_notice: true,
+            thor_blue_chip: 0,
+            thor_blue_family: 0,
             thor_fishing_tab: true,
             thor_pets_tap: true,
             thor_pets_chip: 0,
@@ -2432,11 +2445,14 @@ mod tests {
         let c = Config::default();
         assert!(c.thor_pets_tab && c.thor_blue_tab && c.thor_fishing_tab);
         assert!(c.thor_pets_tap);
+        assert!(c.thor_blue_notice);
+        assert_eq!((c.thor_blue_chip, c.thor_blue_family), (0, 0));
         assert_eq!(c.thor_pets_chip, 0);
         let old: Config = serde_json::from_str("{}").unwrap();
-        assert!(old.thor_pets_tab && old.thor_pets_tap);
+        assert!(old.thor_pets_tab && old.thor_pets_tap && old.thor_blue_notice);
         let fresh = serde_json::to_string(&Config::default()).unwrap();
         assert!(!fresh.contains("thor_pets_tap"), "the default is not written");
+        assert!(!fresh.contains("thor_blue_notice"), "the notice default is not written");
         let off: Config = serde_json::from_str(r#"{"thor_pets_tap": false}"#).unwrap();
         assert!(!off.thor_pets_tap);
         let saved = serde_json::to_string(&off).unwrap();

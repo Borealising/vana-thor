@@ -858,6 +858,9 @@ pub fn on_battle(
     message: u16,
     param: i32,
 ) {
+    // The same defeat the record below counts. Blue confirms a teacher from it on every build;
+    // this function's own write stays on Android.
+    super::thor_blue::on_fell(w, actor, actor_index, target, message);
     #[cfg(not(any(test, target_os = "android")))]
     {
         let _ = (w, actor, actor_index, target, target_index, message, param);
