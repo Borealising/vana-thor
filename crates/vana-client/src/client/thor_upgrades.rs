@@ -1,0 +1,1089 @@
+//! The Gear tab's Upgrades view. Opening it, scrolling it, and tapping a row send nothing.
+//!
+//! For each equipment slot, the row is a piece this character holds that the current main job can
+//! equip. A higher "+N" comes from the item list: the same base name, the same slot, and an
+//! overlapping job. "+10" is not "+1". When `job-data.txt` has a step for that piece, the row names
+//! the next trade. The card walks the rest of that chain. Without the file, or when the server has
+//! no step, the row stays the item-list line and the card says so in one line.
+//!
+//! Ids from the file are looked up in the client's own name lists. A missing name is the kind
+//! ("an NPC in <zone>", "an item"), never the number.
+
+use super::World;
+use super::jobdata::{self, Book, Upgrade};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+#[cfg(not(test))]
+use std::sync::Mutex;
+
+/// The equipped grid. The chip the Gear tab opens on.
+pub const VIEW_EQUIPPED: u8 = 0;
+/// The upgrade list.
+pub const VIEW_UPGRADES: u8 = 1;
+
+/// The row when this slot has nothing this job can take further.
+pub const NO_HIGHER: &str = "no piece with a higher version";
+/// The card when `job-data.txt` is not there.
+pub const NO_FILE: &str = "No upgrade steps (no job-data.txt).";
+/// The card when the file has no step for this piece.
+pub const NO_ROW: &str = "This server has no upgrade step for this piece.";
+
+const SLOT_NAMES: [&str; 16] = [
+    "Main", "Sub", "Range", "Ammo", "Head", "Body", "Hands", "Legs", "Feet", "Neck", "Waist", "Ear 1", "Ear 2",
+    "Ring 1", "Ring 2", "Back",
+];
+
+/// How far a chain may run. Artifact and relic trades are a handful of steps; a loop stops sooner.
+const PATH_CAP: usize = 16;
+
+pub fn view_id(v: u8) -> u8 {
+    if v == VIEW_UPGRADES { VIEW_UPGRADES } else { VIEW_EQUIPPED }
+}
+
+/// A short panel (800×480 at the densities this screen uses) keeps one mark. The bag and the
+/// next-step sentence sit on the card.
+pub fn compact_panel(size: [u32; 2]) -> bool {
+    size[1] <= 220
+}
+
+/// The base name and the "+N" rank. A trailing "+10" is rank 10, not a "+1" with a leftover 0.
+/// An empty base (the whole name was "+1") is not a family.
+pub fn split_rank(name: &str) -> (String, u16) {
+    let name = name.trim();
+    let bytes = name.as_bytes();
+    let mut i = bytes.len();
+    if i == 0 {
+        return (String::new(), 0);
+    }
+    while i > 0 && bytes[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    if i == bytes.len() || i == 0 || bytes[i - 1] != b'+' {
+        return (name.to_string(), 0);
+    }
+    let Ok(num) = name[i..].parse::<u16>() else { return (name.to_string(), 0) };
+    if num == 0 {
+        return (name.to_string(), 0);
+    }
+    let mut end = i - 1;
+    if end > 0 && bytes[end - 1] == b' ' {
+        end -= 1;
+    }
+    let base = name[..end].trim();
+    if base.is_empty() {
+        return (name.to_string(), 0);
+    }
+    (base.to_string(), num)
+}
+
+/// Log name when the item has one, otherwise the short name. The family is the log name.
+pub fn family_base(short: &str, log: &str) -> (String, u16) {
+    let src = if log.trim().is_empty() { short } else { log };
+    split_rank(src)
+}
+
+/// What the row prints. The log name is the one the family is built from.
+pub fn piece_label(short: &str, log: &str) -> String {
+    let log = log.trim();
+    if log.is_empty() { short.trim().to_string() } else { log.to_string() }
+}
+
+/// One item from the item list, or a fixture standing in for one.
+#[derive(Clone, Debug)]
+pub struct Fact {
+    pub id: u32,
+    pub name: String,
+    pub log: String,
+    pub slots: u16,
+    pub jobs: u32,
+    pub level: u16,
+}
+
+/// One stack the client has been sent.
+#[derive(Clone, Debug)]
+pub struct Stack {
+    pub id: u16,
+    pub container: u8,
+    pub count: u32,
+    /// The equipment slot this stack is worn in. A bag copy is `None`, so it can fill any slot it fits.
+    pub worn_slot: Option<u8>,
+}
+
+/// Same base name, the same slot mask, and a job in common.
+pub fn same_family(a: &Fact, b: &Fact) -> bool {
+    if a.slots == 0 || b.slots == 0 || a.slots != b.slots || a.jobs & b.jobs == 0 {
+        return false;
+    }
+    let (ba, _) = family_base(&a.name, &a.log);
+    let (bb, _) = family_base(&b.name, &b.log);
+    !ba.is_empty() && ba == bb
+}
+
+/// Owned, a higher "+N" is also in a bag, or this piece is the top of its family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Owned,
+    Higher,
+    Top,
+    Empty,
+}
+
+/// Name ink. PS2 scale, BGRA, the same order as the Gear page's other text.
+pub fn tone_ink(tone: Tone) -> [u8; 4] {
+    match tone {
+        Tone::Owned => [0x80, 0x80, 0x80, 0x80],
+        Tone::Higher => [0x80, 0x70, 0x40, 0x80],
+        Tone::Top => [0x30, 0x78, 0x80, 0x80],
+        Tone::Empty => [0x60, 0x60, 0x60, 0x80],
+    }
+}
+
+/// A material on a step. `counted` is false for a named currency the bags do not hold as an item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Material {
+    pub name: String,
+    pub need: u32,
+    pub have: u32,
+    pub complete: bool,
+    pub counted: bool,
+}
+
+/// One trade, from this piece to the next.
+#[derive(Clone, Debug)]
+pub struct Step {
+    pub from_name: String,
+    pub to_name: String,
+    pub place: String,
+    pub materials: Vec<Material>,
+}
+
+/// Still to bring, summed along the path. A line the character already holds is left out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShopLine {
+    pub name: String,
+    pub need: u32,
+    pub have: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Card {
+    /// Set when there is no file, or this piece has no step. The card draws this and nothing else.
+    pub note: Option<String>,
+    pub steps: Vec<Step>,
+    pub shopping: Vec<ShopLine>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CardLine {
+    pub text: String,
+    pub complete: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub slot: u8,
+    pub slot_name: String,
+    pub name: String,
+    pub bag: String,
+    /// The wide mark: "+1 exists, Lv 74" or "next: Sagheera, 3 items".
+    pub mark: String,
+    /// The one mark on a short panel.
+    pub short_mark: String,
+    pub tone: Tone,
+    pub card: Card,
+    pub lines: Vec<CardLine>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Page {
+    pub job_label: String,
+    pub rows: Vec<Row>,
+}
+
+/// Names the page may print. An empty string means the client's lists have no name for that id.
+pub struct Names<'a> {
+    pub item: &'a dyn Fn(u32) -> String,
+    pub zone: &'a dyn Fn(u16) -> String,
+    pub npc: &'a dyn Fn(u32, u16) -> String,
+}
+
+/// What the list is built from. `book` is `job-data.txt` when the player has one.
+pub struct Query<'a> {
+    pub job: u8,
+    pub job_level: u8,
+    pub job_name: &'a str,
+    pub catalog: &'a [Fact],
+    pub held: &'a [Stack],
+    pub book: Option<&'a Book>,
+    pub names: Names<'a>,
+}
+
+/// "Mog Safe", or "worn" when the stack is equipped in this slot.
+pub fn bag_label(container: u8, worn: bool) -> String {
+    if worn { "worn".to_string() } else { super::textcmd::bag_name(container) }
+}
+
+fn job_bit(job: u8) -> u32 {
+    if job == 0 || job >= 32 { 0 } else { 1u32 << job }
+}
+
+fn have_of(held: &[Stack], id: u32) -> u32 {
+    held.iter().filter(|s| s.id as u32 == id).fold(0u32, |n, s| n.saturating_add(s.count))
+}
+
+/// A missing item name is "an item". The id is not printed.
+fn item_name(names: &Names, id: u32) -> String {
+    let n = (names.item)(id);
+    let n = n.trim();
+    if n.is_empty() { "an item".to_string() } else { n.to_string() }
+}
+
+/// A missing NPC is "an NPC in <zone>", or "an NPC" when the zone list has no name either.
+fn npc_place(names: &Names, npc: u32, zone: u16) -> String {
+    let who = (names.npc)(npc, zone);
+    let who = who.trim();
+    let zone_name = (names.zone)(zone);
+    let zone_name = zone_name.trim();
+    if !who.is_empty() {
+        if zone_name.is_empty() { who.to_string() } else { format!("{who}, {zone_name}") }
+    } else if !zone_name.is_empty() {
+        format!("an NPC in {zone_name}")
+    } else {
+        "an NPC".to_string()
+    }
+}
+
+fn npc_short(place: &str) -> &str {
+    place.split(',').next().unwrap_or(place).trim()
+}
+
+fn currency_material(names: &Names, held: &[Stack], currency: &str, amount: u32) -> Option<Material> {
+    if currency.is_empty() || currency == "none" || amount == 0 {
+        return None;
+    }
+    if let Some(rest) = currency.strip_prefix("item:") {
+        let Ok(id) = rest.parse::<u32>() else { return None };
+        let have = have_of(held, id);
+        return Some(Material {
+            name: item_name(names, id),
+            need: amount,
+            have,
+            complete: have >= amount,
+            counted: true,
+        });
+    }
+    Some(Material { name: currency.replace('_', " "), need: amount, have: 0, complete: false, counted: false })
+}
+
+fn trade_materials(names: &Names, held: &[Stack], up: &Upgrade) -> Vec<Material> {
+    let mut out = Vec::new();
+    for &(id, need) in &up.items {
+        if need == 0 {
+            continue;
+        }
+        let have = have_of(held, id);
+        out.push(Material { name: item_name(names, id), need, have, complete: have >= need, counted: true });
+    }
+    if let Some(c) = currency_material(names, held, &up.currency, up.amount) {
+        out.push(c);
+    }
+    out
+}
+
+fn fact_named<'a>(catalog: &'a [Fact], id: u32, names: &Names) -> String {
+    catalog
+        .iter()
+        .find(|f| f.id == id)
+        .map(|f| piece_label(&f.name, &f.log))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| item_name(names, id))
+}
+
+struct Cand<'a> {
+    fact: &'a Fact,
+    stack: &'a Stack,
+    rank: u16,
+    next: Option<&'a Fact>,
+    higher_owned: bool,
+    upgrade: bool,
+    multi: bool,
+    worn: bool,
+}
+
+fn choose(cands: &[Cand<'_>]) -> Option<usize> {
+    let live: Vec<usize> =
+        cands.iter().enumerate().filter(|(_, c)| c.upgrade || c.next.is_some()).map(|(i, _)| i).collect();
+    if !live.is_empty() {
+        if let Some(i) = live.iter().copied().find(|&i| cands[i].worn) {
+            return Some(i);
+        }
+        if let Some(i) =
+            live.iter().copied().filter(|&i| cands[i].upgrade).max_by_key(|&i| (cands[i].rank, cands[i].fact.id))
+        {
+            return Some(i);
+        }
+        return live.into_iter().max_by_key(|&i| (cands[i].rank, cands[i].fact.id));
+    }
+    let tops: Vec<usize> =
+        cands.iter().enumerate().filter(|(_, c)| c.next.is_none() && c.multi).map(|(i, _)| i).collect();
+    if tops.is_empty() {
+        return None;
+    }
+    if let Some(i) = tops.iter().copied().find(|&i| cands[i].worn) {
+        return Some(i);
+    }
+    tops.into_iter().max_by_key(|&i| (cands[i].rank, cands[i].fact.id))
+}
+
+fn tone_of(c: &Cand) -> Tone {
+    if c.higher_owned {
+        Tone::Higher
+    } else if c.next.is_some() || c.upgrade {
+        Tone::Owned
+    } else {
+        Tone::Top
+    }
+}
+
+fn plus_mark(next: &Fact, rank: u16) -> (String, String) {
+    let wide = if next.level == 0 { format!("+{rank} exists") } else { format!("+{rank} exists, Lv {}", next.level) };
+    (wide, format!("+{rank}"))
+}
+
+fn next_mark(place: &str, item_n: usize, currency: Option<&str>) -> String {
+    let who = npc_short(place);
+    if item_n == 1 {
+        format!("next: {who}, 1 item")
+    } else if item_n > 1 {
+        format!("next: {who}, {item_n} items")
+    } else if let Some(c) = currency {
+        format!("next: {who}, {c}")
+    } else {
+        format!("next: {who}")
+    }
+}
+
+fn walk_path(start: u32, book: &Book, catalog: &[Fact], held: &[Stack], names: &Names) -> (Vec<Step>, Vec<ShopLine>) {
+    let mut steps = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cur = start;
+    while steps.len() < PATH_CAP && seen.insert(cur) {
+        let Some(up) = book.upgrade_from(cur).first() else { break };
+        let materials = trade_materials(names, held, up);
+        steps.push(Step {
+            from_name: fact_named(catalog, cur, names),
+            to_name: fact_named(catalog, up.to, names),
+            place: npc_place(names, up.npc, up.zone),
+            materials,
+        });
+        if up.to == cur {
+            break;
+        }
+        cur = up.to;
+    }
+    let mut sum: HashMap<u32, (String, u32)> = HashMap::new();
+    let mut order = Vec::new();
+    let mut at = start;
+    let mut seen = HashSet::new();
+    while seen.insert(at) {
+        let Some(up) = book.upgrade_from(at).first() else { break };
+        for &(id, need) in &up.items {
+            if need == 0 {
+                continue;
+            }
+            if let Some(slot) = sum.get_mut(&id) {
+                slot.1 = slot.1.saturating_add(need);
+            } else {
+                order.push(id);
+                sum.insert(id, (item_name(names, id), need));
+            }
+        }
+        if let Some(rest) = up.currency.strip_prefix("item:")
+            && let Ok(id) = rest.parse::<u32>()
+            && up.amount > 0
+        {
+            if let Some(slot) = sum.get_mut(&id) {
+                slot.1 = slot.1.saturating_add(up.amount);
+            } else {
+                order.push(id);
+                sum.insert(id, (item_name(names, id), up.amount));
+            }
+        }
+        if up.to == at {
+            break;
+        }
+        at = up.to;
+    }
+    let mut shopping = Vec::new();
+    for id in order {
+        let Some((name, need)) = sum.get(&id) else { continue };
+        let have = have_of(held, id);
+        if have >= *need {
+            continue;
+        }
+        shopping.push(ShopLine { name: name.clone(), need: *need, have });
+    }
+    (steps, shopping)
+}
+
+fn card_lines(card: &Card) -> Vec<CardLine> {
+    if let Some(note) = &card.note {
+        return vec![CardLine { text: note.clone(), complete: false }];
+    }
+    let mut lines = Vec::new();
+    for (i, step) in card.steps.iter().enumerate() {
+        if i > 0 {
+            lines.push(CardLine { text: String::new(), complete: false });
+        }
+        lines.push(CardLine { text: format!("{}  →  {}", step.from_name, step.to_name), complete: false });
+        lines.push(CardLine { text: step.place.clone(), complete: false });
+        for m in &step.materials {
+            let text = if m.counted {
+                format!("{}  {}/{}", m.name, m.have, m.need)
+            } else {
+                format!("{} × {}", m.name, m.need)
+            };
+            lines.push(CardLine { text, complete: m.complete });
+        }
+    }
+    if !card.shopping.is_empty() {
+        lines.push(CardLine { text: String::new(), complete: false });
+        lines.push(CardLine { text: "Shopping".into(), complete: false });
+        for s in &card.shopping {
+            let missing = s.need.saturating_sub(s.have);
+            lines.push(CardLine { text: format!("{}  {missing} still", s.name), complete: false });
+        }
+    }
+    lines
+}
+
+fn empty_row(slot: u8) -> Row {
+    let slot_name = SLOT_NAMES.get(slot as usize).copied().unwrap_or("").to_string();
+    let card = Card { note: Some(NO_HIGHER.into()), steps: Vec::new(), shopping: Vec::new() };
+    let lines = card_lines(&card);
+    Row {
+        slot,
+        slot_name,
+        name: String::new(),
+        bag: String::new(),
+        mark: NO_HIGHER.into(),
+        short_mark: String::new(),
+        tone: Tone::Empty,
+        card,
+        lines,
+    }
+}
+
+/// One row per equipment slot. Built when the bags, the job, or the data file change.
+pub fn build(q: &Query) -> Page {
+    let job_label = if q.job == 0 || q.job_name.is_empty() {
+        String::new()
+    } else if q.job_level == 0 {
+        q.job_name.to_string()
+    } else {
+        format!("{}{}", q.job_name, q.job_level)
+    };
+    let bit = job_bit(q.job);
+    let mut by_base: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, f) in q.catalog.iter().enumerate() {
+        let (base, _) = family_base(&f.name, &f.log);
+        if !base.is_empty() {
+            by_base.entry(base).or_default().push(i);
+        }
+    }
+    let owned: HashSet<u32> = q.held.iter().map(|s| s.id as u32).collect();
+    let mut rows = Vec::with_capacity(16);
+    for slot in 0..16u8 {
+        if bit == 0 {
+            rows.push(empty_row(slot));
+            continue;
+        }
+        let mask = 1u16 << slot;
+        let mut cands = Vec::new();
+        for stack in q.held {
+            // A piece worn in another slot is that slot's row. Its count still feeds the shopping list.
+            if stack.worn_slot.is_some_and(|ws| ws != slot) {
+                continue;
+            }
+            let Some(fact) = q.catalog.iter().find(|f| f.id == stack.id as u32) else { continue };
+            if fact.slots & mask == 0 || fact.jobs & bit == 0 {
+                continue;
+            }
+            let worn = stack.worn_slot == Some(slot);
+            let (base, rank) = family_base(&fact.name, &fact.log);
+            let siblings: Vec<&Fact> = by_base
+                .get(&base)
+                .map(|ix| {
+                    ix.iter()
+                        .filter_map(|&i| q.catalog.get(i))
+                        .filter(|f| f.slots == fact.slots && f.jobs & bit != 0 && f.jobs & fact.jobs != 0)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let next = siblings
+                .iter()
+                .copied()
+                .filter(|f| family_base(&f.name, &f.log).1 > rank)
+                .min_by_key(|f| family_base(&f.name, &f.log).1);
+            let higher_owned = siblings.iter().any(|f| {
+                let r = family_base(&f.name, &f.log).1;
+                r > rank && owned.contains(&f.id)
+            });
+            let upgrade = q.book.is_some_and(|b| !b.upgrade_from(fact.id).is_empty());
+            let multi = siblings.len() > 1 || rank > 0;
+            cands.push(Cand { fact, stack, rank, next, higher_owned, upgrade, multi, worn });
+        }
+        let Some(ix) = choose(&cands) else {
+            rows.push(empty_row(slot));
+            continue;
+        };
+        let pick = &cands[ix];
+        let slot_name = SLOT_NAMES[slot as usize].to_string();
+        let name = piece_label(&pick.fact.name, &pick.fact.log);
+        let bag = bag_label(pick.stack.container, pick.worn);
+        let tone = tone_of(pick);
+        let (mark, short_mark, card) = if let Some(book) = q.book.filter(|_| pick.upgrade) {
+            let (steps, shopping) = walk_path(pick.fact.id, book, q.catalog, q.held, &q.names);
+            if steps.is_empty() {
+                let (mark, short) = pick
+                    .next
+                    .map(|n| plus_mark(n, family_base(&n.name, &n.log).1))
+                    .unwrap_or_else(|| ("top".into(), "top".into()));
+                let card = Card { note: Some(NO_ROW.into()), steps: Vec::new(), shopping: Vec::new() };
+                (mark, short, card)
+            } else {
+                let up = book.upgrade_from(pick.fact.id).first();
+                let place = steps[0].place.clone();
+                let item_n = up.map(|u| u.items.iter().filter(|(_, n)| *n > 0).count()).unwrap_or(0)
+                    + usize::from(up.is_some_and(|u| u.currency.starts_with("item:") && u.amount > 0));
+                let named = up.and_then(|u| {
+                    (item_n == 0 && !u.currency.is_empty() && u.currency != "none" && u.amount > 0)
+                        .then(|| u.currency.replace('_', " "))
+                });
+                let mark = next_mark(&place, item_n, named.as_deref());
+                let card = Card { note: None, steps, shopping };
+                (mark, "next".into(), card)
+            }
+        } else if let Some(next) = pick.next {
+            let (mark, short) = plus_mark(next, family_base(&next.name, &next.log).1);
+            let note = if q.book.is_none() { NO_FILE } else { NO_ROW };
+            let card = Card { note: Some(note.into()), steps: Vec::new(), shopping: Vec::new() };
+            (mark, short, card)
+        } else {
+            let note = if q.book.is_none() { NO_FILE } else { NO_ROW };
+            let card = Card { note: Some(note.into()), steps: Vec::new(), shopping: Vec::new() };
+            ("top".into(), "top".into(), card)
+        };
+        let lines = card_lines(&card);
+        rows.push(Row { slot, slot_name, name, bag, mark, short_mark, tone, card, lines });
+    }
+    Page { job_label, rows }
+}
+
+/// The two chips and the label on the Gear name row. The grid under them is unchanged.
+pub fn chip_band(name: [f32; 4]) -> ([[f32; 4]; 2], [f32; 4]) {
+    let gap = 4.0;
+    let usable = (name[2] - gap).max(2.0);
+    let chip_w = (usable * 0.28).max(1.0);
+    let chips =
+        [[name[0], name[1], chip_w, name[3].max(1.0)], [name[0] + chip_w + gap, name[1], chip_w, name[3].max(1.0)]];
+    let x = chips[1][0] + chips[1][2] + gap;
+    let label = [x, name[1], (name[0] + name[2] - x).max(1.0), name[3].max(1.0)];
+    (chips, label)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Placed {
+    pub index: usize,
+    pub rect: [f32; 4],
+    pub text_y: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ListGeom {
+    pub list: [f32; 4],
+    pub rows: Vec<Placed>,
+    pub max_scroll: f32,
+}
+
+pub fn row_height(target: f32) -> f32 {
+    target.max(18.0)
+}
+
+/// Rows under the name band. `bottom_pad` keeps the last row above the target strip.
+/// A row scrolled off the list is not returned, so it is not a focus stop.
+pub fn list_layout(area: [f32; 4], target: f32, row_n: usize, scroll: f32, bottom_pad: f32) -> ListGeom {
+    let row_h = row_height(target);
+    let list_h = (area[3] - bottom_pad.max(0.0)).max(row_h.min(area[3]).max(1.0));
+    let list = [area[0], area[1], area[2].max(1.0), list_h.min(area[3]).max(1.0)];
+    let content = row_n as f32 * row_h;
+    let max_scroll = (content - list[3]).max(0.0);
+    let scroll = scroll.clamp(0.0, max_scroll);
+    let mut rows = Vec::new();
+    for i in 0..row_n {
+        let y = list[1] + i as f32 * row_h - scroll;
+        let rect = [list[0], y, list[2], row_h];
+        if y + row_h <= list[1] + 0.4 || y >= list[1] + list[3] - 0.4 {
+            continue;
+        }
+        let text_y = y + (row_h - 16.0).max(0.0) * 0.5;
+        rows.push(Placed { index: i, rect, text_y });
+    }
+    ListGeom { list, rows, max_scroll }
+}
+
+/// The list under the name row. When the target strip is drawn, the list stops at its top.
+/// On a short panel the page keeps one target of body, which can still cross that top.
+pub fn list_area(body: [f32; 4], name: [f32; 4], strip_top: Option<f32>) -> [f32; 4] {
+    let area = below_name(body, name);
+    match strip_top {
+        Some(top) => super::thor_focus::clip_above(area, top),
+        None => area,
+    }
+}
+
+/// The area under the Gear name row, the full page width.
+pub fn below_name(body: [f32; 4], name: [f32; 4]) -> [f32; 4] {
+    let y = name[1] + name[3];
+    let bottom = body[1] + body[3];
+    [body[0], y, body[2], (bottom - y).max(1.0)]
+}
+
+/// Mixed into the Gear frame hash while Upgrades is the open chip. Idle inputs leave it unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wake {
+    pub slots: u64,
+    pub job: u16,
+    pub data: u64,
+}
+
+pub fn wake_hash(open: bool, w: &Wake) -> u64 {
+    if !open {
+        return 0;
+    }
+    let mix = |h: u64, v: u64| h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(v);
+    let mut h = 0x7570_6772u64;
+    h = mix(h, w.slots);
+    h = mix(h, w.job as u64);
+    mix(h, w.data)
+}
+
+pub fn wake_of(w: &World) -> Wake {
+    let (job, level) = w.stats.as_ref().map(|s| (s.main.0, s.main.1)).unwrap_or((0, 0));
+    Wake { slots: w.inv.slots_gen, job: (job as u16) << 8 | level as u16, data: jobdata::stamp() }
+}
+
+fn fact_of(it: &crate::dat::items::Item) -> Fact {
+    Fact { id: it.id, name: it.name.clone(), log: it.singular.clone(), slots: it.slots, jobs: it.jobs, level: it.level }
+}
+
+/// The equipment list, read once. A test build does not walk the player's item files.
+fn equip_catalog(items: &crate::dat::items::Items) -> Arc<Vec<Fact>> {
+    #[cfg(test)]
+    {
+        let _ = items;
+        return Arc::new(Vec::new());
+    }
+    #[cfg(not(test))]
+    {
+        static CACHE: Mutex<Option<Arc<Vec<Fact>>>> = Mutex::new(None);
+        if let Some(hit) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return hit;
+        }
+        let facts: Vec<Fact> = items
+            .equip_rows()
+            .iter()
+            .map(|row| Fact {
+                id: row.id,
+                name: row.name.clone(),
+                log: row.log.clone(),
+                slots: row.slots,
+                jobs: row.jobs,
+                level: row.level,
+            })
+            .collect();
+        let arc = Arc::new(facts);
+        if !arc.is_empty() {
+            log::info!("upgrades: read {} equipment records", arc.len());
+            *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(arc.clone());
+        }
+        arc
+    }
+}
+
+/// The page for this character. The caller keeps it until the bags, the job, or the file change.
+pub fn open_page(w: &World) -> Page {
+    let (job, level) = w.stats.as_ref().map(|s| (s.main.0, s.main.1)).unwrap_or((0, 0));
+    let job_name = super::items::JOBS.get(job as usize).copied().unwrap_or("");
+    let book = jobdata::book();
+    let base = w.names.as_ref().map(|n| equip_catalog(&n.items)).unwrap_or_else(|| Arc::new(Vec::new()));
+    let worn_of: HashMap<(u8, u8), u8> =
+        w.inv.equip.iter().enumerate().filter_map(|(slot, cell)| cell.map(|key| (key, slot as u8))).collect();
+    let mut held = Vec::new();
+    for (&(c, i), &(id, count)) in &w.inv.slots {
+        if id == 0 || count == 0 || (c == 0 && i == 0) {
+            continue;
+        }
+        held.push(Stack { id, container: c, count, worn_slot: worn_of.get(&(c, i)).copied() });
+    }
+    let mut catalog = base.as_ref().clone();
+    if let Some(names) = w.names.as_ref() {
+        for s in &held {
+            if catalog.iter().any(|f| f.id == s.id as u32) {
+                continue;
+            }
+            if let Some(it) = names.items.peek(s.id as u32)
+                && it.slots != 0
+            {
+                catalog.push(fact_of(&it));
+            }
+        }
+    }
+    let zone_name = |z: u16| {
+        w.names
+            .as_ref()
+            .and_then(|n| crate::dat::names::NameSource::place(&**n, z as u32))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default()
+    };
+    let npc_files: RefCell<HashMap<u16, HashMap<u32, String>>> = RefCell::new(HashMap::new());
+    let npc_name = |id: u32, zone: u16| {
+        if zone == w.pos_zone
+            && let Some(n) = w.npc_names.get(&id).filter(|s| !s.is_empty())
+        {
+            return n.clone();
+        }
+        let mut files = npc_files.borrow_mut();
+        let file = files.entry(zone).or_insert_with(|| {
+            w.index.as_ref().and_then(|idx| super::read_npc_names(idx, zone).ok()).unwrap_or_default()
+        });
+        file.get(&id).cloned().unwrap_or_default()
+    };
+    let item_name = |id: u32| {
+        catalog
+            .iter()
+            .find(|f| f.id == id)
+            .map(|f| piece_label(&f.name, &f.log))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                w.names.as_ref().and_then(|n| n.items.peek(id)).and_then(|it| {
+                    let label = piece_label(&it.name, &it.singular);
+                    (!label.is_empty()).then_some(label)
+                })
+            })
+            .unwrap_or_default()
+    };
+    let names = Names { item: &item_name, zone: &zone_name, npc: &npc_name };
+    build(&Query { job, job_level: level, job_name, catalog: &catalog, held: &held, book: book.as_deref(), names })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fact(id: u32, name: &str, log: &str, slots: u16, jobs: u32, level: u16) -> Fact {
+        Fact { id, name: name.into(), log: log.into(), slots, jobs, level }
+    }
+
+    fn stack(id: u16, container: u8, worn_slot: Option<u8>) -> Stack {
+        Stack { id, container, count: 1, worn_slot }
+    }
+
+    fn stack_n(id: u16, container: u8, count: u32) -> Stack {
+        Stack { id, container, count, worn_slot: None }
+    }
+
+    const HEAD: u16 = 1 << 4;
+    const BODY: u16 = 1 << 5;
+    const HANDS: u16 = 1 << 6;
+    const WAR: u32 = 1 << 1;
+    const MNK: u32 = 1 << 2;
+
+    fn no_names(id: u32) -> String {
+        match id {
+            100 => "Bead".into(),
+            101 => "Ore".into(),
+            102 => "Silk".into(),
+            _ => String::new(),
+        }
+    }
+
+    fn zone_named(z: u16) -> String {
+        if z == 77 { "Attohwa".into() } else { String::new() }
+    }
+
+    fn npc_blank(_id: u32, _zone: u16) -> String {
+        String::new()
+    }
+
+    #[test]
+    fn plus_ten_is_not_plus_one_and_the_log_name_groups_the_family() {
+        let (b1, r1) = split_rank("Helm +1");
+        let (b10, r10) = split_rank("Helm +10");
+        assert_eq!(b1, "Helm");
+        assert_eq!(b10, "Helm");
+        assert_eq!((r1, r10), (1, 10));
+        assert!(r10 > r1);
+        assert_eq!(split_rank("Helm+1").0, "Helm");
+        assert_eq!(split_rank("Helm +1 extra"), ("Helm +1 extra".into(), 0));
+        assert_eq!(split_rank("+10"), ("+10".into(), 0));
+        let short = fact(1, "S+1", "Long Name +1", HEAD, WAR, 50);
+        let other = fact(2, "ZZ", "Long Name +10", HEAD, WAR, 74);
+        assert!(same_family(&short, &other), "the log name groups them when the short names differ");
+        let only_short_a = fact(3, "Cap +1", "", HEAD, WAR, 10);
+        let only_short_b = fact(4, "Cap +10", "", HEAD, WAR, 20);
+        assert!(same_family(&only_short_a, &only_short_b), "a missing log name uses the short name");
+        let other_slot = fact(5, "Cap +1", "", BODY, WAR, 10);
+        assert!(!same_family(&only_short_a, &other_slot));
+        let mnk = fact(6, "Cap +2", "", HEAD, MNK, 12);
+        assert!(!same_family(&only_short_a, &mnk), "jobs that do not overlap are not one family");
+        let (base, rank) = family_base("S+1", "Long Name +1");
+        assert_eq!((base.as_str(), rank), ("Long Name", 1));
+    }
+
+    fn helm_catalog() -> Vec<Fact> {
+        vec![
+            fact(10, "Helm", "Helm", HEAD, WAR, 40),
+            fact(11, "Helm +1", "Helm +1", HEAD, WAR, 74),
+            fact(12, "Helm +10", "Helm +10", HEAD, WAR, 80),
+            fact(20, "Coat", "Coat", BODY, WAR, 40),
+            fact(30, "Gloves", "Gloves", HANDS, MNK, 10),
+            fact(31, "Mitts", "Mitts", HANDS, WAR, 12),
+        ]
+    }
+
+    #[test]
+    fn the_job_filter_and_the_bag_name() {
+        let mut catalog = helm_catalog();
+        catalog.push(fact(21, "Coat +1", "Coat +1", BODY, WAR, 55));
+        let held = vec![stack(10, 1, None), stack(30, 0, None), stack(20, 0, Some(5))];
+        let item = no_names;
+        let zone = zone_named;
+        let npc = npc_blank;
+        let page = build(&Query {
+            job: 1,
+            job_level: 75,
+            job_name: "WAR",
+            catalog: &catalog,
+            held: &held,
+            book: None,
+            names: Names { item: &item, zone: &zone, npc: &npc },
+        });
+        assert_eq!(page.job_label, "WAR75");
+        let head = &page.rows[4];
+        assert_eq!(head.slot_name, "Head");
+        assert_eq!(head.name, "Helm");
+        assert_eq!(head.bag, "Mog Safe");
+        assert_eq!(head.mark, "+1 exists, Lv 74");
+        assert_eq!(head.tone, Tone::Owned);
+        assert_eq!(head.card.note.as_deref(), Some(NO_FILE));
+        let body = &page.rows[5];
+        assert_eq!(body.name, "Coat");
+        assert_eq!(body.bag, "worn");
+        assert_eq!(body.mark, "+1 exists, Lv 55");
+        let hands = &page.rows[6];
+        assert_eq!(hands.mark, NO_HIGHER, "a piece this job cannot equip is not the row");
+        assert!(page.rows.iter().all(|r| r.card.note.is_some()));
+        let lone = fact(40, "Belt", "Belt", 1 << 10, WAR, 10);
+        catalog.push(lone);
+        let held = vec![stack(40, 0, Some(10))];
+        let page = build(&Query {
+            job: 1,
+            job_level: 75,
+            job_name: "WAR",
+            catalog: &catalog,
+            held: &held,
+            book: None,
+            names: Names { item: &item, zone: &zone, npc: &npc },
+        });
+        let waist = &page.rows[10];
+        assert_eq!(waist.tone, Tone::Empty, "a lone piece with no higher version is not a row");
+        assert!(waist.name.is_empty());
+        assert_eq!(waist.mark, NO_HIGHER);
+    }
+
+    #[test]
+    fn a_higher_version_in_a_bag_is_its_own_colour_and_plus_ten_is_the_later_one() {
+        let catalog = helm_catalog();
+        let item = no_names;
+        let zone = zone_named;
+        let npc = npc_blank;
+        let worn = vec![stack(10, 1, Some(4)), stack(11, 0, None)];
+        let page = build(&Query {
+            job: 1,
+            job_level: 75,
+            job_name: "WAR",
+            catalog: &catalog,
+            held: &worn,
+            book: None,
+            names: Names { item: &item, zone: &zone, npc: &npc },
+        });
+        let head = &page.rows[4];
+        assert_eq!(head.name, "Helm");
+        assert_eq!(head.bag, "worn");
+        assert_eq!(head.tone, Tone::Higher);
+        assert_eq!(head.mark, "+1 exists, Lv 74");
+        assert_ne!(head.mark, "+10 exists, Lv 80", "+10 is not the next step after the base");
+        let both = vec![stack(10, 1, None), stack(11, 0, None)];
+        let page = build(&Query {
+            job: 1,
+            job_level: 75,
+            job_name: "WAR",
+            catalog: &catalog,
+            held: &both,
+            book: None,
+            names: Names { item: &item, zone: &zone, npc: &npc },
+        });
+        let head = &page.rows[4];
+        assert_eq!(head.name, "Helm +1", "with nothing worn, the row is the higher piece you hold");
+        assert_eq!(head.mark, "+10 exists, Lv 80");
+        let owned_top = vec![stack(12, 1, None)];
+        let page = build(&Query {
+            job: 1,
+            job_level: 75,
+            job_name: "WAR",
+            catalog: &catalog,
+            held: &owned_top,
+            book: None,
+            names: Names { item: &item, zone: &zone, npc: &npc },
+        });
+        let head = &page.rows[4];
+        assert_eq!(head.name, "Helm +10");
+        assert_eq!(head.tone, Tone::Top);
+        assert_eq!(head.short_mark, "top");
+    }
+
+    fn chain() -> Book {
+        jobdata::parse(
+            "V1\nUPGRADE\n\
+10\t11\t99\t77\tnone\t0\t100:2,101:1\n\
+11\t12\t42\t77\tancient_beastcoin\t20\t100:3,102:1\n",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_step_row_colours_materials_and_the_shopping_list_sums_the_path() {
+        let catalog = helm_catalog();
+        let held = vec![stack(10, 1, None), stack_n(100, 0, 4), stack_n(101, 0, 0)];
+        let book = chain();
+        let item = no_names;
+        let zone = zone_named;
+        let npc = |id: u32, _zone: u16| if id == 42 { "Sagheera".into() } else { String::new() };
+        let page = build(&Query {
+            job: 1,
+            job_level: 75,
+            job_name: "WAR",
+            catalog: &catalog,
+            held: &held,
+            book: Some(&book),
+            names: Names { item: &item, zone: &zone, npc: &npc },
+        });
+        let head = &page.rows[4];
+        assert!(head.mark.starts_with("next: an NPC in Attohwa"), "{}", head.mark);
+        assert!(!head.mark.contains("99"), "a missing NPC is not its id");
+        assert!(!head.mark.contains("77"));
+        assert_eq!(head.short_mark, "next");
+        assert!(head.card.note.is_none());
+        assert_eq!(head.card.steps.len(), 2);
+        let first = &head.card.steps[0];
+        assert_eq!(first.place, "an NPC in Attohwa");
+        assert!(first.materials.iter().any(|m| m.name == "Bead" && m.complete && m.have == 4 && m.need == 2));
+        assert!(first.materials.iter().any(|m| m.name == "Ore" && !m.complete && m.have == 0));
+        let second = &head.card.steps[1];
+        assert_eq!(second.place, "Sagheera, Attohwa");
+        assert!(second.materials.iter().any(|m| m.name == "ancient beastcoin" && !m.counted && m.need == 20));
+        assert!(
+            second
+                .materials
+                .iter()
+                .all(|m| !m.name.chars().any(|c| c.is_ascii_digit()) || m.name == "ancient beastcoin")
+        );
+        let bead = head.card.shopping.iter().find(|s| s.name == "Bead").unwrap();
+        assert_eq!((bead.need, bead.have), (5, 4), "the two steps' beads are one line");
+        assert!(head.card.shopping.iter().any(|s| s.name == "Ore" && s.need == 1));
+        assert!(head.card.shopping.iter().any(|s| s.name == "Silk" && s.need == 1));
+        assert!(head.card.shopping.iter().all(|s| s.have < s.need));
+        assert!(head.card.shopping.iter().all(|s| s.name != "ancient beastcoin"));
+        let unnamed = head.card.steps.iter().flat_map(|s| s.materials.iter()).find(|m| m.name == "an item");
+        assert!(unnamed.is_none(), "the fixture names every trade item");
+    }
+
+    #[test]
+    fn a_missing_item_name_is_the_kind_and_a_piece_with_no_row_stays_on_the_item_list() {
+        let catalog = helm_catalog();
+        let book = jobdata::parse("V1\nUPGRADE\n20\t21\t7\t8\titem:404\t2\t\n").unwrap();
+        let held = vec![stack(10, 1, None), stack(20, 0, Some(5))];
+        let item = |_id: u32| String::new();
+        let zone = |_z: u16| String::new();
+        let npc = npc_blank;
+        let page = build(&Query {
+            job: 1,
+            job_level: 50,
+            job_name: "WAR",
+            catalog: &catalog,
+            held: &held,
+            book: Some(&book),
+            names: Names { item: &item, zone: &zone, npc: &npc },
+        });
+        let head = &page.rows[4];
+        assert_eq!(head.mark, "+1 exists, Lv 74");
+        assert_eq!(head.card.note.as_deref(), Some(NO_ROW));
+        assert!(head.card.steps.is_empty());
+        let body = &page.rows[5];
+        assert!(body.mark.contains("an NPC"), "{}", body.mark);
+        assert!(!body.mark.contains('7') && !body.mark.contains('8'), "{}", body.mark);
+        let step = &body.card.steps[0];
+        assert_eq!(step.place, "an NPC");
+        assert!(step.materials.iter().any(|m| m.name == "an item" && m.need == 2));
+        assert!(step.materials.iter().all(|m| !m.name.contains("404")));
+    }
+
+    #[test]
+    fn an_idle_stamp_holds_and_the_three_panels_clear_the_target_strip() {
+        let wake = Wake { slots: 4, job: (1 << 8) | 75, data: 9 };
+        assert_eq!(wake_hash(true, &wake), wake_hash(true, &wake));
+        assert_eq!(wake_hash(false, &wake), 0, "the equipped chip does not take the upgrade stamp");
+        let mut moved = wake;
+        moved.slots = 5;
+        assert_ne!(wake_hash(true, &wake), wake_hash(true, &moved));
+        moved.slots = 4;
+        moved.job = (2 << 8) | 75;
+        assert_ne!(wake_hash(true, &wake), wake_hash(true, &moved));
+        moved.job = wake.job;
+        moved.data = 10;
+        assert_ne!(wake_hash(true, &wake), wake_hash(true, &moved));
+        for (px, density) in [([1240u32, 1080], 2.5), ([1080u32, 1920], 3.0), ([800u32, 480], 2.0)] {
+            let screen = super::super::thor_logic::screen_for(px, density, super::super::thor_logic::Shown::all());
+            let bar =
+                super::super::thor_logic::nav_geom(&screen, &super::super::thor_logic::DEFAULT_NAV_PINS, 5, false, 1);
+            let under = super::super::thor_logic::page_for(&screen, 1, bar.occlude);
+            let strip = super::super::thor_logic::target_card(&screen, bar.pill, None, None, None, false);
+            let extra = if strip.hidden { 0.0 } else { (under.body[1] + under.body[3] - strip.card[1]).max(0.0) };
+            let page = super::super::thor_logic::page_for(&screen, 1, bar.occlude + extra);
+            let gear = super::super::thor_logic::gear_layout(&page);
+            let (chips, _label) = chip_band(gear.name);
+            let stop = (!strip.hidden).then_some(strip.card[1]);
+            let area = list_area(page.body, gear.name, stop);
+            let compact = compact_panel(page.size);
+            let geom = list_layout(area, page.target, 16, 0.0, 0.0);
+            assert_eq!(compact, px == [800, 480], "{px:?} layout {:?}", page.size);
+            assert!(!geom.rows.is_empty(), "a row on {px:?}");
+            for placed in &geom.rows {
+                assert!(placed.rect[1] + 0.6 >= geom.list[1], "row above the list {px:?}");
+                assert!(placed.rect[1] < geom.list[1] + geom.list[3], "row inside the list {px:?}");
+            }
+            if !strip.hidden {
+                let floor = strip.card[1];
+                assert!(
+                    geom.list[1] + geom.list[3] <= floor + 1.0,
+                    "the list runs under the target strip on {px:?}: list {:?} strip {floor}",
+                    geom.list
+                );
+            }
+            assert!(chips[0][1] + chips[0][3] <= area[1] + 0.6, "chips sit on the name row {px:?}");
+            assert!((chips[0][1] - chips[1][1]).abs() < 0.1, "the two chips share a row");
+        }
+    }
+}

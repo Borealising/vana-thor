@@ -466,6 +466,19 @@ impl Item {
     }
 }
 
+/// One armour or weapon record, without the description or the icon.
+/// A test build never walks the player's item files, so this record is unused there.
+#[derive(Clone, Debug)]
+#[cfg_attr(test, allow(dead_code))]
+pub struct EquipRow {
+    pub id: u32,
+    pub name: String,
+    pub log: String,
+    pub slots: u16,
+    pub jobs: u32,
+    pub level: u16,
+}
+
 /// Item lookup for one language: reads records straight from the files, each file's record size by its length.
 pub struct Items {
     lang: Lang,
@@ -591,6 +604,44 @@ impl Items {
         let (kind, r) = self.record(id)?;
         let it = parse(&r, kind, self.lang, r.len() == 0x1400);
         (it.id == id).then_some(it)
+    }
+
+    /// Armour and weapon records, one sequential read of each file.
+    ///
+    /// `peek` opens the file for every id. The Upgrades view needs the whole equipment list once,
+    /// so this walks each file and leaves descriptions and icons behind. A test build does not call it.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn equip_rows(&self) -> Vec<EquipRow> {
+        let mut out = Vec::new();
+        for (i, range) in RANGES.iter().enumerate() {
+            if !matches!(range.2, Kind::Armor | Kind::Weapon) {
+                continue;
+            }
+            let Some((path, size)) = self.paths.get(i).and_then(|p| p.as_ref()) else { continue };
+            let Ok(mut f) = std::fs::File::open(path) else { continue };
+            let wide = *size == 0x1400;
+            let mut buf = vec![0u8; *size];
+            let count = (range.1 - range.0) as usize;
+            for _ in 0..count {
+                if f.read_exact(&mut buf).is_err() {
+                    break;
+                }
+                buf.iter_mut().for_each(|b| *b = b.rotate_right(5));
+                let it = parse(&buf, range.2, self.lang, wide);
+                if it.id == 0 || it.slots == 0 || (it.name.is_empty() && it.singular.is_empty()) {
+                    continue;
+                }
+                out.push(EquipRow {
+                    id: it.id,
+                    name: it.name,
+                    log: it.singular,
+                    slots: it.slots,
+                    jobs: it.jobs,
+                    level: it.level,
+                });
+            }
+        }
+        out
     }
 
     /// A lookup one of our caches answered, `name` the record's: the record cache counts it as retail's would. The
