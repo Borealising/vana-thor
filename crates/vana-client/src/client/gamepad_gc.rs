@@ -410,18 +410,39 @@ pub fn rumble(level: u16) {
 /// back from the background) or a reconnect does not wait for a start. No other controller is asked anything here:
 /// a pad that has not rumbled gets no engine before it does.
 pub fn warm() {
+    // Nothing has played: the framework is not asked anything (not even for its controllers).
+    if PLAYED.with_borrow(Option::is_none) {
+        return;
+    }
     HAPTICS.with_borrow_mut(|h| {
         let now = Instant::now();
         settle(h, now);
-        let pad = controllers().into_iter().next().map(|(c, _)| c);
-        if PLAYED.with_borrow(|p| p.as_ref().is_some_and(|p| pad.as_ref().is_some_and(|c| same(p, c)))) {
+        let list = controllers();
+        let pad = list.first().map(|(c, _)| c.clone());
+        let warm = PLAYED.with_borrow_mut(|p| {
+            let Some(played) = p.as_ref() else { return false };
+            if pad.as_ref().is_some_and(|c| same(played, c)) {
+                return true;
+            }
+            // The controller that played is gone from the framework's list (a reconnect makes a new GCController):
+            // the pad that plays now takes its place.
+            if !list.iter().any(|(c, _)| same(played, c))
+                && let Some(c) = &pad
+            {
+                *p = Some(c.clone());
+                return true;
+            }
+            false
+        });
+        if warm {
             ready(h, pad, now);
         }
     });
 }
 
 /// Lets go of an engine the system stopped or reset, or whose start failed or has not completed within START_LIMIT:
-/// each a loss for its controller.
+/// each a loss for its controller, but for a stop of an engine that was not playing (the routine one, as the app
+/// goes into the background), which only waits LOSS_FIRST and does not add to the losses in a row.
 fn settle(h: &mut Option<Haptics>, now: Instant) {
     let why = h.as_ref().and_then(|h| match h.state.load(Ordering::Acquire) {
         STARTING if now.duration_since(h.asked) >= START_LIMIT => Some("the engine's start did not complete"),
@@ -433,7 +454,11 @@ fn settle(h: &mut Option<Haptics>, now: Instant) {
         && let Some(old) = h.take()
     {
         // Stopped on drop (a failure there is logged).
-        lose(&old.controller, why, now);
+        if old.level == 0 && old.state.load(Ordering::Acquire) == STALE {
+            pause(&old.controller, why, now);
+        } else {
+            lose(&old.controller, why, now);
+        }
     }
 }
 
@@ -481,6 +506,16 @@ fn same(a: &AnyObject, b: &AnyObject) -> bool {
 /// An engine of `c`'s was lost (or none could be made): the next waits `loss_wait` of the losses in a row, the
 /// count going on for the same controller until a level plays. Logged at debug, and at info at the LOSS_TOLD-th in a
 /// row. The controller is held, so another cannot take its address while the record stands.
+/// An idle engine of `c`'s was stopped by the system: the next waits LOSS_FIRST, so that a system stopping every
+/// engine at once still gets at most one a second, and the losses in a row stay as they were.
+fn pause(c: &Obj, why: &str, now: Instant) {
+    log::debug!("gamepad (GameController) {}: idle rumble engine let go ({why})", name(c));
+    LOSSES.with_borrow_mut(|l| {
+        let streak = l.as_ref().filter(|l| same(&l.controller, c)).map_or(0, |l| l.streak);
+        *l = Some(Loss { controller: c.clone(), streak, until: now + LOSS_FIRST });
+    });
+}
+
 fn lose(c: &Obj, why: &str, now: Instant) {
     LOSSES.with_borrow_mut(|l| {
         let streak = l.as_ref().filter(|l| same(&l.controller, c)).map_or(1, |l| l.streak.saturating_add(1));

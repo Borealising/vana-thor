@@ -36,11 +36,14 @@ Nothing here is retail's: retail has no macOS client. It is about the device lay
   `resetHandler`, called when the app goes into the background, on an audio interruption, or when the haptic server
   resets, after which the players are dead), a failed start or one not complete after 5 s, a failed call, or no haptics
   at all. The next engine for that controller waits 1 s after the first loss, doubled for each loss in a row up to 60 s,
-  until a level plays; the third in a row is logged at info, the others at debug. A failed start stays failed (the
-  handlers mark only a starting or running engine), and an engine let go is stopped, not only released. While the rumble
-  is on and the window has the focus, an engine is kept ready for the controller that has played a level in the session,
-  so its pulse after a stop or a reconnect does not wait for a start; no other pad gets an engine before it rumbles, and
-  a pad's first pulse in the session can be shorter than the start and go unfelt (not covered). (Before the reviews of
+  until a level plays; the third in a row is logged at info, the others at debug. A system stop of an engine that was
+  not playing (the routine one, as the app goes into the background) is not counted: the next engine only waits 1 s. A
+  failed start stays failed (the handlers mark only a starting or running engine), and an engine let go is stopped, not
+  only released. While the rumble is on and the window has the focus, an engine is kept ready for the controller that
+  has played a level in the session (or, once it has left the framework's list, the pad that plays now: a reconnect
+  makes a new controller object), so its pulse after a stop or a reconnect does not wait for a start; before anything
+  has played the framework is not asked at all here, and no other pad gets an engine before it rumbles, and a pad's
+  first pulse in the session can be shorter than the start and go unfelt (not covered). (Before the reviews of
   2026-12-16: the engine started on the frame, blocking it; a failed start after a stop refused the controller for the
   session; a stopped engine was not found.) Not seen in game: the first rumble since the change, the handlers firing, a
   failed start.
