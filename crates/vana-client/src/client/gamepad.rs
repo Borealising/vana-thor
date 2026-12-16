@@ -778,10 +778,10 @@ impl Gamepad {
         let on = set.on && set.rumble && (focused || set.background);
         let Some(n) = super::camera::retail_frame(&mut self.rumble_clock, dt, 20.0) else { return };
         if let Some(level) = self.rumble.frame(if on { sum } else { 0 }, n as i32) {
-            // macOS (not retail): with the rumble on and a pad playing, an engine is kept ready once one has been
-            // made, so a short pulse does not wait for the engine's start (gamepad_gc::warm).
+            // macOS (not retail): with the rumble on, the window focused and a pad playing, an engine is kept ready
+            // once one has been made, so a short pulse does not wait for the engine's start (gamepad_gc::warm).
             #[cfg(target_os = "macos")]
-            if on && level == 0 && self.active.is_some() {
+            if on && focused && level == 0 && self.active.is_some() {
                 super::gamepad_gc::warm();
             }
             self.motors(level);

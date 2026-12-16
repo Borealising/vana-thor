@@ -32,21 +32,22 @@ Nothing here is retail's: retail has no macOS client. It is about the device lay
   call returned without an error, and the pad was felt buzzing (the user). Seen in game on the same pad (2026-12-13).
 - The engine starts without the frame waiting (`startWithCompletionHandler:`): until Core Haptics reports it running, a
   level is not applied, and the next call applies it (a held level repeats every fifth tick); the player is made then.
-  Once an engine has been made in the session, one is kept ready for the pad that plays while the rumble is on (at the
-  level-0 repeats), so a short pulse after a stop, a new pad or a refusal does not wait for a start; before the
-  session's first rumble the framework is not asked, so that first pulse can be shorter than the start and go unfelt
-  (not covered). A controller without haptics, or whose engine fails to start (or has not finished starting after 5 s)
-  or fails before it has played, is asked again after 10 s (logged once for that controller); an engine that fails after
-  it has played is let go and made again a second later, as a stopped one is. The engine's `stoppedHandler` and
-  `resetHandler` (called by Core Haptics when the system stops the engine, as for the app going into the background or
-  an audio interruption, or resets its server, after which the players are dead) mark it stale; it is let go, and
-  another is made a second later at a call with a level above 0, a held level too (the system may stop each new engine
-  at once while the app is in the background). A failed start stays failed (the handlers mark only a starting or running
-  engine), an engine made again after a stop keeps the stopped one's standing for that controller only (its failures
-  wait a second, not 10 s, if the old one had played), and an engine let go is stopped, not only released. (Before the
-  reviews of 2026-12-16: the engine started on the frame, blocking it; a failed start after a stop refused the
-  controller for the session; a stopped engine was not found.) Not seen in game: the first rumble since the change, the
-  handlers firing, a failed start.
+  Once an engine has been made in the session, one is kept ready for the pad that plays while the rumble is on and the
+  window has the focus (at the level-0 repeats; not in the background, where the system may stop every engine), so a
+  short pulse after a stop, a new pad or a refusal does not wait for a start; before the session's first rumble the
+  framework is not asked, so that first pulse can be shorter than the start and go unfelt (not covered). A controller
+  without haptics, or whose engine fails to start (or has not finished starting after 5 s) or fails before it has
+  played, is asked again after 10 s (logged once for that controller); an engine that fails after it has played is let
+  go and made again a second later, as a stopped one is. The engine's `stoppedHandler` and `resetHandler` (called by
+  Core Haptics when the system stops the engine, as for the app going into the background or an audio interruption, or
+  resets its server, after which the players are dead) mark it stale; it is let go, and another is made a second later
+  at a call with a level above 0, a held level too (the system may stop each new engine at once while the app is in the
+  background). A failed start stays failed (the handlers mark only a starting or running engine), an engine made again
+  after a stop keeps the stopped one's standing for that controller only (if the old one had played, a failure of the
+  new one gets one more try a second later before the 10 s refusal), and an engine let go is stopped, not only released.
+  (Before the reviews of 2026-12-16: the engine started on the frame, blocking it; a failed start after a stop refused
+  the controller for the session; a stopped engine was not found.) Not seen in game: the first rumble since the change,
+  the handlers firing, a failed start.
 - The rumble holds its level until the next call, as an XInput pad's motors hold what XInputSetState last set
   (retail's FUN_10007ae0 sets them through FUN_10008ed0, the `XInputSetState` that FUN_10008e10 loads): if the
   frames stop (a stall), the pad goes on at that level until they come again. Not checked: what retail's motors

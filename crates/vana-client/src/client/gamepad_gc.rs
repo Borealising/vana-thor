@@ -94,6 +94,8 @@ struct Haptics {
     /// The player has played at a level above 0, or this engine was made again for the same controller after one
     /// that had (REBUILD): a failure then is the engine's (made again REBUILD_WAIT later), not the controller's.
     played: bool,
+    /// This engine's own player has played (not only `played` carried over from the one before).
+    own: bool,
 }
 
 /// GCExtendedGamepad's buttons as padsin's virtual numbers (gamepad::VIRTUAL by position: buttonA is the bottom
@@ -281,7 +283,17 @@ fn open(controller: Obj, played: bool) -> Result<Haptics, String> {
         let alloc: objc2::rc::Allocated<AnyObject> = msg_send![class!(CHHapticPattern), alloc];
         let pattern: Option<Obj> = msg_send![alloc, initWithEvents: &*events, parameters: &*none, error: &mut err];
         let pattern = pattern.ok_or_else(|| error(err))?;
-        Ok(Haptics { controller, engine, state, asked: Instant::now(), pattern, player: None, level: 0, played })
+        Ok(Haptics {
+            controller,
+            engine,
+            state,
+            asked: Instant::now(),
+            pattern,
+            player: None,
+            level: 0,
+            played,
+            own: false,
+        })
     }
 }
 
@@ -381,12 +393,14 @@ pub fn rumble(level: u16) {
             Ok(()) => {
                 s.level = level;
                 s.played |= level != 0;
+                s.own |= level != 0;
             }
             Err(e) => {
                 if s.played {
                     // Most likely stopped by the system before its stoppedHandler marked it: the same wait as STALE.
+                    // The standing goes on only if this engine itself played, so failures in a row end in RETRY.
                     log::debug!("gamepad (GameController) rumble: {e}");
-                    REBUILD.set(Some((s.controller.clone(), now + REBUILD_WAIT, true)));
+                    REBUILD.set(Some((s.controller.clone(), now + REBUILD_WAIT, s.own)));
                 } else {
                     refuse(&s.controller, &e, now);
                 }
@@ -396,10 +410,11 @@ pub fn rumble(level: u16) {
     });
 }
 
-/// The rumble is on and nothing plays (gamepad.rs, at each of `Rumble::frame`'s level-0 calls): once an engine has
-/// been made in this session, one is kept ready for the pad that plays, so that a pulse after a stop (the app back
-/// from the background), a new pad, or a refusal's RETRY does not wait for a start. Before the session's first
-/// rumble the framework is not asked anything here.
+/// The rumble is on, the window has the focus, and nothing plays (gamepad.rs, at each of `Rumble::frame`'s level-0
+/// calls; not in the background, where the system may stop every engine and one would be made each second): once
+/// an engine has been made in this session, one is kept ready for the pad that plays, so that a pulse after a stop
+/// (the app back from the background), a new pad, or a refusal's RETRY does not wait for a start. Before the
+/// session's first rumble the framework is not asked anything here.
 pub fn warm() {
     if !USED.get() {
         return;
@@ -412,7 +427,8 @@ pub fn warm() {
 }
 
 /// Lets go of an engine the system stopped or reset (its controller to be made another REBUILD_WAIT later), or
-/// whose start failed or has not completed within START_LIMIT (its controller refused for RETRY).
+/// whose start failed or has not completed within START_LIMIT (its controller refused for RETRY, or REBUILD_WAIT
+/// for an engine made again after one that had played).
 fn settle(h: &mut Option<Haptics>, now: Instant) {
     let state = h.as_ref().map(|h| match h.state.load(Ordering::Acquire) {
         STARTING if now.duration_since(h.asked) >= START_LIMIT => FAILED,
@@ -431,7 +447,14 @@ fn settle(h: &mut Option<Haptics>, now: Instant) {
                     STARTING => "the engine's start did not complete",
                     _ => "the engine did not start",
                 };
-                refuse(&old.controller, why, now);
+                if old.played {
+                    // Made again for a controller whose engine had played: one more try REBUILD_WAIT later, as
+                    // after a stop, without that standing, so a start that keeps failing is refused next time.
+                    log::debug!("gamepad (GameController) rumble: {why}");
+                    REBUILD.set(Some((old.controller.clone(), now + REBUILD_WAIT, false)));
+                } else {
+                    refuse(&old.controller, why, now);
+                }
             }
         }
         _ => {}
