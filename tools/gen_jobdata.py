@@ -16,9 +16,11 @@ Standard library only. A missing source file drops that section and warns.
 from __future__ import annotations
 
 import argparse
+import io
 import re
 import sys
 import tempfile
+from contextlib import redirect_stderr
 from pathlib import Path
 
 
@@ -477,8 +479,9 @@ def section_blue_yaml(root: Path, spell_path: Path, list_path: Path) -> tuple[li
             lists_for.setdefault(skill, set()).add(list_id)
     species_path = root / "data" / "ecosystems.yaml"
     zone_path = root / "data" / "enums" / "zone.yaml"
-    species = ecosystem_species(species_path.read_text(encoding="utf-8", errors="replace")) if species_path.is_file() else {}
-    zones = yaml_ints(zone_path.read_text(encoding="utf-8", errors="replace")) if zone_path.is_file() else {}
+    # Both files are required on this path. An empty map would skip every spawn and write BLUE with no rows.
+    species = ecosystem_species(species_path.read_text(encoding="utf-8", errors="replace"))
+    zones = yaml_ints(zone_path.read_text(encoding="utf-8", errors="replace"))
     scripts = zone_script_lists(root)
     spans: dict[tuple[int, int, int], tuple[int, int] | None] = {}
     lists_at: dict[tuple[int, int, int], set[int]] = {}
@@ -532,23 +535,39 @@ def section_blue_yaml(root: Path, spell_path: Path, list_path: Path) -> tuple[li
     return lines, sources
 
 
+def blue_sql_paths(root: Path) -> list[Path]:
+    return [root / "sql" / name for name in ("mob_pools.sql", "mob_groups.sql", "mob_spawn_points.sql")]
+
+
 def section_blue(root: Path) -> tuple[list[str], list[str]] | None:
+    """BLUE from the zone mob yaml, or from SQL when that yaml is not complete."""
     spell_path = root / "sql" / "blue_spell_list.sql"
     list_path = root / "sql" / "mob_skill_lists.sql"
     if not need(spell_path, "BLUE") or not need(list_path, "BLUE"):
         return None
     yaml_zones = root / "data" / "zones"
-    if yaml_zones.is_dir() and any(yaml_zones.glob("*/mobs.yaml")):
-        return section_blue_yaml(root, spell_path, list_path)
-    paths = [
-        spell_path,
-        list_path,
-        root / "sql" / "mob_pools.sql",
-        root / "sql" / "mob_groups.sql",
-        root / "sql" / "mob_spawn_points.sql",
-    ]
-    if not all(need(p, "BLUE") for p in paths[2:]):
+    yaml_on = yaml_zones.is_dir() and any(yaml_zones.glob("*/mobs.yaml"))
+    if yaml_on:
+        zone_path = root / "data" / "enums" / "zone.yaml"
+        species_path = root / "data" / "ecosystems.yaml"
+        missing = [path for path in (zone_path, species_path) if not path.is_file()]
+        if not missing:
+            return section_blue_yaml(root, spell_path, list_path)
+        # A missing enum used to become an empty map and a BLUE section with zero rows.
+        if all(path.is_file() for path in blue_sql_paths(root)):
+            for path in missing:
+                print(f"warning: missing {path}, BLUE uses the SQL path", file=sys.stderr)
+            return section_blue_sql(root, spell_path, list_path)
+        for path in missing:
+            print(f"warning: missing {path}, BLUE dropped", file=sys.stderr)
         return None
+    if not all(need(path, "BLUE") for path in blue_sql_paths(root)):
+        return None
+    return section_blue_sql(root, spell_path, list_path)
+
+
+def section_blue_sql(root: Path, spell_path: Path, list_path: Path) -> tuple[list[str], list[str]] | None:
+    paths = [spell_path, list_path, *blue_sql_paths(root)]
     spell_cols, spell_rows = load_rows(paths[0], "blue_spell_list")
     list_cols, list_rows = load_rows(paths[1], "mob_skill_lists")
     pool_cols, pool_rows = load_rows(paths[2], "mob_pools")
@@ -1384,7 +1403,8 @@ def self_check() -> None:
         )
         (sql / "fishing_catch.sql").write_text(
             "CREATE TABLE `fishing_catch` (`zoneid` smallint, `areaid` tinyint, `groupid` smallint) ENGINE=Aria;\n"
-            "INSERT INTO `fishing_catch` VALUES (100,2,4);\n",
+            "INSERT INTO `fishing_catch` VALUES (100,2,4);\n"
+            "INSERT INTO `fishing_catch` VALUES (100,9,4);\n",
             encoding="utf-8",
         )
         (sql / "fishing_area.sql").write_text(
@@ -1413,8 +1433,100 @@ def self_check() -> None:
         )
         fish_lines, _sources = section_fish(root2) or ([], [])
     assert "7001\t100\t2\t12\t0\t8101,8103\t8001\tInvented Pool" in fish_lines
+    # Area 9 has no fishing_area row, so the generator keeps an empty last column.
+    assert "7001\t100\t9\t12\t0\t8101,8103\t8001\t" in fish_lines
     assert any(line.startswith("50001\t100\t2\t0\t2\t") and "8001" in line for line in fish_lines)
+    relic = (
+        "player:getCharVar('RELIC_IN_PROGRESS') == xi.item.INVENTED_BASE and "
+        "npcUtil.tradeHas(trade, { xi.item.INVENTED_BASE }) then\n"
+        "    player:startEvent(1, xi.item.INVENTED_PLUS)\n"
+    )
+    rows = parse_relic_npc(relic, {"INVENTED_BASE": 6101, "INVENTED_PLUS": 6102}, 42, 77)
+    assert rows == [(6101, 6102, 42, 77, "none", 0, "")]
+    assert "\t".join(str(part) for part in rows[0]).endswith("\t")
+    _yaml_gap(False)
+    _yaml_gap(True)
+    _species_gap()
     print("gen_jobdata: ok")
+
+
+def _render_captured(root: Path) -> tuple[str, str]:
+    buf = io.StringIO()
+    with redirect_stderr(buf):
+        text = render(root)
+    return text, buf.getvalue()
+
+
+def _write_blue_sql(root: Path, pools: bool) -> None:
+    sql = root / "sql"
+    sql.mkdir(parents=True, exist_ok=True)
+    (sql / "blue_spell_list.sql").write_text(
+        "CREATE TABLE `blue_spell_list` (`spellid` smallint NOT NULL, `mob_skill_id` smallint NOT NULL) ENGINE=Aria;\n"
+        "INSERT INTO `blue_spell_list` VALUES (9001,4242,1);\n",
+        encoding="utf-8",
+    )
+    (sql / "mob_skill_lists.sql").write_text(
+        "CREATE TABLE `mob_skill_lists` (`skill_list_name` varchar(40), `skill_list_id` smallint NOT NULL, "
+        "`mob_skill_id` smallint NOT NULL) ENGINE=Aria;\n"
+        "INSERT INTO `mob_skill_lists` VALUES ('Invented',7,4242);\n",
+        encoding="utf-8",
+    )
+    if not pools:
+        return
+    (sql / "mob_pools.sql").write_text(
+        "CREATE TABLE `mob_pools` (`poolid` int NOT NULL, `name` varchar(32), `packet_name` varchar(24), "
+        "`speciesid` smallint NOT NULL, `modelid` binary(20) NOT NULL, `mJob` tinyint, `skill_list_id` smallint) ENGINE=Aria;\n"
+        "INSERT INTO `mob_pools` VALUES (50,'Invented_Hare','Invented Hare',12,0x0100,1,7);\n",
+        encoding="utf-8",
+    )
+    (sql / "mob_groups.sql").write_text(
+        "CREATE TABLE `mob_groups` (`groupid` int NOT NULL, `poolid` int NOT NULL, `zoneid` smallint NOT NULL) ENGINE=Aria;\n"
+        "INSERT INTO `mob_groups` VALUES (3,50,100);\n",
+        encoding="utf-8",
+    )
+    # Zone is (mobid >> 12) & 0xFFF. 100 << 12 == 409600.
+    (sql / "mob_spawn_points.sql").write_text(
+        "CREATE TABLE `mob_spawn_points` (`mobid` int NOT NULL, `groupid` int NOT NULL, `minLevel` tinyint, "
+        "`maxLevel` tinyint) ENGINE=Aria;\n"
+        "INSERT INTO `mob_spawn_points` VALUES (409601,3,2,9);\n",
+        encoding="utf-8",
+    )
+
+
+def _yaml_gap(sql_complete: bool) -> None:
+    """Mobs yaml without zone.yaml or ecosystems.yaml must not write an empty BLUE section."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _write_blue_sql(root, sql_complete)
+        zone = root / "data" / "zones" / "invented"
+        zone.mkdir(parents=True)
+        (zone / "mobs.yaml").write_text("mobs: {}\n", encoding="utf-8")
+        text, err = _render_captured(root)
+        assert "zone.yaml" in err, err
+        assert "ecosystems.yaml" in err, err
+        if sql_complete:
+            assert "BLUE uses the SQL path" in err, err
+            assert "9001\t4242\t12\t50\t100\t2\t9\n" in text
+        else:
+            assert "BLUE dropped" in err, err
+            assert "\nBLUE\n" not in text
+
+
+def _species_gap() -> None:
+    """A missing ecosystems file uses SQL when that path is complete, and does not write family 0."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _write_blue_sql(root, True)
+        zone = root / "data" / "zones" / "invented"
+        zone.mkdir(parents=True)
+        (zone / "mobs.yaml").write_text("mobs: {}\n", encoding="utf-8")
+        enums = root / "data" / "enums"
+        enums.mkdir(parents=True)
+        (enums / "zone.yaml").write_text("values:\n  invented: 100\n", encoding="utf-8")
+        text, err = _render_captured(root)
+        assert "ecosystems.yaml" in err and "BLUE uses the SQL path" in err, err
+        assert "missing" in err and "enums/zone.yaml" not in err, err
+        assert "9001\t4242\t12\t50\t100\t2\t9\n" in text
 
 
 def main() -> None:

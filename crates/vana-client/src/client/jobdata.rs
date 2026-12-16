@@ -1,9 +1,10 @@
 //! Blue teachers, the learn rule, fishing spots, attachment modifiers and upgrade steps.
 //!
 //! `tools/gen_jobdata.py` reads a LandSandBoat checkout and writes `job-data.txt`. That file is the
-//! user's own server data, so it is not committed and it is not in the APK. The client reads it the
-//! same way as `gm-data.txt`: data folder first, then Android Download. A missing file is tried again
-//! later. Without it the Pets attachment totals stay off and nothing else on that page changes.
+//! user's own server data, so it is not committed and it is not in the APK. The client looks in the
+//! data folder first, then Android Download. A missing file is tried again later. A file that is
+//! present but refused is not replaced by an older copy in another folder. Without it the Pets
+//! attachment totals stay off and nothing else on that page changes.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -119,14 +120,20 @@ impl Book {
     /// Modifier rows for this attachment at `maneuvers` (0 to 3) of its own element.
     pub fn attachment_mods(&self, item: u32, maneuvers: u8) -> Vec<ModAt> {
         let n = (maneuvers as usize).min(3);
-        self.attach.get(&item).map(Vec::as_slice).unwrap_or(&[]).iter().map(|row| ModAt {
-            id: row.id,
-            name: row.name.clone(),
-            value: row.values[n],
-            optic: row.optic,
-            scale: row.scale,
-            milli: row.milli[n],
-        }).collect()
+        self.attach
+            .get(&item)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .map(|row| ModAt {
+                id: row.id,
+                name: row.name.clone(),
+                value: row.values[n],
+                optic: row.optic,
+                scale: row.scale,
+                milli: row.milli[n],
+            })
+            .collect()
     }
 
     pub fn upgrade_from(&self, item: u32) -> &[Upgrade] {
@@ -217,10 +224,13 @@ pub fn attachment_totals(
     if sums.is_empty() {
         return Vec::new();
     }
-    let parts: Vec<String> = sums.iter().map(|(_, name, v)| {
-        let name = name.to_ascii_uppercase();
-        if *v > 0 { format!("{name} +{v}") } else { format!("{name} {v}") }
-    }).collect();
+    let parts: Vec<String> = sums
+        .iter()
+        .map(|(_, name, v)| {
+            let name = name.to_ascii_uppercase();
+            if *v > 0 { format!("{name} +{v}") } else { format!("{name} {v}") }
+        })
+        .collect();
     let mut lines = vec!["Totals".to_string()];
     let mut cur = String::new();
     for part in parts {
@@ -330,7 +340,8 @@ pub fn parse(text: &str) -> Result<Book, String> {
     let mut caps = [0i32; 100];
     let mut saw_cap = false;
     for raw in text.lines() {
-        let line = raw.trim();
+        // `lines` already dropped the `\n` or `\r\n`. Do not trim: a trailing tab is an empty column.
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -501,73 +512,135 @@ fn data_paths() -> Vec<PathBuf> {
     }
 }
 
-fn read_bounded(path: &Path, max: u64) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > max {
-        return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
-    let mut buf = Vec::new();
-    file.take(max + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > max {
-        return None;
-    }
-    String::from_utf8(buf).ok()
-}
-
 struct Source {
     path: PathBuf,
     modified: SystemTime,
     len: u64,
 }
 
-fn source_of(path: &Path) -> Option<Source> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_BYTES {
-        return None;
-    }
-    Some(Source {
-        path: path.to_path_buf(),
-        modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-        len: meta.len(),
-    })
-}
-
 fn same_source(a: &Source, b: &Source) -> bool {
     a.path == b.path && a.modified == b.modified && a.len == b.len
 }
 
-fn load_first(paths: &[PathBuf]) -> Option<(Source, Book)> {
+enum Class {
+    /// No candidate file. A later path may still be tried.
+    Missing,
+    /// A regular file at or under the cap. The bytes have not been read.
+    Ready(Source),
+    /// The first file that exists was refused. Do not try a later path.
+    Refuse(String),
+}
+
+/// Stat only. A missing path is skipped. The first file that is too big, or whose metadata cannot
+/// be read, stops the search.
+fn classify(paths: &[PathBuf]) -> Class {
     for path in paths {
-        let Some(source) = source_of(path) else { continue };
-        let Some(text) = read_bounded(path, MAX_BYTES) else { continue };
-        if let Ok(book) = parse(&text) {
-            return Some((source, book));
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Class::Refuse(format!("refused {}: could not stat ({e})", path.display())),
+        };
+        if !meta.is_file() {
+            continue;
         }
+        if meta.len() > MAX_BYTES {
+            return Class::Refuse(format!("refused {}: too big", path.display()));
+        }
+        return Class::Ready(Source {
+            path: path.clone(),
+            modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            len: meta.len(),
+        });
     }
-    None
+    Class::Missing
+}
+
+fn read_text(path: &Path) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("could not read ({e})"))?;
+    let mut buf = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut buf).map_err(|e| format!("could not read ({e})"))?;
+    if buf.len() as u64 > MAX_BYTES {
+        return Err("too big".into());
+    }
+    String::from_utf8(buf).map_err(|_| "not UTF-8".into())
+}
+
+fn read_parse(source: &Source) -> Result<Book, String> {
+    match read_text(&source.path) {
+        Ok(text) => parse(&text).map_err(|why| format!("refused {}: {why}", source.path.display())),
+        Err(why) => Err(format!("refused {}: {why}", source.path.display())),
+    }
 }
 
 struct Cache {
-    checked: Instant,
+    /// None means a check is due. Do not compute `now - RECHECK`: subtracting a Duration from an
+    /// Instant panics when the clock cannot go back that far.
+    checked: Option<Instant>,
     source: Option<Source>,
     book: Option<Arc<Book>>,
+    /// The refusal already logged, so the same bad file does not warn on every minute.
+    noted: Option<String>,
 }
 
-fn refresh(cache: &mut Cache, now: Instant, paths: &[PathBuf]) -> Option<Arc<Book>> {
-    if now.saturating_duration_since(cache.checked) < RECHECK {
-        return cache.book.clone();
+impl Cache {
+    fn due() -> Self {
+        Self { checked: None, source: None, book: None, noted: None }
     }
-    cache.checked = now;
-    match load_first(paths) {
-        Some((source, _)) if cache.source.as_ref().is_some_and(|prev| same_source(prev, &source)) => cache.book.clone(),
-        Some((source, book)) => {
+}
+
+fn warn_once(cache: &mut Cache, why: &str) {
+    if cache.noted.as_deref() == Some(why) {
+        return;
+    }
+    log::warn!("job-data: {why}");
+    cache.noted = Some(why.to_string());
+}
+
+enum Decision {
+    Stay(Option<Arc<Book>>),
+    Load(Source),
+}
+
+fn decide(cache: &mut Cache, paths: &[PathBuf]) -> Decision {
+    match classify(paths) {
+        Class::Ready(source) if cache.source.as_ref().is_some_and(|prev| same_source(prev, &source)) => {
+            Decision::Stay(cache.book.clone())
+        }
+        Class::Ready(source) => Decision::Load(source),
+        Class::Missing => {
+            cache.source = None;
+            cache.book = None;
+            cache.noted = None;
+            Decision::Stay(None)
+        }
+        Class::Refuse(why) => {
+            warn_once(cache, &why);
+            cache.source = None;
+            cache.book = None;
+            Decision::Stay(None)
+        }
+    }
+}
+
+fn open_if_due(cache: &mut Cache, now: Instant, paths: &[PathBuf]) -> Decision {
+    if cache.checked.is_some_and(|t| now.saturating_duration_since(t) < RECHECK) {
+        return Decision::Stay(cache.book.clone());
+    }
+    cache.checked = Some(now);
+    decide(cache, paths)
+}
+
+fn store(cache: &mut Cache, source: Source, parsed: Result<Book, String>) -> Option<Arc<Book>> {
+    match parsed {
+        Ok(book) => {
             let book = Arc::new(book);
             cache.source = Some(source);
             cache.book = Some(book.clone());
+            cache.noted = None;
             Some(book)
         }
-        None => {
+        Err(why) => {
+            warn_once(cache, &why);
             cache.source = None;
             cache.book = None;
             None
@@ -575,23 +648,46 @@ fn refresh(cache: &mut Cache, now: Instant, paths: &[PathBuf]) -> Option<Arc<Boo
     }
 }
 
-static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
-
-/// The file from the first place that has one. Looked up again at most once a minute, and re-read
-/// when that file's modified time or size changed.
-pub fn book() -> Option<Arc<Book>> {
-    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    if guard.is_none() {
-        let mut cache = Cache { checked: now - RECHECK, source: None, book: None };
-        let book = refresh(&mut cache, now, &data_paths());
-        *guard = Some(cache);
-        return book;
-    }
-    refresh(guard.as_mut().unwrap(), now, &data_paths())
+#[cfg(test)]
+thread_local! {
+    static LOCK_FREE_BEFORE_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Modified time and size of the file [`book`] last loaded. A new file changes the Pets tab hash.
+fn load_cached(slot: &Mutex<Option<Cache>>, now: Instant, paths: &[PathBuf]) -> Option<Arc<Book>> {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(Cache::due());
+    }
+    match open_if_due(guard.as_mut().unwrap(), now, paths) {
+        Decision::Stay(book) => book,
+        Decision::Load(source) => {
+            drop(guard);
+            // The frame thread parses here, after the cache lock is released, and only when the stat changed.
+            #[cfg(test)]
+            {
+                let free = slot.try_lock().is_ok();
+                LOCK_FREE_BEFORE_READ.with(|c| c.set(free));
+            }
+            let parsed = read_parse(&source);
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            store(guard.as_mut().unwrap(), source, parsed)
+        }
+    }
+}
+
+static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+
+/// The file from the first place that has one.
+///
+/// The companion frame calls this, through [`stamp`], on the Pets and Blue tabs. Until a minute
+/// has passed it returns the book it already holds. Once a minute it stats the file (modified
+/// time and size) and reads it only when that stat changed. The cache lock is not held across
+/// the read or the parse. A file that is present but refused leaves the book absent.
+pub fn book() -> Option<Arc<Book>> {
+    load_cached(&CACHE, Instant::now(), &data_paths())
+}
+
+/// Modified time and size of the file [`book`] last loaded. A new file changes the Pets and Blue tab hash.
 pub fn stamp() -> u64 {
     let _ = book();
     let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -704,5 +800,205 @@ not a row and not counted
         let quiet = attachment_totals(&book, &[1], &[], false, 0, 0);
         // At zero maneuvers the fire row is still 3, and a boost of 0 leaves it there.
         assert!(quiet.iter().any(|l| l.contains("ATTP +3")));
+    }
+
+    #[test]
+    fn an_empty_last_column_round_trips() {
+        // The generator writes a trailing tab when a fishing area has no name, and when an
+        // upgrade has no trade items. `trim` used to eat that tab and drop the row.
+        let text = "\
+V1\r
+FISH\r
+7001\t100\t3\t10\t0\t8101\t8201\t\r
+UPGRADE\r
+6101\t6102\t42\t77\tnone\t0\t\r
+";
+        let book = parse(text).unwrap();
+        assert_eq!(book.skipped(), 0);
+        let fish = &book.fish(7001)[0];
+        assert_eq!(fish.area_name, "");
+        assert_eq!(fish.zone, 100);
+        assert_eq!(fish.rods, vec![8101]);
+        assert_eq!(fish.baits, vec![8201]);
+        let up = &book.upgrade_from(6101)[0];
+        assert!(up.items.is_empty());
+        assert_eq!(up.currency, "none");
+        assert_eq!(up.amount, 0);
+        assert_eq!(up.to, 6102);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jobdata-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn noted(slot: &Mutex<Option<Cache>>) -> Option<String> {
+        slot.lock().unwrap().as_ref().and_then(|c| c.noted.clone())
+    }
+
+    /// The earliest Instant this std can name. Subtracting the recheck from it panics.
+    /// A clock anchored at boot has that floor in the first minute after power-on.
+    fn clock_just_started() -> Instant {
+        let now = Instant::now();
+        let mut lo = Duration::ZERO;
+        let mut hi = Duration::MAX;
+        while hi.saturating_sub(lo) > Duration::from_millis(1) {
+            let Some(mid) = lo.checked_add(hi.saturating_sub(lo) / 2) else { break };
+            if mid == lo || mid == hi {
+                break;
+            }
+            if now.checked_sub(mid).is_some() {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        now.checked_sub(lo).expect("the low end still subtracts from now")
+    }
+
+    const ONE: &str = "V1\nBLUE\n9001\t1\t2\t3\t4\t5\t6\n";
+    const TWO: &str = "V1\nBLUE\n9002\t1\t2\t3\t4\t5\t6\n";
+
+    #[test]
+    fn a_clock_that_just_started_still_loads() {
+        let origin = clock_just_started();
+        assert!(origin.checked_sub(RECHECK).is_none(), "subtracting the recheck would panic");
+        let dir = scratch("origin");
+        let path = dir.join("job-data.txt");
+        std::fs::write(&path, ONE).unwrap();
+        let slot = Mutex::new(None);
+        let book = load_cached(&slot, origin, &[path]).unwrap();
+        assert_eq!(book.blue_teachers(9001).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_minute_later_an_unchanged_file_is_not_read_again() {
+        let dir = scratch("stat");
+        let path = dir.join("job-data.txt");
+        std::fs::write(&path, ONE).unwrap();
+        let slot = Mutex::new(None);
+        let now = Instant::now();
+        assert!(load_cached(&slot, now, &[path.clone()]).is_some());
+        let modified = slot.lock().unwrap().as_ref().unwrap().source.as_ref().unwrap().modified;
+        // Same length, same modified time, bytes that would be refused if they were parsed.
+        let mut smashed = vec![b'x'; ONE.len()];
+        smashed[..2].copy_from_slice(b"V2");
+        let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut file, &smashed).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        let still = load_cached(&slot, now + RECHECK, &[path.clone()]).unwrap();
+        assert_eq!(still.blue_teachers(9001).len(), 1, "an unchanged stat must not open the file");
+        std::fs::write(&path, format!("{ONE}{TWO}")).unwrap();
+        let later = load_cached(&slot, now + RECHECK + RECHECK, &[path]).unwrap();
+        assert_eq!(later.blue_teachers(9002).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_mtime_with_the_same_size_is_read() {
+        assert_eq!(ONE.len(), TWO.len());
+        let dir = scratch("mtime");
+        let path = dir.join("job-data.txt");
+        std::fs::write(&path, ONE).unwrap();
+        let slot = Mutex::new(None);
+        let now = Instant::now();
+        assert_eq!(load_cached(&slot, now, &[path.clone()]).unwrap().blue_teachers(9001).len(), 1);
+        let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut file, TWO.as_bytes()).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
+        drop(file);
+        let book = load_cached(&slot, now + RECHECK, &[path]).unwrap();
+        assert!(book.blue_teachers(9001).is_empty());
+        assert_eq!(book.blue_teachers(9002).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inside_the_minute_a_replacement_waits_and_a_new_file_shows_up_later() {
+        let dir = scratch("wait");
+        let path = dir.join("job-data.txt");
+        let slot = Mutex::new(None);
+        let now = Instant::now();
+        assert!(load_cached(&slot, now, &[path.clone()]).is_none());
+        std::fs::write(&path, ONE).unwrap();
+        assert!(load_cached(&slot, now + Duration::from_secs(30), &[path.clone()]).is_none());
+        let book = load_cached(&slot, now + RECHECK, &[path.clone()]).unwrap();
+        assert_eq!(book.blue_teachers(9001).len(), 1);
+        std::fs::write(&path, TWO).unwrap();
+        let held = load_cached(&slot, now + RECHECK + Duration::from_secs(30), &[path.clone()]).unwrap();
+        assert_eq!(held.blue_teachers(9001).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_file_does_not_fall_through() {
+        let dir = scratch("refuse");
+        let bad = dir.join("first.txt");
+        let good = dir.join("second.txt");
+        std::fs::write(&good, ONE).unwrap();
+        let now = Instant::now();
+
+        std::fs::write(&bad, "V2\n").unwrap();
+        let slot = Mutex::new(None);
+        assert!(load_cached(&slot, now, &[bad.clone(), good.clone()]).is_none());
+        let why = noted(&slot).unwrap();
+        assert!(why.contains("expected V1"), "{why}");
+        assert!(why.contains("first.txt"), "{why}");
+        let again = noted(&slot);
+        assert!(load_cached(&slot, now + RECHECK, &[bad.clone(), good.clone()]).is_none());
+        assert_eq!(noted(&slot), again, "the same refusal is one log line");
+
+        let missing = dir.join("absent.txt");
+        let slot = Mutex::new(None);
+        let book = load_cached(&slot, now, &[missing, good.clone()]).unwrap();
+        assert_eq!(book.blue_teachers(9001).len(), 1);
+
+        let big = dir.join("big.txt");
+        std::fs::File::create(&big).unwrap().set_len(MAX_BYTES + 1).unwrap();
+        let slot = Mutex::new(None);
+        assert!(load_cached(&slot, now, &[big, good.clone()]).is_none());
+        let why = noted(&slot).unwrap();
+        assert!(why.contains("too big"), "{why}");
+
+        std::fs::write(&bad, [0xff, 0xfe, b'\n']).unwrap();
+        let slot = Mutex::new(None);
+        assert!(load_cached(&slot, now, &[bad, good]).is_none());
+        let why = noted(&slot).unwrap();
+        assert!(why.contains("not UTF-8"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_is_refused() {
+        let dir = scratch("unread");
+        let bad = dir.join("first.txt");
+        let good = dir.join("second.txt");
+        std::fs::write(&bad, "V1\n").unwrap();
+        std::fs::write(&good, ONE).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let slot = Mutex::new(None);
+        assert!(load_cached(&slot, Instant::now(), &[bad.clone(), good]).is_none());
+        let why = noted(&slot).unwrap();
+        assert!(why.contains("could not read"), "{why}");
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cache_lock_is_free_before_the_file_is_read() {
+        let dir = scratch("lock");
+        let path = dir.join("job-data.txt");
+        std::fs::write(&path, ONE).unwrap();
+        let slot = Mutex::new(None);
+        LOCK_FREE_BEFORE_READ.with(|c| c.set(false));
+        assert!(load_cached(&slot, Instant::now(), &[path]).is_some());
+        assert!(LOCK_FREE_BEFORE_READ.with(|c| c.get()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
