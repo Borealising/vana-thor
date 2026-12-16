@@ -18,7 +18,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_foundation::NSString;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -52,6 +52,8 @@ thread_local! {
     static LOSSES: RefCell<Option<Loss>> = const { RefCell::new(None) };
     /// The controller that has played a level in this session: the one `warm` keeps an engine ready for.
     static PLAYED: RefCell<Option<Obj>> = const { RefCell::new(None) };
+    /// The window had the focus at the last frame (`focus`).
+    static FOCUSED: Cell<bool> = const { Cell::new(true) };
 }
 
 /// A start whose completion has not come by then is taken for a failed one (the controller gone mid-start, the
@@ -429,9 +431,11 @@ pub fn warm() {
                 return true;
             }
             // The controller that played is gone from the framework's list (a reconnect makes a new GCController):
-            // the pad that plays now takes its place.
+            // the pad that plays now takes its place if it bears the same name, so that another pad that has not
+            // rumbled is not given an engine (two pads of one model are not told apart: the MODLOG's two pads).
             if !list.iter().any(|(c, _)| same(played, c))
                 && let Some(c) = &pad
+                && name(played) == name(c)
             {
                 *p = Some(c.clone());
                 return true;
@@ -501,6 +505,15 @@ pub fn shutdown() {
     HAPTICS.take();
     LOSSES.take();
     PLAYED.take();
+}
+
+/// The window's focus at each frame (gamepad.rs, macOS): when it comes back, the losses in a row are forgotten, so
+/// the engines the system stopped in the background (gamepad_background on) do not make the rumble wait once the
+/// player is back. No framework call.
+pub fn focus(focused: bool) {
+    if !FOCUSED.replace(focused) && focused {
+        LOSSES.take();
+    }
 }
 
 fn same(a: &AnyObject, b: &AnyObject) -> bool {

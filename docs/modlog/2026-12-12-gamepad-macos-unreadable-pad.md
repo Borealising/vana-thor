@@ -38,15 +38,17 @@ Nothing here is retail's: retail has no macOS client. It is about the device lay
   at all. The next engine for that controller waits 1 s after the first loss, doubled for each loss in a row up to 60 s,
   until a level plays; the third in a row is logged at info, the others at debug. A system stop of an engine no level
   was asked of (the routine one, as the app goes into the background with nothing rumbling) is not counted: the next
-  engine only waits 1 s. A failed start stays failed (the handlers mark only a starting or running engine), and an
-  engine let go is stopped, not only released. While the rumble is on and the window has the focus, an engine is kept
-  ready for the controller that has played a level in the session (or, once it has left the framework's list, the pad
-  that plays now: a reconnect makes a new controller object), so its pulse after a stop or a reconnect does not wait for
-  a start; before anything has played the framework is not asked at all here, and no other pad gets an engine before it
-  rumbles, and a pad's first pulse in the session can be shorter than the start and go unfelt (not covered). (Before the
-  reviews of 2026-12-16: the engine started on the frame, blocking it; a failed start after a stop refused the
-  controller for the session; a stopped engine was not found.) Not seen in game: the first rumble since the change, the
-  handlers firing, a failed start.
+  engine only waits 1 s. The losses in a row are forgotten when the window gets the focus back, so engines the system
+  stopped in the background (gamepad_background on) do not make the rumble wait once the player is back. A failed start
+  stays failed (the handlers mark only a starting or running engine), and an engine let go is stopped, not only
+  released. While the rumble is on and the window has the focus, an engine is kept ready for the controller that has
+  played a level in the session (or, once it has left the framework's list, the pad that plays now if it bears the same
+  name: a reconnect makes a new controller object), so its pulse after a stop or a reconnect does not wait for a start;
+  before anything has played the framework is not asked at all here, and no other pad gets an engine before it rumbles,
+  and a pad's first pulse in the session can be shorter than the start and go unfelt (not covered). (Before the reviews
+  of 2026-12-16: the engine started on the frame, blocking it; a failed start after a stop refused the controller for
+  the session; a stopped engine was not found.) Not seen in game: the first rumble since the change, the handlers
+  firing, a failed start.
 - The rumble holds its level until the next call, as an XInput pad's motors hold what XInputSetState last set
   (retail's FUN_10007ae0 sets them through FUN_10008ed0, the `XInputSetState` that FUN_10008e10 loads): if the
   frames stop (a stall), the pad goes on at that level until they come again. Not checked: what retail's motors

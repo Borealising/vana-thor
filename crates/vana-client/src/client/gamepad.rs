@@ -776,6 +776,9 @@ impl Gamepad {
     pub fn rumble(&mut self, cfg: &Config, focused: bool, sum: i32, dt: f32) {
         let set = settings(cfg, self.retail.as_ref());
         let on = set.on && set.rumble && (focused || set.background);
+        // macOS (not retail): the losses of rumble engines in the background are forgotten on the focus's return.
+        #[cfg(target_os = "macos")]
+        super::gamepad_gc::focus(focused);
         let Some(n) = super::camera::retail_frame(&mut self.rumble_clock, dt, 20.0) else { return };
         if let Some(level) = self.rumble.frame(if on { sum } else { 0 }, n as i32) {
             // macOS (not retail): with the rumble on, the window focused and a pad playing, an engine is kept ready
