@@ -947,7 +947,7 @@ impl Gamepad {
             // framework's plays (the last one used). With none of its own, gilrs's still stands in, as before.
             #[cfg(target_os = "macos")]
             if self.active.and_then(|id| g.connected_gamepad(id)).is_some_and(|p| mute(&p))
-                && let Some(p) = super::gamepad_gc::state(set.background)
+                && let Some(p) = super::gamepad_gc::state()
             {
                 return Some(p);
             }
@@ -1286,9 +1286,10 @@ mod tests {
     }
 
     /// A connected pad takes the effect: the chat call's level for 0.4 s, then off (run by hand: it needs a pad that
-    /// rumbles, and buzzes it).
+    /// rumbles, and buzzes it). Not on macOS, where `motors` gives the level to gamepad_gc and gilrs makes no effect.
     #[test]
     #[ignore]
+    #[cfg(not(target_os = "macos"))]
     fn rumble_reaches_a_pad() {
         let g = Gilrs::new().unwrap();
         let active = g.gamepads().map(|(id, _)| id).next();

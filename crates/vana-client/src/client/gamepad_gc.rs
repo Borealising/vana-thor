@@ -18,11 +18,12 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_foundation::NSString;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 #[link(name = "GameController", kind = "framework")]
 unsafe extern "C" {
-    /// Every actuator the controller has (macOS 11).
+    /// The controller's default actuators: the handles on most controllers, per the framework's header (macOS 11).
     static GCHapticsLocalityDefault: &'static NSString;
     /// The duration of a haptic event that plays until its player stops (macOS 11).
     static GCHapticDurationInfinite: f32;
@@ -42,9 +43,14 @@ thread_local! {
     static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The rumble's engine and player, once a pad has rumbled.
     static HAPTICS: RefCell<Option<Haptics>> = const { RefCell::new(None) };
-    /// The controller (its address) that has no haptics or whose engine failed, so it is asked and logged once.
-    static REFUSED: Cell<usize> = const { Cell::new(0) };
+    /// The controller that has no haptics, or whose engine failed before it ever played, and when it may be asked
+    /// again.
+    static REFUSED: RefCell<Option<(Obj, Instant)>> = const { RefCell::new(None) };
 }
+
+/// How long a refused controller is left alone before its haptics are asked for again (a pad just connected may
+/// not have its haptics yet; an engine can be stopped by the system).
+const RETRY: Duration = Duration::from_secs(10);
 
 /// A controller's haptic engine (a CHHapticEngine) and the player of the one endless event on it, with the level
 /// the player plays at (0: stopped).
@@ -54,6 +60,9 @@ struct Haptics {
     _engine: Obj,
     player: Obj,
     level: u16,
+    /// The player has played at a level above 0: a failure after that is the engine's (made again at the next
+    /// level), not the controller's.
+    played: bool,
 }
 
 /// GCExtendedGamepad's buttons as padsin's virtual numbers (gamepad::VIRTUAL by position: buttonA is the bottom
@@ -121,15 +130,17 @@ fn controllers() -> Vec<(Obj, Obj)> {
     v
 }
 
-/// The pad that plays, as gamepad.rs reads one; none with no controller connected. `background`: the pads are
-/// read while another program has the focus too (config gamepad_background); the framework's default is not to.
-pub fn state(background: bool) -> Option<Pad> {
+/// The pad that plays, as gamepad.rs reads one; none with no controller connected. The framework keeps the pads'
+/// state current while another program has the focus too, as gilrs does: `poll` decides whether a pad in the
+/// background plays (config gamepad_background). With the framework's default (not monitored in the background) a
+/// stick or button released in the background would read as still held on coming back.
+pub fn state() -> Option<Pad> {
     let sel = objc2::sel!(setShouldMonitorBackgroundEvents:);
     // SAFETY: a BOOL class property of GCController (macOS 11.3); older systems do not have it and are not asked.
     unsafe {
         let has: bool = msg_send![class!(GCController), respondsToSelector: sel];
         if has {
-            let _: () = msg_send![class!(GCController), setShouldMonitorBackgroundEvents: background];
+            let _: () = msg_send![class!(GCController), setShouldMonitorBackgroundEvents: true];
         }
     }
     let pads = controllers();
@@ -248,8 +259,9 @@ impl Haptics {
 
 /// Both motors at `level` (XInputSetState's scale, 0 off), on the framework's pad that plays (`controllers`: the
 /// one last used). With two pads connected that can be another than gilrs's chosen one (padguid): a GCController
-/// shows no USB ids, so the two lists cannot be paired. A controller without haptics is logged once and left alone;
-/// an engine that fails later (the system stops one when its controller goes) is made again at the next level.
+/// shows no USB ids, so the two lists cannot be paired. A controller without haptics, or whose engine fails before
+/// it has played, is left alone for RETRY (logged once a controller); an engine that fails after it has played (the
+/// system stops one when its controller goes) is made again at the next level.
 pub fn rumble(level: u16) {
     HAPTICS.with_borrow_mut(|h| {
         if level == h.as_ref().map_or(0, |h| h.level) {
@@ -262,37 +274,51 @@ pub fn rumble(level: u16) {
                 *h = None;
             }
             let Some(c) = pad else { return };
-            let id = &*c as *const AnyObject as usize;
             if h.is_none() {
-                if REFUSED.get() == id {
+                let now = Instant::now();
+                if REFUSED.with_borrow(|r| r.as_ref().is_some_and(|(r, until)| same(r, &c) && now < *until)) {
                     return;
                 }
                 match open(&c) {
                     Ok((engine, player)) => {
                         log::info!("gamepad (GameController) rumble: {}", name(&c));
-                        *h = Some(Haptics { controller: c, _engine: engine, player, level: 0 });
+                        *h = Some(Haptics { controller: c, _engine: engine, player, level: 0, played: false });
                     }
-                    Err(e) => {
-                        log::info!("gamepad (GameController) {}: no rumble ({e})", name(&c));
-                        REFUSED.set(id);
-                        return;
-                    }
+                    Err(e) => return refuse(&c, &e, now),
                 }
             }
         }
         let Some(s) = h else { return };
         match s.set(level) {
-            Ok(()) => s.level = level,
+            Ok(()) => {
+                s.level = level;
+                s.played |= level != 0;
+            }
             Err(e) => {
-                // An engine that cannot even start its player is not tried again; one that played is.
-                if s.level == 0 {
-                    log::info!("gamepad (GameController) {}: no rumble ({e})", name(&s.controller));
-                    REFUSED.set(&*s.controller as *const AnyObject as usize);
-                } else {
+                if s.played {
                     log::debug!("gamepad (GameController) rumble: {e}");
+                } else {
+                    refuse(&s.controller, &e, Instant::now());
                 }
                 *h = None;
             }
         }
+    });
+}
+
+fn same(a: &AnyObject, b: &AnyObject) -> bool {
+    std::ptr::eq(a, b)
+}
+
+/// `c` gave no rumble: left alone for RETRY, logged the first time for this controller. The controller is held,
+/// so another cannot take its address while it is refused.
+fn refuse(c: &Obj, e: &str, now: Instant) {
+    REFUSED.with_borrow_mut(|r| {
+        if r.as_ref().is_some_and(|(r, _)| same(r, c)) {
+            log::debug!("gamepad (GameController) {}: no rumble ({e})", name(c));
+        } else {
+            log::info!("gamepad (GameController) {}: no rumble ({e}); asked again every {}s", name(c), RETRY.as_secs());
+        }
+        *r = Some((c.clone(), now + RETRY));
     });
 }

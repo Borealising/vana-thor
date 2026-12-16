@@ -13,7 +13,10 @@ Nothing here is retail's: retail has no macOS client. It is about the device lay
   only and none with an input element on a standard usage page. Only then is Apple's GameController framework
   asked for its pads (`client/gamepad_gc.rs`, the `extendedGamepad` profile of `GCController.current`), and its
   pad plays only while gilrs's chosen pad is mute. A pad gilrs reads, or an idle one, is read through gilrs as
-  before (its rumble goes through the framework, below). `gamepad_background` sets the framework's `shouldMonitorBackgroundEvents`.
+  before (its rumble goes through the framework, below). The framework's `shouldMonitorBackgroundEvents` is
+  always on, so its pad's state stays current in the background as gilrs's does, and `poll` applies
+  `gamepad_background` to both. (With it off while `gamepad_background` was off, a stick released in the
+  background could read as held on coming back: found in review, 2026-12-16; not seen in game.)
 - Checked on the same pad: the listener called it mute after its second window, and the framework listed it with
   the extended profile. Seen in game on that pad (DualSense Edge, Bluetooth, macOS 27): play through the fallback
   in a 42-minute session, the fallback taking the pad again after a reconnect (2026-12-12), and buttons assigned
@@ -21,13 +24,20 @@ Nothing here is retail's: retail has no macOS client. It is about the device lay
 - The rumble on macOS (ours, 2026-12-13): gilrs's macOS backend has no force feedback (its `set_ff_state` is
   empty, and the client logged "force feedback is not supported by device"), so no pad rumbled there, read by
   gilrs or not. `gamepad_gc::rumble` now takes the motors' level for every pad on macOS: the controller's own
-  Core Haptics engine (`GCController.haptics`, all actuators), one continuous event of `GCHapticDurationInfinite`
-  started and stopped with the level, its intensity (the dynamic intensity control) level / 0xffff. The level
+  Core Haptics engine (`GCController.haptics`, its default locality: the handles on most controllers), one
+  continuous event of `GCHapticDurationInfinite` started and stopped with the level, its intensity (the dynamic
+  intensity control) level / 0xffff. The level
   itself is still `Rumble::frame`'s (FUN_10007ae0, unchanged). Checked on the DualSense Edge on Bluetooth outside
   the client: the engine opened, every start, level and stop call returned without an error, and the pad was felt
   buzzing (the user). Seen in game on the same pad (2026-12-13).
+- A controller without haptics, or whose engine fails before it has played, is asked again after 10 s (logged
+  once for that controller); an engine that fails after it has played is made again at the next level. (Before
+  the review of 2026-12-16 a failed start after a stop refused the controller for the session.) Not seen in game:
+  the DualSense's engine has not failed.
 - Not covered: two pads at once. The rumble goes to the framework's pad that plays (the one last used), which can
   be another than gilrs's chosen one (padguid); a GCController shows no USB ids to pair the two by. The mute test
   is keyed by USB ids, so a second pad of the same model counts as mute while one of them is. Not checked: whether
-  the framework's first rumble puts a DualSense that gilrs reads into its extended mode; if it does, the listener
-  calls it mute and the fallback reads it from then on. Only the DualSense Edge was tried.
+  the framework's first rumble puts a DualSense that gilrs reads into its extended mode; if it does, the pad reads
+  nothing until the listener's next one-second window closes with no readable report (one to two seconds), and
+  the fallback reads it from then on. The pad seen in that mode was in it before the client used the framework
+  (2026-12-12, before the rumble commit). Only the DualSense Edge was tried.

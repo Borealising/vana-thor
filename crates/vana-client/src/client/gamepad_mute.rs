@@ -110,7 +110,8 @@ pub fn watch() {
 }
 
 /// A pad with these USB ids sends only reports gilrs cannot read. Keyed by the ids alone (gilrs-core 0.6's macOS pad
-/// shows its ids and a UUID made from them and the version, not its HID device or location), so a second pad of the same model counts as mute while one of them is.
+/// shows its ids and a UUID made from them and the version, not its HID device or location), so a second pad of the
+/// same model counts as mute while one of them is.
 pub fn mute(vendor: u16, product: u16) -> bool {
     let devices = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
     devices.as_ref().is_some_and(|d| d.values().any(|d| d.ids == (vendor, product) && d.count.mute))
