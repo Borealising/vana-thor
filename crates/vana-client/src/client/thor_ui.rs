@@ -993,8 +993,27 @@ pub struct Model {
     pet_sent: Vec<String>,
     /// Config `thor_pets_tab` and SMN, BST or PUP on main or sub.
     pets_on: bool,
-    /// Blue Magic is registered. The page is not drawn yet, so this stays false.
+    /// Config `thor_blue_tab` and Blue Mage on main or sub.
     blue_on: bool,
+    /// "Teaches:" on the target card. Config `thor_blue_notice`.
+    pub(super) blue_notice: bool,
+    /// 0 all, 1 missing, 2 set, 3 seen teacher.
+    blue_chip: u8,
+    blue_chip_tapped: bool,
+    /// 0 is every family.
+    blue_family: u8,
+    blue_family_tapped: bool,
+    /// The spell whose card is open.
+    blue_card: Option<u16>,
+    blue_scroll: f32,
+    blue_max: f32,
+    /// Spell ids in the order the rows were painted.
+    blue_ids: Vec<u16>,
+    /// Families the picker cycles, not including 0.
+    blue_fams: Vec<u8>,
+    blue_row_n: usize,
+    /// Lines in the open spell card. Sizes the plate the same way focus does.
+    blue_lines: usize,
     /// Fishing is registered. The page is not drawn yet, so this stays false.
     fishing_on: bool,
     /// Config `thor_pets_tap`. On by default. Off, a row is view only.
@@ -1567,6 +1586,18 @@ impl Model {
             edge_hold: false,
             pets_on: false,
             blue_on: false,
+            blue_notice: true,
+            blue_chip: 0,
+            blue_chip_tapped: false,
+            blue_family: 0,
+            blue_family_tapped: false,
+            blue_card: None,
+            blue_scroll: 0.0,
+            blue_max: 0.0,
+            blue_ids: Vec::new(),
+            blue_fams: Vec::new(),
+            blue_row_n: 0,
+            blue_lines: 1,
             fishing_on: false,
             pets_tap: true,
             pets_chip: 0,
@@ -1682,6 +1713,10 @@ impl Model {
         h = fold(h, self.gm_tab as u64);
         h = fold(h, self.pets_on as u64);
         h = fold(h, self.pets_chip as u64);
+        h = fold(h, self.blue_chip as u64);
+        h = fold(h, self.blue_family as u64);
+        h = fold(h, self.blue_card.unwrap_or(0) as u64);
+        h = fold(h, self.blue_scroll as u32 as u64);
         h = fold(h, self.ime_tell_to.as_ref().map_or(0, |n| n.len() + 1) as u64);
         // Covered is its own bit. `target_bits` stays on the mob, so opening the chat line still repaints.
         h = fold(h, u64::from(self.target_show && !self.target_hide));
@@ -1995,6 +2030,7 @@ impl Model {
         self.persist_guide(cfg);
         self.persist_time_group(cfg);
         self.persist_pets_chip(cfg);
+        self.persist_blue_chip(cfg);
         self.persist_warp_group(cfg);
         self.note_cross(cfg, w.as_deref_mut(), now);
         self.take_cross(cfg, w.as_deref_mut());
@@ -2018,6 +2054,23 @@ impl Model {
         }
         if let Err(e) = cfg.save() {
             log::warn!("thor: saving the pets chip: {e:#}");
+        }
+    }
+
+    /// Writes the Blue Magic chip and family. Tests skip the file so they cannot replace the player's config.
+    fn persist_blue_chip(&mut self, cfg: &mut crate::config::Config) {
+        let chip = std::mem::take(&mut self.blue_chip_tapped);
+        let family = std::mem::take(&mut self.blue_family_tapped);
+        if !chip && !family {
+            return;
+        }
+        cfg.thor_blue_chip = self.blue_chip;
+        cfg.thor_blue_family = self.blue_family;
+        if cfg!(test) {
+            return;
+        }
+        if let Err(e) = cfg.save() {
+            log::warn!("thor: saving the blue magic chip: {e:#}");
         }
     }
 
@@ -3269,6 +3322,8 @@ impl Model {
         }
         if self.beast_card.is_some() && self.tab == super::thor_logic::BESTIARY_TAB {
             self.beast_scroll = (self.beast_scroll - dy).clamp(0.0, self.beast_max);
+        } else if self.blue_card.is_some() && self.tab == super::thor_logic::BLUE_TAB {
+            self.blue_scroll = (self.blue_scroll - dy).clamp(0.0, self.blue_max);
         } else if self.help.is_none() {
             if self.tab == 2 && matches!(self.press, Some(Kind::List)) {
                 self.party_scroll = (self.party_scroll - dy).clamp(0.0, self.party_max);
@@ -3285,6 +3340,7 @@ impl Model {
                     | super::thor_logic::BESTIARY_TAB
                     | super::thor_logic::CROSSBAR_TAB
                     | super::thor_logic::PETS_TAB
+                    | super::thor_logic::BLUE_TAB
             ) && matches!(
                 self.press,
                 None | Some(
@@ -3614,6 +3670,15 @@ impl Model {
                 return Some(Kind::Close);
             }
         }
+        if id.is_none() && self.blue_card.is_some() && self.tab == super::thor_logic::BLUE_TAB {
+            let bar = self.current_nav(&layout);
+            let help_layout = thor_logic::help_page(&layout, bar.occlude);
+            let plate = super::thor_bestiary::card_plate(help_layout.body, help_layout.target, self.blue_lines.max(1));
+            let close = super::thor_bestiary::close_at(plate, help_layout.target);
+            if in_rect(p, close) || (in_rect(p, help_layout.body) && !in_rect(p, plate)) {
+                return Some(Kind::Close);
+            }
+        }
         if id.is_none() && self.map_tools && self.tab == 0 {
             let card = thor_logic::map_tools(&layout).card;
             // The painted card grabs its empty space. A stale frame has no hits yet, so do the same here:
@@ -3729,7 +3794,11 @@ impl Model {
         thor_logic::BackLayers {
             menu: self.server_menu,
             sheet: self.nav_sheet,
-            card: self.help.is_some() || self.gear.is_some() || self.pup_draft.is_some() || self.pup_ask.is_some(),
+            card: self.help.is_some()
+                || self.gear.is_some()
+                || self.pup_draft.is_some()
+                || self.pup_ask.is_some()
+                || self.blue_card.is_some(),
             beast: self.beast_card.is_some(),
             picker: self.picker_open() || matches!(self.ask, Some(super::thor_page::Ask::ZoneForMob)),
             pins: self.pins_open,
@@ -3755,6 +3824,7 @@ impl Model {
                 self.gear = None;
                 self.close_pup_pad();
                 self.pup_ask = None;
+                self.blue_card = None;
             }
             thor_logic::BackLayer::Beast => self.close_beast_card(),
             thor_logic::BackLayer::Picker => self.picker_back(),
@@ -4174,6 +4244,11 @@ impl Model {
             self.pet_cmd_n = 0;
             self.pet_job_n = 0;
         }
+        if self.tab == super::thor_logic::BLUE_TAB && t != super::thor_logic::BLUE_TAB {
+            self.blue_card = None;
+            self.blue_ids.clear();
+            self.blue_row_n = 0;
+        }
         self.tab = t;
         self.rules_open = false;
         self.cross_edit = 0;
@@ -4282,6 +4357,7 @@ impl Model {
                 self.help = None;
                 self.gear = None;
                 self.close_beast_card();
+                self.blue_card = None;
             }
             Kind::Bag(c) => {
                 self.hits_stale = true;
@@ -4680,7 +4756,9 @@ impl Model {
             Kind::CrossRow(i) => self.cross_pick(w.as_deref_mut(), i),
             Kind::CrossCover => {}
             Kind::JobChip(i) => {
-                if self.pets_chip != i {
+                if self.tab == super::thor_logic::BLUE_TAB {
+                    self.blue_chip_tap(i);
+                } else if self.pets_chip != i {
                     self.pets_chip = i;
                     self.pets_chip_tapped = true;
                     self.scroll = 0.0;
@@ -4690,7 +4768,13 @@ impl Model {
                     self.pet_job_n = 0;
                 }
             }
-            Kind::JobRow(i) => self.pet_run(w, i, false),
+            Kind::JobRow(i) => {
+                if self.tab == super::thor_logic::BLUE_TAB {
+                    self.blue_open(i);
+                } else {
+                    self.pet_run(w, i, false);
+                }
+            }
             Kind::TimeGroup(id) => {
                 let id = super::thor_time::normalize_group(id);
                 if self.time_group != id {
@@ -5499,7 +5583,8 @@ impl Model {
             super::thor_logic::BESTIARY_TAB => self.bestiary_page(gu, w, page),
             super::thor_logic::CROSSBAR_TAB => self.cross_page(gu, w, page),
             super::thor_logic::PETS_TAB => self.pets_page(gu, w, page),
-            super::thor_logic::BLUE_TAB | super::thor_logic::FISHING_TAB => {
+            super::thor_logic::BLUE_TAB => self.blue_page(gu, w, page),
+            super::thor_logic::FISHING_TAB => {
                 let body = page.body;
                 gu.companion_text(
                     "Coming in a later build",
@@ -5629,10 +5714,20 @@ impl Model {
             pets_tab: self.pets_on,
             blue_tab: self.blue_on,
             fishing_tab: self.fishing_on,
-            pets_chip: self.pets_chip,
-            job_chips: 0,
+            pets_chip: if self.tab == super::thor_logic::BLUE_TAB { self.blue_chip } else { self.pets_chip },
+            job_chips: if self.tab == super::thor_logic::BLUE_TAB && self.blue_card.is_none() {
+                super::thor_blue::CHIP_N as usize
+            } else {
+                0
+            },
             job_cmd: self.pet_cmd_n,
-            job_rows: self.pet_job_n,
+            job_rows: if self.tab == super::thor_logic::BLUE_TAB {
+                if self.blue_card.is_some() { 0 } else { self.blue_row_n }
+            } else {
+                self.pet_job_n
+            },
+            blue_card: self.blue_card.is_some(),
+            blue_lines: self.blue_lines.max(1),
             nav_n: self.nav_n,
             nav_shrunk: self.nav_shrunk,
             nav_sheet: self.nav_sheet,
@@ -5732,8 +5827,8 @@ impl Model {
         }
     }
 
-    /// Pets appears on SMN, BST and PUP. Blue and Fishing stay out until those pages are drawn.
-    /// Leaving a job, or turning the setting off, returns to the map the way the other tabs do.
+    /// Pets appears on SMN, BST and PUP. Blue Magic appears on BLU. Fishing stays out until that
+    /// page is drawn. Leaving a job, or turning the setting off, returns to the map.
     pub(super) fn note_job_tabs(&mut self, cfg: &crate::config::Config, w: Option<&super::World>) {
         let (main, sub) = w.and_then(|w| w.stats.as_ref()).map(|s| (s.main.0, s.sub.0)).unwrap_or((0, 0));
         self.note_pet_jobs(cfg, main, sub);
@@ -5743,18 +5838,25 @@ impl Model {
         if !self.pets_chip_tapped {
             self.pets_chip = super::thor_pets::chip_id(cfg.thor_pets_chip);
         }
+        if !self.blue_chip_tapped {
+            self.blue_chip = super::thor_blue::chip_id(cfg.thor_blue_chip);
+        }
+        if !self.blue_family_tapped {
+            self.blue_family = cfg.thor_blue_family;
+        }
+        self.blue_notice = cfg.thor_blue_notice;
         let pets = cfg.thor_pets_tab && super::thor_pets::pet_job(main, sub);
-        // Blue and Fishing are saved here. Their pages are not drawn yet, so the tabs stay hidden.
-        let _blue = cfg.thor_blue_tab && super::thor_pets::blue_job(main, sub);
+        let blue = cfg.thor_blue_tab && super::thor_pets::blue_job(main, sub);
+        // Fishing is saved. Its page is not drawn yet, so the tab stays hidden.
         let _fish = cfg.thor_fishing_tab && super::thor_pets::fishing_applies();
-        if self.pets_on == pets && !self.blue_on && !self.fishing_on {
+        if self.pets_on == pets && self.blue_on == blue && !self.fishing_on {
             return;
         }
-        let left = self.tab == super::thor_logic::PETS_TAB && !pets
-            || self.tab == super::thor_logic::BLUE_TAB
-            || self.tab == super::thor_logic::FISHING_TAB;
+        let left_pets = self.tab == super::thor_logic::PETS_TAB && !pets;
+        let left_blue = self.tab == super::thor_logic::BLUE_TAB && !blue;
+        let left_fish = self.tab == super::thor_logic::FISHING_TAB;
         self.pets_on = pets;
-        self.blue_on = false;
+        self.blue_on = blue;
         self.fishing_on = false;
         self.hits_stale = true;
         // The ask and the rename pad go with the panel. The queue stays until the tick, so a job
@@ -5763,13 +5865,22 @@ impl Model {
             self.pup_ask = None;
             self.close_pup_pad();
         }
-        if left {
+        if !blue {
+            self.blue_card = None;
+        }
+        if left_pets || left_blue || left_fish {
             self.tab = 0;
             self.scroll = 0.0;
             self.press = None;
+        }
+        if left_pets {
             self.pet_rows.clear();
             self.pet_cmd_n = 0;
             self.pet_job_n = 0;
+        }
+        if left_blue {
+            self.blue_ids.clear();
+            self.blue_row_n = 0;
         }
     }
 
@@ -6110,6 +6221,15 @@ impl Model {
             let page = self.page_under(layout);
             let top = super::thor_pets::list_top(page.body, page.target, page.gap, page.size);
             let rows = 2.0 * page.target + page.gap;
+            let bottom = top + rows;
+            let h = (bottom - page.body[1]).max(1.0);
+            return (None, Some([page.body[0], page.body[1], page.body[2], h]));
+        }
+        if self.tab == super::thor_logic::BLUE_TAB {
+            // Header, chips and two spell rows stay above the strip.
+            let page = self.page_under(layout);
+            let top = super::thor_blue::list_top(page.body, page.target, page.gap, page.size);
+            let rows = 2.0 * super::thor_blue::row_height(page.size, page.target, page.gap);
             let bottom = top + rows;
             let h = (bottom - page.body[1]).max(1.0);
             return (None, Some([page.body[0], page.body[1], page.body[2], h]));
@@ -7281,6 +7401,130 @@ impl Model {
         gu.sprite_scaled(lib, idx, x, y, s, s, 0x8080_8080);
     }
 
+    fn blue_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        let names = blue_family_names(gu);
+        let page = match w {
+            Some(world) => super::thor_blue::open_page(world, &names, self.blue_chip, self.blue_family),
+            None => super::thor_blue::Page::empty(),
+        };
+        self.blue_ids = page.rows.iter().map(|r| r.id).collect();
+        self.blue_fams = page.families.clone();
+        self.blue_row_n = page.rows.len();
+        let laid = |scroll| {
+            super::thor_blue::layout(
+                layout.body,
+                layout.target,
+                layout.gap,
+                layout.size,
+                page.rows.len(),
+                scroll,
+                self.nav_clear,
+            )
+        };
+        let geom = laid(self.scroll);
+        self.page_max = (geom.content_h - geom.list[3]).max(0.0);
+        let scroll = self.scroll.clamp(0.0, self.page_max);
+        let geom = if (scroll - self.scroll).abs() > 0.5 {
+            self.scroll = scroll;
+            laid(self.scroll)
+        } else {
+            self.scroll = scroll;
+            geom
+        };
+        gu.companion_text(
+            &fit_label(gu, &page.header, geom.header[2] - 8.0),
+            geom.header[0] + 4.0,
+            geom.header[1],
+            0,
+            WHITE,
+        );
+        for (i, r) in geom.chips.iter().enumerate().take(geom.chip_n as usize) {
+            let label = blue_chip_label(i, self.blue_family, &names, r[2]);
+            let on = i as u8 == self.blue_chip || (i == super::thor_blue::CHIP_FAMILY as usize && self.blue_family != 0);
+            let ink = if on { YELLOW } else { WHITE };
+            self.hits.push((*r, Kind::JobChip(i as u8)));
+            gu.companion_text(&fit_label(gu, &label, r[2] - 8.0), r[0] + r[2] * 0.5, r[1] + 2.0, 1, ink);
+        }
+        self.hits.push((geom.list, Kind::List));
+        gu.parts().0.set_clip(Some(geom.list));
+        if page.rows.is_empty() && !page.mode_note.is_empty() {
+            gu.companion_text(&page.mode_note, geom.list[0] + 4.0, geom.list[1] + 4.0, 0, GREY);
+        }
+        for placed in &geom.rows {
+            let Some(row) = page.rows.get(placed.index) else { continue };
+            let title = fit_label(gu, &row.title, placed.rect[2] - 8.0);
+            gu.companion_text(&title, placed.rect[0] + 4.0, placed.text_y, 0, WHITE);
+            if matches!(geom.mode, super::thor_blue::PageMode::Wrap) && placed.advice_y > 0.0 && !row.advice.is_empty() {
+                let advice = fit_label(gu, &row.advice, placed.rect[2] - 8.0);
+                gu.companion_text(&advice, placed.rect[0] + 4.0, placed.advice_y, 0, GREY);
+            }
+            if let Some(id) = u16::try_from(placed.index).ok() {
+                self.hits.push((placed.rect, Kind::JobRow(id)));
+            }
+        }
+        gu.parts().0.set_clip(None);
+        if let Some(id) = self.blue_card {
+            if let Some(row) = page.rows.iter().find(|r| r.id == id) {
+                self.paint_blue_card(gu, layout, &row.card);
+            } else {
+                self.blue_card = None;
+            }
+        }
+    }
+
+    /// The spell card. Same plate and close square as a Bestiary card. Opening it sends nothing.
+    fn paint_blue_card(&mut self, gu: &mut GameUi, layout: &thor_logic::ScreenLayout, lines: &[String]) {
+        let bar = self.current_nav(layout);
+        let help = thor_logic::help_page(layout, bar.occlude);
+        self.blue_lines = lines.len().max(1);
+        let plate = super::thor_bestiary::card_plate(help.body, help.target, self.blue_lines);
+        draw_ffxi_window(gu, plate);
+        let close = super::thor_bestiary::close_at(plate, help.target);
+        self.hits.push((close, Kind::Close));
+        gu.companion_text("x", close[0] + 6.0, close[1] + 2.0, 0, WHITE);
+        let step = 16.0_f32.max(help.target * 0.55);
+        let inner_top = plate[1] + 8.0;
+        let inner_h = (plate[3] - 16.0 - close[3]).max(step);
+        let content = lines.len() as f32 * step;
+        self.blue_max = (content - inner_h).max(0.0);
+        self.blue_scroll = self.blue_scroll.clamp(0.0, self.blue_max);
+        let clip = [plate[0] + 8.0, inner_top, (plate[2] - 16.0).max(1.0), inner_h];
+        gu.parts().0.set_clip(Some(clip));
+        let mut y = inner_top - self.blue_scroll;
+        for line in lines {
+            if y + step > clip[1] && y < clip[1] + clip[3] {
+                gu.companion_text(&fit_label(gu, line, clip[2]), clip[0], y, 0, WHITE);
+            }
+            y += step;
+        }
+        gu.parts().0.set_clip(None);
+    }
+
+    fn blue_chip_tap(&mut self, i: u8) {
+        if i == super::thor_blue::CHIP_FAMILY {
+            self.blue_family = super::thor_blue::next_family(self.blue_family, &self.blue_fams);
+            self.blue_family_tapped = true;
+        } else {
+            let next = super::thor_blue::chip_id(i);
+            if self.blue_chip == next {
+                return;
+            }
+            self.blue_chip = next;
+            self.blue_chip_tapped = true;
+        }
+        self.scroll = 0.0;
+        self.hits_stale = true;
+        self.blue_card = None;
+    }
+
+    /// Opens the spell card. The list sends nothing.
+    fn blue_open(&mut self, i: u16) {
+        let Some(&id) = self.blue_ids.get(i as usize) else { return };
+        self.blue_card = if self.blue_card == Some(id) { None } else { Some(id) };
+        self.blue_scroll = 0.0;
+        self.hits_stale = true;
+    }
+
     fn pets_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         let mut page = w.map(super::thor_pets::snapshot).unwrap_or_else(super::thor_pets::Page::empty);
         if let Some(world) = w {
@@ -7518,6 +7762,15 @@ impl Model {
             }
         }
         h
+    }
+
+    /// The Blue Magic chip, family and open card. Mixed on that tab only, with the world wake.
+    pub(super) fn blue_bits(&self) -> u64 {
+        let fold = |h: u64, v: u64| h.wrapping_mul(0x100000001b3).wrapping_add(v);
+        let mut h = fold(0, self.blue_chip as u64);
+        h = fold(h, self.blue_family as u64);
+        h = fold(h, self.blue_card.unwrap_or(0) as u64);
+        fold(h, self.blue_scroll as u32 as u64)
     }
 
     /// One look at the queue, before the companion decides to skip an idle frame.
@@ -8233,7 +8486,13 @@ impl Model {
         let row_y = |r: [f32; 4]| r[1] + (r[3] - 14.0).max(0.0) * 0.5;
         let level_w = gu.text_width(&info.level);
         let name_room = (geom.title[2] - level_w - 6.0).max(0.0);
-        let name = fit_label(gu, &info.name, name_room);
+        let teaches = super::thor_blue::notice_line(world, self.blue_notice);
+        let shown = if geom.one_line && teaches.is_some() {
+            super::thor_blue::marked_name(&info.name)
+        } else {
+            info.name.clone()
+        };
+        let name = fit_label(gu, &shown, name_room);
         gu.companion_text(&name, geom.title[0], row_y(geom.title), 0, WHITE);
         let level_x = geom.title[0] + geom.title[2] - level_w;
         gu.companion_text(&info.level, level_x.max(geom.title[0]), row_y(geom.title), 0, WHITE);
@@ -8257,7 +8516,11 @@ impl Model {
         let stats = fit_label(gu, &info.stats, geom.stats[2]);
         gu.companion_text(&stats, geom.stats[0], row_y(geom.stats), 0, WHITE);
         let mut y = geom.drops[1];
-        for line in info.drops.iter().take(geom.drop_n as usize) {
+        let mut drops = info.drops.clone();
+        if let Some(line) = teaches {
+            drops.insert(0, super::thor_bestiary::DropLine { name: line, tail: String::new() });
+        }
+        for line in drops.iter().take(geom.drop_n as usize) {
             if y + 12.0 > geom.drops[1] + geom.drops[3] + 0.5 {
                 break;
             }
@@ -8491,6 +8754,7 @@ impl Model {
                 | super::thor_logic::PROGRESS_TAB
                 | super::thor_logic::CROSSBAR_TAB
                 | super::thor_logic::PETS_TAB
+                | super::thor_logic::BLUE_TAB
         );
         if !scrolling {
             return;
@@ -14405,6 +14669,40 @@ fn ellipsize(s: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
     format!("{kept}{DOTS}")
 }
 
+/// Menu group 0xc, entry 0x3e plus the family id. An empty string falls back to "Family N" on the row.
+fn blue_family_names(gu: &GameUi) -> Vec<String> {
+    let mut names = vec![String::new(); 20];
+    for id in 1..20usize {
+        let name = gu.lobby_msg(0xc, 0x3e + id, "");
+        if !name.is_empty() {
+            names[id] = name;
+        }
+    }
+    names
+}
+
+fn blue_chip_label(i: usize, family: u8, names: &[String], width: f32) -> String {
+    match i {
+        0 => "All".to_string(),
+        1 => "Missing".to_string(),
+        2 => "Set".to_string(),
+        3 => {
+            if width < 96.0 { "Seen".to_string() } else { "Seen teacher".to_string() }
+        }
+        _ => {
+            if family == 0 {
+                "Family".to_string()
+            } else {
+                names
+                    .get(family as usize)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("Family {family}"))
+            }
+        }
+    }
+}
+
 /// s2c 0x01B unlock bits and stored levels, with the live main and sub from s2c 0x061.
 fn gear_level_view(w: &super::World) -> thor_logic::GearLevels {
     let jobs = w.job_info.map(|j| {
@@ -14497,6 +14795,76 @@ mod tests {
         m.change_tab(thor_logic::BLUE_TAB, None);
         m.change_tab(thor_logic::FISHING_TAB, None);
         assert_eq!(m.tab, 0);
+    }
+
+    /// Blue Magic opens when the setting and the job allow it, and returns to the map when they do not.
+    #[test]
+    fn leaving_blue_magic_returns_to_the_map() {
+        let mut m = Model::new();
+        m.blue_on = true;
+        m.change_tab(thor_logic::BLUE_TAB, None);
+        assert_eq!(m.tab, thor_logic::BLUE_TAB);
+        m.blue_ids = vec![513];
+        m.blue_open(0);
+        assert_eq!(m.blue_card, Some(513));
+        assert!(m.pet_sent.is_empty(), "opening a spell sends nothing");
+        m.note_job_tabs(&crate::config::Config::default(), None);
+        assert_eq!(m.tab, 0);
+        assert!(m.blue_card.is_none());
+        m.change_tab(thor_logic::BLUE_TAB, None);
+        assert_eq!(m.tab, 0, "a hidden blue tab is not opened");
+    }
+
+    /// The strip keeps the chips and two spell rows, and nothing on the page is focused behind it.
+    #[test]
+    fn blue_widgets_stay_clear_of_the_strip() {
+        use super::super::thor_focus::{Wid, Widget};
+        for (screen, density) in [([1240u32, 1080], 2.5), ([1080u32, 1920], 3.0), ([800u32, 480], 2.0)] {
+            let mut m = Model::new();
+            m.note_density(density);
+            m.tab = thor_logic::BLUE_TAB;
+            m.blue_on = true;
+            m.blue_row_n = 24;
+            m.target_show = false;
+            let sl = thor_logic::screen_for(screen, density, m.shown());
+            let open = m.page_widgets(&sl, &m.focus_in(), &[]);
+            m.target_show = true;
+            m.target_hide = false;
+            let g = m.target_geom(&sl);
+            let ws = m.page_widgets(&sl, &m.focus_in(), &[]);
+            let rows = |list: &[Widget]| {
+                list.iter()
+                    .filter(|w| matches!(w.id, Wid::JobChip(_) | Wid::JobRow(_)))
+                    .map(|w| (w.id, w.rect))
+                    .collect::<Vec<_>>()
+            };
+            let open_rows = rows(&open);
+            assert!(!open_rows.is_empty(), "the page has a chip or a row {screen:?}");
+            if screen == [1240, 1080] {
+                assert!(!g.hidden && g.card[3] > 2.0, "the tall panel draws the strip {g:?}");
+            }
+            if g.hidden || g.card[3] <= 2.0 {
+                assert_eq!(rows(&ws), open_rows, "a hidden strip leaves the rows {screen:?}");
+                continue;
+            }
+            assert!(
+                open_rows.iter().any(|(_, r)| rects_overlap(*r, g.card)),
+                "without a target a row sat in the strip {screen:?}"
+            );
+            for (id, rect) in rows(&ws) {
+                assert!(!rects_overlap(rect, g.card), "{id:?} overlaps the strip {screen:?} {rect:?} {:?}", g.card);
+            }
+            let page = m.view_for(&sl);
+            let bar = m.current_nav(&sl);
+            let pad = thor_logic::scroll_pad(thor_logic::BLUE_TAB, bar.occlude + m.target_extra(&sl));
+            let geom = super::super::thor_blue::layout(page.body, page.target, page.gap, page.size, 24, 0.0, pad);
+            for r in geom.chips.iter().take(geom.chip_n as usize) {
+                assert!(!rects_overlap(*r, g.card), "a chip hit overlaps the strip {screen:?}");
+            }
+            for placed in &geom.rows {
+                assert!(!rects_overlap(placed.rect, g.card), "a row hit overlaps the strip {screen:?}");
+            }
+        }
     }
 
     #[test]

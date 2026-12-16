@@ -137,6 +137,7 @@ const PAGES: [(&str, &str, &[Item]); 17] = [
             Ours("Bestiary tab"),
             Ours("Pets tab"),
             Ours("Blue Magic tab"),
+            Ours("Blue Magic notice"),
             Ours("Fishing tab"),
             Ours("Pet commands on tap"),
             Ours("Target card"),

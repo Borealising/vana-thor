@@ -279,6 +279,10 @@ pub struct FocusIn {
     pub beast_card: bool,
     /// Wrapped lines in that card. Sizes the plate the same way the paint does.
     pub beast_lines: usize,
+    /// A blue spell card is open. Focus stays on Close, the same way the Bestiary card does.
+    pub blue_card: bool,
+    /// Lines in that card.
+    pub blue_lines: usize,
     /// Data rows on the Bestiary list.
     pub beast_n: usize,
     /// The gm-data note has a row under the header.
@@ -364,6 +368,8 @@ impl Default for FocusIn {
             job_rows: 0,
             beast_card: false,
             beast_lines: 1,
+            blue_card: false,
+            blue_lines: 1,
             beast_n: 0,
             beast_note: false,
             picker: false,
@@ -1163,6 +1169,13 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         push_nav(&mut out, &help_layout, page, &pins, pin_n);
         return out;
     }
+    if page.blue_card && page.tab == thor_logic::BLUE_TAB {
+        let help_layout = thor_logic::help_page(layout, bar.occlude);
+        let plate = super::thor_bestiary::card_plate(help_layout.body, help_layout.target, page.blue_lines.max(1));
+        push(&mut out, Wid::Close, super::thor_bestiary::close_at(plate, help_layout.target));
+        push_nav(&mut out, &help_layout, page, &pins, pin_n);
+        return out;
+    }
     // The same rectangle `draw` uses. While the loot slot is held the page stops at the card,
     // not at the pill, so a fixed footer is not a focus stop under the card. A press keeps the slot.
     let loot =
@@ -1222,6 +1235,27 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
                 if let Some(r) = super::thor_bestiary::row_rect(list, row_h, page.list_scroll, 1 + note + i) {
                     push(&mut out, Wid::BeastRow(id), r);
                 }
+            }
+        }
+        thor_logic::BLUE_TAB => {
+            let loot_inset = loot.map(|c| c.inset).unwrap_or(0.0);
+            let pad = thor_logic::scroll_pad(page.tab, bar.occlude + loot_inset + page.target_pad);
+            let geom = super::thor_blue::layout(
+                page_layout.body,
+                page_layout.target,
+                page_layout.gap,
+                page_layout.size,
+                page.job_rows,
+                page.list_scroll,
+                pad,
+            );
+            for (i, r) in geom.chips.iter().enumerate().take(geom.chip_n as usize) {
+                let Some(id) = u8::try_from(i).ok() else { continue };
+                push(&mut out, Wid::JobChip(id), *r);
+            }
+            for placed in &geom.rows {
+                let Some(id) = u16::try_from(placed.index).ok() else { continue };
+                push(&mut out, Wid::JobRow(id), placed.rect);
             }
         }
         thor_logic::PETS_TAB => {

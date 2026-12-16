@@ -759,6 +759,8 @@ fn state_hash(
     let Phase::World(w) = phase else { return h ^ 0x9e37 };
     // The floating card is drawn on every tab. A new drop, a lot, or a pass has to wake the panel.
     h = mix(h, model.loot_card_bits());
+    // The Teaches line is drawn on every tab. An idle target leaves this unchanged.
+    h = mix(h, super::thor_blue::notice_key(w, model.blue_notice));
     // A server menu covers every tab. Its open, cursor, and text have to wake the panel, or the
     // bottom screen stays on the page underneath while the top screen has already hidden its window.
     h = hash_gmtell(h, w);
@@ -841,6 +843,13 @@ fn state_hash(
             // A job-data.txt added or replaced while the tab is open has to repaint the totals.
             let h = mix(h, super::jobdata::stamp());
             mix(h, model.pup_bits())
+        }
+        super::thor_logic::BLUE_TAB => {
+            // Known spells, the set block, skill 43, the record and the target. Idle inputs
+            // leave this unchanged, so the panel is not repainted.
+            let h = mix(h, super::thor_blue::wake_hash(true, &super::thor_blue::wake_of(w)));
+            let h = mix(h, super::jobdata::stamp());
+            mix(h, model.blue_bits())
         }
         super::thor_logic::TIME_TAB => {
             // Countdown text, once a real second, and only on this tab. Other tabs leave it out.

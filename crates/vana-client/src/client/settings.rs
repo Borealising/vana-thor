@@ -97,9 +97,10 @@ pub struct Settings {
     pub thor_bestiary_tab: bool,
     /// The companion's Pets tab (config `thor_pets_tab`). On by default.
     pub thor_pets_tab: bool,
-    /// The companion's Blue Magic tab (config `thor_blue_tab`). On by default. The tab stays hidden
-    /// until that page is drawn.
+    /// The companion's Blue Magic tab (config `thor_blue_tab`). On by default.
     pub thor_blue_tab: bool,
+    /// "Teaches:" on the target card (config `thor_blue_notice`). On by default.
+    pub thor_blue_notice: bool,
     /// The companion's Fishing tab (config `thor_fishing_tab`). On by default. The tab stays hidden
     /// until that page is drawn.
     pub thor_fishing_tab: bool,
@@ -227,6 +228,7 @@ impl Settings {
             thor_bestiary_tab: c.thor_bestiary_tab,
             thor_pets_tab: c.thor_pets_tab,
             thor_blue_tab: c.thor_blue_tab,
+            thor_blue_notice: c.thor_blue_notice,
             thor_fishing_tab: c.thor_fishing_tab,
             thor_pets_tap: c.thor_pets_tap,
             thor_target_card: c.thor_target_card,
@@ -286,6 +288,7 @@ impl Settings {
         c.thor_bestiary_tab = self.thor_bestiary_tab;
         c.thor_pets_tab = self.thor_pets_tab;
         c.thor_blue_tab = self.thor_blue_tab;
+        c.thor_blue_notice = self.thor_blue_notice;
         c.thor_fishing_tab = self.thor_fishing_tab;
         c.thor_pets_tap = self.thor_pets_tap;
         c.thor_target_card = self.thor_target_card;
@@ -543,6 +546,8 @@ enum Val {
     PetsTab,
     /// The companion's Blue Magic tab (config `thor_blue_tab`).
     BlueTab,
+    /// "Teaches:" on the target card (config `thor_blue_notice`).
+    BlueNotice,
     /// The companion's Fishing tab (config `thor_fishing_tab`).
     FishingTab,
     /// A tap on a Pets row runs the command (config `thor_pets_tap`).
@@ -1094,8 +1099,15 @@ const COMPANION_ROWS: &[SRow] = &[
     ),
     row(
         "Blue Magic tab",
-        "Saved for a later build. The tab stays hidden until that page is in. Off, it stays out then too.",
+        "Shows the Blue Magic tab on the companion when Blue Mage is your main job or your sub job. The page is the spell list. Off, that tab is not in the row. Opening it sends nothing.",
         Val::BlueTab,
+        OFF_ON,
+        When::Now,
+    ),
+    row(
+        "Blue Magic notice",
+        "On the target card, one line naming a blue spell you have not learned when the monster teaches it. Main Blue Mage only. Off, the card does not say so. On by default.",
+        Val::BlueNotice,
         OFF_ON,
         When::Now,
     ),
@@ -2601,6 +2613,7 @@ impl SettingsUi {
             Val::BestiaryTab => self.s.thor_bestiary_tab as u32,
             Val::PetsTab => self.s.thor_pets_tab as u32,
             Val::BlueTab => self.s.thor_blue_tab as u32,
+            Val::BlueNotice => self.s.thor_blue_notice as u32,
             Val::FishingTab => self.s.thor_fishing_tab as u32,
             Val::PetsTap => self.s.thor_pets_tap as u32,
             Val::TargetCard => self.s.thor_target_card as u32,
@@ -2761,6 +2774,7 @@ impl SettingsUi {
             Val::BestiaryTab => self.s.thor_bestiary_tab = x != 0,
             Val::PetsTab => self.s.thor_pets_tab = x != 0,
             Val::BlueTab => self.s.thor_blue_tab = x != 0,
+            Val::BlueNotice => self.s.thor_blue_notice = x != 0,
             Val::FishingTab => self.s.thor_fishing_tab = x != 0,
             Val::PetsTap => self.s.thor_pets_tap = x != 0,
             Val::TargetCard => self.s.thor_target_card = x != 0,

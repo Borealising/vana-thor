@@ -23,7 +23,7 @@ pub const BESTIARY_TAB: u8 = 12;
 pub const CROSSBAR_TAB: u8 = 13;
 /// Pet, commands and the job list. Shown on SMN, BST and PUP when the setting is on.
 pub const PETS_TAB: u8 = 14;
-/// Blue magic. Registered now; the page is not drawn yet, so the tab stays hidden.
+/// Blue magic. Shown when Blue Mage is the main job or the sub job and the setting is on.
 pub const BLUE_TAB: u8 = 15;
 /// Fishing. Registered now; the page is not drawn yet, so the tab stays hidden.
 pub const FISHING_TAB: u8 = 16;
@@ -80,7 +80,7 @@ pub struct Shown {
 }
 
 impl Shown {
-    /// Every optional flag on. Blue and Fishing are still hidden: their pages are not drawn yet.
+    /// Every optional flag on. Fishing is still hidden: that page is not drawn yet.
     pub fn all() -> Self {
         Self {
             gm: true,
@@ -127,11 +127,12 @@ fn tab_shown(id: u8, shown: Shown) -> bool {
     if id == PETS_TAB {
         return shown.pets;
     }
-    // Blue and Fishing are registered. This stage does not draw them, so they stay out of the row
-    // even when the setting that will show them later is on.
-    if id == BLUE_TAB || id == FISHING_TAB {
-        // The flags are saved for the later pages. This stage does not draw them.
-        let _saved = (shown.blue, shown.fishing);
+    if id == BLUE_TAB {
+        return shown.blue;
+    }
+    // Fishing is registered. That page is not drawn yet, so the tab stays out of the row.
+    if id == FISHING_TAB {
+        let _saved = shown.fishing;
         return false;
     }
     #[cfg(not(feature = "dev-tools"))]
@@ -3851,7 +3852,7 @@ mod tests {
         assert!(ids[..n as usize].iter().all(|id| *id != GM_TAB));
         let (on, on_n) = sheet_ids(Shown::with_gm(true), &[], 0);
         assert!(on[..on_n as usize].contains(&GM_TAB));
-        // GM is on. with_gm leaves Pets off, and Blue and Fishing are not drawn yet. A release build
+        // GM is on. with_gm leaves Pets and Blue off, and Fishing is not drawn yet. A release build
         // also hides Camps.
         let hidden = usize::from(!cfg!(feature = "dev-tools")) + 3;
         assert_eq!(on_n as usize, TAB_COUNT as usize - hidden);
