@@ -369,6 +369,51 @@ def server_name(packet: str, internal: str) -> str:
 # --- sections -----------------------------------------------------------------
 
 
+def unquote(text: str) -> str:
+    """A quoted yaml scalar, or the text itself. These files quote a key only sometimes."""
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1]
+    return text
+
+
+def strip_comment(text: str) -> str:
+    mark = text.find(" #")
+    if mark >= 0:
+        text = text[:mark]
+    return text.strip()
+
+
+def mapping_key(line: str, indent: int) -> str | None:
+    """A mapping key at exactly `indent` spaces. A deeper line is a field of the current key, not a new one.
+
+    Any key at this indent ends the previous block. The key may be quoted, and it may contain every
+    character these files use: letters, digits, spaces, hyphens, brackets and underscores.
+    """
+    pad = " " * indent
+    if not line.startswith(pad):
+        return None
+    if len(line) > indent and line[indent] == " ":
+        return None
+    body = line[indent:]
+    if not body or body[0] == "#":
+        return None
+    if body[0] in "'\"":
+        quote = body[0]
+        end = body.find(quote, 1)
+        if end < 1:
+            return None
+        tail = body[end + 1 :].lstrip()
+        if not tail.startswith(":"):
+            return None
+        return body[1:end]
+    colon = body.find(":")
+    if colon <= 0:
+        return None
+    key = body[:colon].rstrip()
+    return key or None
+
+
 def mobs_yaml(text: str) -> tuple[dict[str, dict[str, str]], list[dict[str, object]]]:
     """Templates and spawns from one zone's mobs.yaml. Stdlib only, so this reads the keys it needs."""
     templates: dict[str, dict[str, str]] = {}
@@ -383,25 +428,28 @@ def mobs_yaml(text: str) -> tuple[dict[str, dict[str, str]], list[dict[str, obje
             section, current = "s", ""
             continue
         if section == "t":
-            name = re.match(r"^  ([A-Za-z0-9_]+):\s*$", line)
-            if name:
-                current = name.group(1)
+            name = mapping_key(line, 2)
+            if name is not None:
+                current = name
                 templates[current] = {}
                 continue
-            field = re.match(r"^    (id|species|skill_list_id):\s*(\S+)", line)
+            field = re.match(r"^    (id|species|skill_list_id|display_name):\s*(.*)$", line)
             if field and current:
-                templates[current][field.group(1)] = field.group(2)
+                templates[current][field.group(1)] = unquote(strip_comment(field.group(2)))
         elif section == "s":
-            spawn = re.match(r"^  (\d+):\s*$", line)
-            if spawn:
-                current = spawn.group(1)
-                spawns.append({"id": int(current)})
+            spawn = mapping_key(line, 2)
+            if spawn is not None:
+                current = spawn
+                entry: dict[str, object] = {}
+                if spawn.isdigit():
+                    entry["id"] = int(spawn)
+                spawns.append(entry)
                 continue
             if not spawns:
                 continue
-            tmpl = re.match(r"^    template:\s*(\S+)", line)
+            tmpl = re.match(r"^    template:\s*(.*)$", line)
             if tmpl:
-                spawns[-1]["template"] = tmpl.group(1)
+                spawns[-1]["template"] = unquote(strip_comment(tmpl.group(1)))
             level = re.match(r"^    level:\s*\[(\d+)\s*,\s*(\d+)\]", line)
             if level:
                 spawns[-1]["lo"], spawns[-1]["hi"] = int(level.group(1)), int(level.group(2))
@@ -513,7 +561,8 @@ def section_blue_yaml(root: Path, spell_path: Path, list_path: Path) -> tuple[li
             if base:
                 used.add(base)
             lists_at.setdefault(key, set()).update(used)
-            labels.setdefault(key, server_name("", name))
+            # The name the client shows. display_name when the template has one, otherwise the key.
+            labels.setdefault(key, server_name("", tmpl.get("display_name") or name))
             span = (int(spawn["lo"]), int(spawn["hi"])) if "lo" in spawn and "hi" in spawn else None
             holder = {key: spans[key]} if key in spans else {}
             spans[key] = merge_span(holder, key, span)[key]
@@ -1461,6 +1510,7 @@ def self_check() -> None:
     _yaml_gap(False)
     _yaml_gap(True)
     _species_gap()
+    _teacher_keys()
     print("gen_jobdata: ok")
 
 
@@ -1541,6 +1591,107 @@ def _species_gap() -> None:
         assert "ecosystems.yaml" in err and "BLUE uses the SQL path" in err, err
         assert "missing" in err and "enums/zone.yaml" not in err, err
         assert "9001\t4242\t12\t50\t100\t2\t9\tInvented Hare\n" in text
+
+
+def _teacher_keys() -> None:
+    """A hyphen, a bracket, a space and a quoted key each keep their own fields. display_name is the shown name."""
+    sample = """\
+templates:
+  Plain_Hare:
+    id: 50
+    species: rabbit
+    skill_list_id: 7
+  Jaggedy-Eared_Jack:
+    id: 51
+    species: rabbit
+    skill_list_id: 8
+  Bull_[Herd1]:
+    id: 52
+    species: sheep
+    skill_list_id: 7
+  Spaced Hare:
+    id: 54
+    species: rabbit
+    skill_list_id: 8
+  "Quoted_Bat":
+    id: 53
+    species: bat
+    display_name: Mouse_Bat
+    skill_list_id: 9
+spawns:
+  1:
+    template: Plain_Hare
+    level: [2, 4]
+  2:
+    template: Jaggedy-Eared_Jack
+    level: [5, 6]
+  3:
+    template: Bull_[Herd1]
+    level: 1
+  4:
+    template: Spaced Hare
+    level: [7, 7]
+  5:
+    template: "Quoted_Bat"
+    level: [3, 3]
+"""
+    templates, spawns = mobs_yaml(sample)
+    assert templates["Plain_Hare"]["skill_list_id"] == "7"
+    assert templates["Jaggedy-Eared_Jack"]["skill_list_id"] == "8", "a hyphenated key must not write onto the previous template"
+    assert templates["Bull_[Herd1]"]["id"] == "52"
+    assert templates["Spaced Hare"]["skill_list_id"] == "8"
+    assert templates["Quoted_Bat"]["display_name"] == "Mouse_Bat"
+    assert templates["Quoted_Bat"]["skill_list_id"] == "9"
+    assert spawns[1]["template"] == "Jaggedy-Eared_Jack"
+    assert spawns[4]["template"] == "Quoted_Bat"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        sql = root / "sql"
+        sql.mkdir()
+        (sql / "blue_spell_list.sql").write_text(
+            "CREATE TABLE `blue_spell_list` (`spellid` smallint NOT NULL, `mob_skill_id` smallint NOT NULL) ENGINE=Aria;\n"
+            "INSERT INTO `blue_spell_list` VALUES (9001,4242);\n"
+            "INSERT INTO `blue_spell_list` VALUES (9002,4243);\n",
+            encoding="utf-8",
+        )
+        (sql / "mob_skill_lists.sql").write_text(
+            "CREATE TABLE `mob_skill_lists` (`skill_list_name` varchar(40), `skill_list_id` smallint NOT NULL, "
+            "`mob_skill_id` smallint NOT NULL) ENGINE=Aria;\n"
+            "INSERT INTO `mob_skill_lists` VALUES ('Plain',7,4242);\n"
+            "INSERT INTO `mob_skill_lists` VALUES ('Jack',8,4243);\n"
+            "INSERT INTO `mob_skill_lists` VALUES ('Bat',9,4242);\n",
+            encoding="utf-8",
+        )
+        enums = root / "data" / "enums"
+        enums.mkdir(parents=True)
+        (enums / "zone.yaml").write_text("values:\n  invented: 100\n", encoding="utf-8")
+        (root / "data" / "ecosystems.yaml").write_text(
+            "ecosystems:\n"
+            "  invented:\n"
+            "    families:\n"
+            "      invented:\n"
+            "        id: 1\n"
+            "        species:\n"
+            "          rabbit:\n"
+            "            id: 12\n"
+            "          sheep:\n"
+            "            id: 13\n"
+            "          bat:\n"
+            "            id: 14\n",
+            encoding="utf-8",
+        )
+        zone = root / "data" / "zones" / "invented"
+        zone.mkdir(parents=True)
+        (zone / "mobs.yaml").write_text(sample, encoding="utf-8")
+        lines, _sources = section_blue_yaml(root, sql / "blue_spell_list.sql", sql / "mob_skill_lists.sql") or ([], [])
+    text = "\n".join(lines)
+    assert "9001\t4242\t12\t50\t100\t2\t4\tPlain Hare" in text
+    assert "9002\t4243\t12\t51\t100\t5\t6\tJaggedy-Eared Jack" in text, text
+    assert "9001\t4242\t13\t52\t100\t1\t1\tBull [Herd1]" in text, text
+    assert "9002\t4243\t12\t54\t100\t7\t7\tSpaced Hare" in text, text
+    assert "9001\t4242\t14\t53\t100\t3\t3\tMouse Bat" in text, text
+    assert "Quoted Bat" not in text
+    assert "Mouse Bat Ronf" not in text
 
 
 def main() -> None:

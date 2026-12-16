@@ -1140,6 +1140,11 @@ impl GameUi {
         screens::title_child_boxes(&self.data.lobby, w, h, Self::shift(owned))
     }
 
+    /// True when companion text is the TrueType face. The retail skin uses the DAT font unless this is on.
+    pub fn draws_ttf(&self) -> bool {
+        self.batch.ttf_text()
+    }
+
     pub fn text_width(&self, s: &str) -> f32 {
         if let Some(runs) = icon_runs(s) {
             return runs

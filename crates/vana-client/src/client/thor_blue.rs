@@ -34,6 +34,10 @@ const SAVE_GAP: Duration = Duration::from_secs(1);
 
 /// The header's note when `job-data.txt` is not there, so the page is not pretending to know the skill check.
 pub const LEVELS_ONLY: &str = "levels only (no job-data.txt)";
+/// An older job-data.txt has BLUE rows and no names. The header asks for a new file.
+const REBUILD: &str = "rebuild job-data.txt";
+/// The same ask on a short panel, where the full name does not fit.
+const REBUILD_SHORT: &str = "rebuild data";
 
 /// Portrait, and any panel tall enough to put the teacher under the name. A short landscape
 /// (800×480 at the densities this screen uses) keeps one line and leaves teachers on the card.
@@ -197,6 +201,8 @@ fn first_fit(cands: &[String], width: f32, measure: &mut dyn FnMut(&str) -> f32)
 
 /// Header text that fits `width` layout pixels. A short panel is one line. A taller panel is two
 /// when the full sentence does not fit. `levels_only` is the note for a missing RULE section.
+/// `rebuild` asks for a new job-data.txt when BLUE has no names. A short panel uses the short form.
+/// `measure` is the face the companion draws with: Inter on the modern skin, the DAT font on retail.
 pub fn header_lines(
     learned: usize,
     total: usize,
@@ -208,16 +214,22 @@ pub fn header_lines(
     levels_only: bool,
     width: f32,
     compact: bool,
+    rebuild: bool,
     measure: &mut dyn FnMut(&str) -> f32,
 ) -> Vec<String> {
     let full = format!("Learned {learned}/{total}   Set {set_n}/{slots} slots, {used}/{cap} points   Skill {skill}");
-    let with_note = if levels_only { format!("{full}   {LEVELS_ONLY}") } else { full.clone() };
+    let long_re = if rebuild { format!("   {REBUILD}") } else { String::new() };
+    let short_re = if rebuild { format!("  {REBUILD_SHORT}") } else { String::new() };
+    let levels = if levels_only { format!("   {LEVELS_ONLY}") } else { String::new() };
+    let with_note = format!("{full}{levels}{long_re}");
     if compact {
+        // The short panel always uses the short ask. The long filename does not fit beside the counts.
         let lv = if levels_only { "  lv" } else { "" };
         let one = [
-            with_note,
-            format!("Learned {learned}/{total}  Set {set_n}/{slots}  {used}/{cap}  Skill {skill}{lv}"),
-            format!("L {learned}/{total}  S {set_n}/{slots}  {used}/{cap}  Sk {skill}{lv}"),
+            format!("{full}{levels}{short_re}"),
+            format!("Learned {learned}/{total}  Set {set_n}/{slots}  {used}/{cap}  Skill {skill}{lv}{short_re}"),
+            format!("L {learned}/{total}  S {set_n}/{slots}  {used}/{cap}  Sk {skill}{lv}{short_re}"),
+            format!("L {learned}/{total}{short_re}"),
         ];
         return vec![first_fit(&one, width, measure)];
     }
@@ -233,9 +245,9 @@ pub fn header_lines(
     let short_note = if levels_only { "  levels only" } else { "" };
     let tiny = if levels_only { "  lv" } else { "" };
     let bot = [
-        format!("{used}/{cap} points   Skill {skill}{note}"),
-        format!("{used}/{cap} pts  Skill {skill}{short_note}"),
-        format!("{used}/{cap}  Sk {skill}{tiny}"),
+        format!("{used}/{cap} points   Skill {skill}{note}{long_re}"),
+        format!("{used}/{cap} pts  Skill {skill}{short_note}{short_re}"),
+        format!("{used}/{cap}  Sk {skill}{tiny}{short_re}"),
     ];
     vec![first_fit(&top, width, measure), first_fit(&bot, width, measure)]
 }
@@ -346,7 +358,8 @@ fn card_lines(spell: &SpellFact, teachers: &[ShownTeach], main: bool) -> Vec<Str
 }
 
 /// The filtered list. Header counts are the whole catalogue, not the chip.
-pub fn build(q: &Query) -> Page {
+/// `measure` is the face the page is drawn with, not a fixed Inter width.
+pub fn build(q: &Query, measure: &mut dyn FnMut(&str) -> f32) -> Page {
     let teach = q.main && !q.sub;
     let mut families: Vec<u8> = q.spells.iter().map(|s| s.family).filter(|f| *f != 0).collect();
     families.sort_unstable();
@@ -354,7 +367,6 @@ pub fn build(q: &Query) -> Page {
     let learned_n = q.spells.iter().filter(|s| s.learned).count();
     let set_n = q.spells.iter().filter(|s| s.set).count();
     let used: u32 = q.spells.iter().filter(|s| s.set).map(|s| s.points as u32).sum();
-    let mut measure = text_px;
     let header = header_lines(
         learned_n,
         q.spells.len(),
@@ -366,7 +378,8 @@ pub fn build(q: &Query) -> Page {
         q.rule.is_none(),
         q.header_w,
         q.compact,
-        &mut measure,
+        q.data.is_some_and(|book| book.blue_nameless()),
+        measure,
     )
     .join("\n");
     let chip = chip_id(q.chip);
@@ -478,6 +491,11 @@ struct Chrome {
     chips: [[f32; 4]; 5],
     chip_n: u8,
     list_y: f32,
+}
+
+/// Y of the first card line. It sits under the close control, so a full-width line cannot run through the X.
+pub fn card_text_top(plate: [f32; 4], close: [f32; 4]) -> f32 {
+    (close[1] + close[3] + 4.0).max(plate[1] + 8.0)
 }
 
 /// The drawn step of one card line. The plate is sized from this, not from a fixed 16.
@@ -1180,12 +1198,7 @@ pub fn on_action(w: &mut World, a: &crate::net::action::Action) {
         );
         (index, name, skip)
     };
-    if name.trim().is_empty() {
-        let idx = index;
-        if let Some(found) = w.npc_names.iter().find(|(nid, _)| (*nid & 0x3ff) as u16 == idx & 0x3ff) {
-            name = found.1.clone();
-        }
-    }
+    name = name_or_listed(&name, a.actor, &w.npc_names);
     if skip {
         return;
     }
@@ -1243,14 +1256,7 @@ pub fn on_fell(w: &mut World, actor: u32, actor_index: u16, target: u32, message
         let claim_ours = ent.claim != 0 && (ent.claim == w.my_id || w.party.party().any(|m| m.id == ent.claim));
         (name, actor_ours, claim_ours)
     };
-    if name.trim().is_empty() {
-        if let Some(ent) = w.entities.get(&target) {
-            let idx = ent.index;
-            if let Some(found) = w.npc_names.iter().find(|(nid, _)| (*nid & 0x3ff) as u16 == idx & 0x3ff) {
-                name = found.1.clone();
-            }
-        }
-    }
+    name = name_or_listed(&name, target, &w.npc_names);
     if !super::thor_bestiary::counts_defeat(message, actor_ours, true, actor == target, claim_ours) {
         return;
     }
@@ -1298,7 +1304,15 @@ fn zone_label(w: &World, zone: u16) -> String {
 }
 
 /// The page for this character. `families[id]` is the DAT family name when the menu string is loaded.
-pub fn open_page(w: &World, families: &[String], chip: u8, family: u8, size: [u32; 2]) -> Page {
+/// `measure` is the face this paint draws with.
+pub fn open_page(
+    w: &World,
+    families: &[String],
+    chip: u8,
+    family: u8,
+    size: [u32; 2],
+    measure: &mut dyn FnMut(&str) -> f32,
+) -> Page {
     let spells = catalog(w, families);
     let data_book = jobdata::book();
     let rule = data_book.as_ref().and_then(|b| b.blue_learn_rule());
@@ -1322,7 +1336,7 @@ pub fn open_page(w: &World, families: &[String], chip: u8, family: u8, size: [u3
         family,
         header_w: (size[0] as f32 - 8.0).max(1.0),
         compact: page_mode(size) == PageMode::Line,
-    })
+    }, measure)
 }
 
 fn catalog(w: &World, families: &[String]) -> Vec<SpellFact> {
@@ -1371,17 +1385,18 @@ fn spell_name(w: &World, id: u16) -> Option<String> {
 
 /// The target card's line, or nothing. Sub Blue Mage, a learned spell, and a monster that teaches
 /// nothing missing all stay quiet.
+/// A blank entity name is the zone list's name for that server id. The low 10 bits are not a key:
+/// a dynamic index must not pick a static monster.
+fn name_or_listed(live: &str, id: u32, names: &HashMap<u32, String>) -> String {
+    if !live.trim().is_empty() {
+        return live.to_string();
+    }
+    names.get(&id).cloned().unwrap_or_default()
+}
+
 fn live_name(w: &World, id: u32) -> String {
     let Some(e) = w.entities.get(&id) else { return String::new() };
-    if !e.name.trim().is_empty() {
-        return e.name.clone();
-    }
-    let idx = e.index;
-    w.npc_names
-        .iter()
-        .find(|(nid, _)| (*nid & 0x3ff) as u16 == idx & 0x3ff)
-        .map(|(_, n)| n.clone())
-        .unwrap_or_default()
+    name_or_listed(&e.name, id, &w.npc_names)
 }
 
 pub fn notice_line(w: &World, notice_on: bool) -> Option<String> {
@@ -1534,19 +1549,32 @@ pub fn wake_of(w: &World) -> Wake {
     }
 }
 
-/// What a rebuild of the list depends on. Scrolling is not one of them.
-pub fn page_stamp(w: &World, chip: u8, family: u8, size: [u32; 2]) -> u64 {
-    let mut h = wake_hash(true, &wake_of(w));
-    h = mix(h, jobdata::stamp());
+/// What a rebuild of the list depends on. The target is not one of them: the rows do not name it.
+/// `ttf` is the face the header was measured with. Scrolling is not one of them.
+pub fn list_stamp(wake: &Wake, data: u64, chip: u8, family: u8, size: [u32; 2], ttf: bool) -> u64 {
+    let mut wake = *wake;
+    wake.target = 0;
+    let mut h = wake_hash(true, &wake);
+    h = mix(h, data);
     h = mix(h, chip as u64);
     h = mix(h, family as u64);
     h = mix(h, size[0] as u64);
-    mix(h, size[1] as u64)
+    h = mix(h, size[1] as u64);
+    mix(h, u64::from(ttf))
+}
+
+/// What a rebuild of the list depends on. Scrolling is not one of them.
+pub fn page_stamp(w: &World, chip: u8, family: u8, size: [u32; 2], ttf: bool) -> u64 {
+    list_stamp(&wake_of(w), jobdata::stamp(), chip, family, size, ttf)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn built(q: &Query) -> Page {
+        build(q, &mut text_px)
+    }
 
     fn spell(id: u16, name: &str, level: u8, family: u8, family_name: &str, points: u8, learned: bool, set: bool) -> SpellFact {
         SpellFact {
@@ -1706,36 +1734,36 @@ mod tests {
                 compact: false,
             }
         }
-        let all = build(&page_of(&spells, &seen, Some(&data), zone, CHIP_ALL, false, None, 40));
+        let all = built(&page_of(&spells, &seen, Some(&data), zone, CHIP_ALL, false, None, 40));
         assert_eq!(all.rows.len(), 3);
         assert!(all.header.contains("Learned 2/3"));
         assert!(all.header.contains("Set 1/6 slots, 1/10 points"));
         assert!(all.header.contains("Skill 40"));
         assert!(all.header.contains(LEVELS_ONLY));
-        assert_eq!(build(&page_of(&spells, &seen, Some(&data), zone, CHIP_MISSING, false, None, 40)).rows.len(), 1);
-        assert_eq!(build(&page_of(&spells, &seen, Some(&data), zone, CHIP_SET, false, None, 40)).rows.len(), 1);
-        assert_eq!(build(&page_of(&spells, &seen, Some(&data), zone, CHIP_SEEN, false, None, 40)).rows.len(), 1);
-        let missing = build(&page_of(&spells, &seen, Some(&data), zone, CHIP_MISSING, false, None, 40));
+        assert_eq!(built(&page_of(&spells, &seen, Some(&data), zone, CHIP_MISSING, false, None, 40)).rows.len(), 1);
+        assert_eq!(built(&page_of(&spells, &seen, Some(&data), zone, CHIP_SET, false, None, 40)).rows.len(), 1);
+        assert_eq!(built(&page_of(&spells, &seen, Some(&data), zone, CHIP_SEEN, false, None, 40)).rows.len(), 1);
+        let missing = built(&page_of(&spells, &seen, Some(&data), zone, CHIP_MISSING, false, None, 40));
         assert_eq!(missing.rows[0].advice, "needs BLU 10");
         let at_level = {
             let mut low = spells.clone();
             low[2].level = 4;
-            build(&page_of(&low, &seen, Some(&data), zone, CHIP_MISSING, false, None, 40))
+            built(&page_of(&low, &seen, Some(&data), zone, CHIP_MISSING, false, None, 40))
         };
         assert!(at_level.rows[0].advice.contains("Sapling"));
         assert!(!at_level.rows[0].advice.contains("from data"));
-        let with = build(&page_of(&spells, &seen, Some(&data), zone, CHIP_MISSING, true, Some(rule), 9));
+        let with = built(&page_of(&spells, &seen, Some(&data), zone, CHIP_MISSING, true, Some(rule), 9));
         assert!(!with.header.contains(LEVELS_ONLY));
         assert_eq!(with.rows[0].advice, "short 12 skill");
         assert!(with.rows[0].card.iter().any(|l| l.contains("Sapling") && !l.contains("from data")));
         assert!(with.rows[0].card.iter().any(|l| l.contains("(from data)")));
         assert!(with.rows[0].card.iter().any(|l| l.contains("Family 10")));
         assert!(with.rows[0].card.iter().all(|l| !l.split_whitespace().any(|w| w == "50")));
-        let ready = build(&page_of(&spells, &seen, Some(&data), zone, CHIP_MISSING, true, Some(rule), 21));
+        let ready = built(&page_of(&spells, &seen, Some(&data), zone, CHIP_MISSING, true, Some(rule), 21));
         assert!(ready.rows[0].advice.contains("Sapling, West Ronfaure"));
         assert!(!ready.rows[0].advice.contains("from data"), "an observed teacher is preferred");
         let bare = jobdata::parse("V1\nBLUE\n520\t1\t10\t50\t100\t1\t5\tSapling\n").unwrap();
-        let levels = build(&page_of(&spells, &seen, Some(&bare), zone, CHIP_ALL, true, bare.blue_learn_rule(), 40));
+        let levels = built(&page_of(&spells, &seen, Some(&bare), zone, CHIP_ALL, true, bare.blue_learn_rule(), 40));
         assert!(levels.header.contains(LEVELS_ONLY), "a file with no RULE is levels only");
     }
 
@@ -1745,7 +1773,7 @@ mod tests {
         seen.see(520, 100, 3, "Sapling", 7);
         let spells = vec![spell(520, "Sprout Smack", 4, 10, "Plantoid", 2, false, false)];
         let zone = zone_of;
-        let page = build(&Query {
+        let page = built(&Query {
             spells: &spells,
             main: false,
             sub: true,
@@ -1875,6 +1903,11 @@ mod tests {
         moved.merits = 2;
         moved.zone = 101;
         assert_ne!(wake_hash(true, &wake), wake_hash(true, &moved), "a zone change restamps");
+        let listed = list_stamp(&wake, 5, 1, 0, [800, 480], false);
+        let retarget = Wake { target: 99, ..wake };
+        assert_eq!(list_stamp(&retarget, 5, 1, 0, [800, 480], false), listed, "the list ignores the target");
+        assert_ne!(wake_hash(true, &wake), wake_hash(true, &retarget), "the frame still follows the target");
+        assert_ne!(list_stamp(&wake, 5, 1, 0, [800, 480], true), listed, "the face is part of the list stamp");
         let body = [0.0, 0.0, phone.size[0] as f32, phone.size[1] as f32];
         let phone_rows = layout(body, phone.target, phone.gap, phone.size, 40, 0.0, phone.target);
         let row_h = row_height(phone.size, phone.target, phone.gap);
@@ -1888,7 +1921,7 @@ mod tests {
     fn headers_fit_the_three_panel_widths_and_a_missing_cap_uses_levels() {
         for width in [386.0_f32, 278.0, 310.0, 900.0] {
             let mut measure = text_px;
-            let lines = header_lines(2, 3, 1, 6, 1, 10, 40, true, width, false, &mut measure);
+            let lines = header_lines(2, 3, 1, 6, 1, 10, 40, true, width, false, false, &mut measure);
             assert!(!lines.is_empty());
             for line in &lines {
                 assert!(text_px(line) <= width + 0.5, "{line:?} is wider than {width}");
@@ -1900,7 +1933,7 @@ mod tests {
         assert_eq!(short_by(rule, 2, 0), None, "a missing cap row is unknown");
         let spells = vec![spell(520, "Sprout Smack", 12, 10, "Plantoid", 3, false, false)];
         let zone = zone_of;
-        let page = build(&Query {
+        let page = built(&Query {
             spells: &spells,
             main: true,
             sub: false,
@@ -1919,6 +1952,37 @@ mod tests {
             compact: false,
         });
         assert_eq!(page.rows[0].advice, "needs BLU 12");
+        let old = jobdata::parse("V1\nBLUE\n520\t1\t10\t50\t100\t1\t5\n").unwrap();
+        assert!(old.blue_nameless());
+        let mut wide = text_px;
+        let ask = built(&Query {
+            spells: &spells,
+            main: true,
+            sub: false,
+            blu_level: 8,
+            skill: 0,
+            slots: 6,
+            point_cap: 10,
+            rule: None,
+            book: &Book::default(),
+            data: Some(&old),
+            zone_name: &zone,
+            here: 100,
+            chip: CHIP_ALL,
+            family: 0,
+            header_w: 900.0,
+            compact: false,
+        });
+        assert!(ask.header.contains(REBUILD), "{}", ask.header);
+        let short = header_lines(2, 3, 1, 6, 1, 10, 40, true, 278.0, true, true, &mut wide);
+        assert_eq!(short.len(), 1);
+        assert!(short[0].contains(REBUILD_SHORT), "{short:?}");
+        assert!(!short[0].contains("job-data.txt"), "a short panel uses the short ask");
+        assert!(wide(short[0].as_str()) <= 278.5, "{short:?}");
+        let mut dat = |s: &str| text_px(s) * 3.0;
+        let retail = header_lines(2, 3, 1, 6, 1, 10, 40, false, 386.0, false, false, &mut dat);
+        let inter = header_lines(2, 3, 1, 6, 1, 10, 40, false, 386.0, false, false, &mut wide);
+        assert_ne!(retail, inter, "a wider face picks a different header");
     }
 
     #[test]
@@ -1958,5 +2022,26 @@ mod tests {
         let rows = plate_rows(wrapped.len(), step);
         assert!(16.0 * rows as f32 + 0.01 >= step * wrapped.len() as f32);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_blank_name_uses_the_server_id_and_card_text_starts_under_the_x() {
+        let mut names = HashMap::new();
+        names.insert(0x0100, "Static".into());
+        // 0x1100 and 0x0100 share the low 10 bits. The old scan would have returned Static.
+        assert_eq!(name_or_listed("", 0x1100, &names), "");
+        assert_eq!(name_or_listed("", 0x0100, &names), "Static");
+        assert_eq!(name_or_listed("Live", 0x0100, &names), "Live");
+        let body = [0.0, 0.0, 400.0, 320.0];
+        let target = 36.0;
+        let lines = 3usize;
+        let step = card_step(target);
+        let rows = plate_rows(lines, step).saturating_add(1);
+        let plate = crate::client::thor_bestiary::card_plate(body, target, rows);
+        let close = crate::client::thor_logic::help_close(plate, target);
+        let top = card_text_top(plate, close);
+        assert!(top + 0.01 >= close[1] + close[3], "text starts under the X");
+        let last = top + step * lines as f32;
+        assert!(last <= plate[1] + plate[3] - 4.0, "the last line stays inside the plate, last {last} plate {}", plate[1] + plate[3]);
     }
 }

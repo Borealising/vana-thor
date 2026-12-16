@@ -26,9 +26,31 @@ pub struct Teacher {
     pub name: String,
 }
 
-/// Zone-list key the Blue tab shares with a DAT name: lower case, underscores as spaces.
+/// Zone-list key the Blue tab shares with a DAT name.
+///
+/// A server name and a DAT name both go through here. Case is folded. Underscores and hyphens,
+/// including the DAT's dashes, become spaces. Apostrophes, including the DAT's, are dropped.
 pub fn kind_key(name: &str) -> String {
-    name.trim().chars().map(|c| if c == '_' { ' ' } else { c }).collect::<String>().to_ascii_lowercase()
+    let mut out = String::with_capacity(name.len());
+    let mut gap = false;
+    for c in name.trim().chars() {
+        match c {
+            '_' | '-' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' => {
+                if !gap && !out.is_empty() {
+                    out.push(' ');
+                    gap = true;
+                }
+            }
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201B}' | '\u{02BC}' => {}
+            other => {
+                for low in other.to_lowercase() {
+                    out.push(low);
+                }
+                gap = false;
+            }
+        }
+    }
+    out
 }
 
 /// The numbers the server's "can learn" check uses. Spell level stays in the DAT; this is the cap column.
@@ -117,6 +139,8 @@ pub struct Book {
     attach: HashMap<u32, Vec<Attach>>,
     upgrades: HashMap<u32, Vec<Upgrade>>,
     skipped: u32,
+    /// The file's `V1` line. Empty until a file has been parsed.
+    version: String,
 }
 
 impl Book {
@@ -124,7 +148,7 @@ impl Book {
         self.teachers.get(&spell).map(Vec::as_slice).unwrap_or(&[])
     }
 
-    /// Teachers of this kind in this zone. The key ignores case and treats underscores as spaces.
+    /// Teachers of this kind in this zone. The key folds case, underscores, hyphens and apostrophes.
     pub fn blue_at(&self, zone: u16, name: &str) -> &[Teacher] {
         let key = kind_key(name);
         if key.is_empty() {
@@ -166,6 +190,25 @@ impl Book {
 
     pub fn skipped(&self) -> u32 {
         self.skipped
+    }
+
+    /// The version line of the file this book was parsed from. Empty for a book that was not loaded.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// BLUE has rows and every name is empty. An older file, from before the name column, reads this way.
+    pub fn blue_nameless(&self) -> bool {
+        let mut any = false;
+        for list in self.teachers.values() {
+            for teacher in list {
+                any = true;
+                if !teacher.name.trim().is_empty() {
+                    return false;
+                }
+            }
+        }
+        any
     }
 }
 
@@ -401,6 +444,7 @@ pub fn parse(text: &str) -> Result<Book, String> {
         rule.caps = caps;
         rule.have = have;
     }
+    book.version = "V1".into();
     index_blue(&mut book);
     Ok(book)
 }
@@ -690,6 +734,8 @@ fn open_if_due(cache: &mut Cache, now: Instant, paths: &[PathBuf]) -> Decision {
 fn store(cache: &mut Cache, source: Source, parsed: Result<Book, String>) -> Option<Arc<Book>> {
     match parsed {
         Ok(book) => {
+            // One line at load. The format stays V1; a file from before the name column is still V1.
+            log::info!("job-data: {}", book.version);
             let book = Arc::new(book);
             cache.source = Some(source);
             cache.book = Some(book.clone());
@@ -840,6 +886,21 @@ not a row and not counted
         let book = parse(GOOD).unwrap();
         assert_eq!(book.skipped(), 0);
         assert_eq!(book.attachment_mods(1, 0)[0].value, 3);
+    }
+
+    #[test]
+    fn the_version_is_logged_from_the_file_and_a_nameless_blue_section_is_marked() {
+        let old = parse("V1\nBLUE\n9001\t1\t2\t3\t4\t5\t6\n").unwrap();
+        assert_eq!(old.version(), "V1");
+        assert!(old.blue_nameless(), "seven columns are the file from before the name column");
+        let named = parse("V1\nBLUE\n9001\t1\t2\t3\t4\t5\t6\tHare\n").unwrap();
+        assert!(!named.blue_nameless());
+        let quiet = parse("V1\nRULE\n29\t1\n").unwrap();
+        assert!(!quiet.blue_nameless(), "a file with no BLUE rows is not a nameless teacher list");
+        assert_eq!(kind_key("Jaggedy-Eared_Jack"), kind_key("Jaggedy\u{2013}Eared Jack"));
+        assert_eq!(kind_key("Do'Bho Venomtail"), kind_key("Do\u{2019}Bho Venomtail"));
+        assert_eq!(kind_key("Mouse_Bat"), "mouse bat");
+        assert!(kind_key("---").is_empty());
     }
 
     #[test]

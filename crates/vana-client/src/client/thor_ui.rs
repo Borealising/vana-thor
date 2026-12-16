@@ -7421,25 +7421,33 @@ impl Model {
 
     fn blue_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         let names = blue_family_names(gu);
+        // Take the cached page out so this paint can borrow it without copying every card line.
+        let keep = w.is_some();
         let page = match w {
             Some(world) => {
-                let key = super::thor_blue::page_stamp(world, self.blue_chip, self.blue_family, layout.size);
-                if self.blue_key == key
-                    && let Some(cached) = self.blue_cached.clone()
-                {
-                    cached
-                } else {
-                    let built = super::thor_blue::open_page(world, &names, self.blue_chip, self.blue_family, layout.size);
+                let key = super::thor_blue::page_stamp(world, self.blue_chip, self.blue_family, layout.size, gu.draws_ttf());
+                if self.blue_key != key || self.blue_cached.is_none() {
+                    // The header is fitted with the face this skin draws. Retail is the DAT font.
+                    let mut measure = |s: &str| gu.text_width(s);
+                    let built = super::thor_blue::open_page(
+                        world,
+                        &names,
+                        self.blue_chip,
+                        self.blue_family,
+                        layout.size,
+                        &mut measure,
+                    );
                     self.blue_key = key;
-                    self.blue_cached = Some(built.clone());
-                    built
+                    self.blue_cached = Some(built);
                 }
+                self.blue_cached.take().unwrap_or_else(super::thor_blue::Page::empty)
             }
             None => super::thor_blue::Page::empty(),
         };
         self.blue_ids = page.rows.iter().map(|r| r.id).collect();
         self.blue_fams = page.families.clone();
         self.blue_row_n = page.rows.len();
+        self.clamp_blue_focus(layout);
         let laid = |scroll| {
             super::thor_blue::layout(
                 layout.body,
@@ -7500,6 +7508,9 @@ impl Model {
                 self.blue_card = None;
             }
         }
+        if keep {
+            self.blue_cached = Some(page);
+        }
     }
 
     /// The spell card. Same plate and close square as a Bestiary card. Opening it sends nothing.
@@ -7511,7 +7522,8 @@ impl Model {
         let mut measure = |s: &str| gu.text_width(s);
         let wrapped = super::thor_blue::wrap_lines(lines, text_w, &mut measure);
         let step = super::thor_blue::card_step(help.target);
-        self.blue_lines = super::thor_blue::plate_rows(wrapped.len(), step);
+        // One extra row keeps the close control's band, so the text can start under the X.
+        self.blue_lines = super::thor_blue::plate_rows(wrapped.len(), step).saturating_add(1);
         let plate = super::thor_bestiary::card_plate(help.body, help.target, self.blue_lines);
         let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
         draw_popup_scrim(gu, lw, lh);
@@ -7520,8 +7532,8 @@ impl Model {
         self.hits.push((plate, Kind::List));
         draw_ffxi_window(gu, plate);
         let close = super::thor_bestiary::close_at(plate, help.target);
-        let inner_top = plate[1] + 8.0;
-        let inner_h = (plate[3] - 16.0).max(step);
+        let inner_top = super::thor_blue::card_text_top(plate, close);
+        let inner_h = (plate[1] + plate[3] - 8.0 - inner_top).max(step);
         let content = wrapped.len() as f32 * step;
         self.blue_max = (content - inner_h).max(0.0);
         self.blue_scroll = self.blue_scroll.clamp(0.0, self.blue_max);
@@ -7549,6 +7561,11 @@ impl Model {
         if !vertical {
             return false;
         }
+        // A touch filter can leave the hand on a row the new list does not have.
+        if (cur as usize) >= self.blue_row_n {
+            self.clamp_blue_focus(layout);
+            return true;
+        }
         let next = if matches!(d, super::thor_focus::Dir::Down) {
             let i = cur as usize + 1;
             if i >= self.blue_row_n {
@@ -7563,6 +7580,17 @@ impl Model {
         self.reveal_blue_row(next, layout);
         self.focus = Some(super::thor_focus::Wid::JobRow(next as u16));
         true
+    }
+
+    /// The focused row index stays inside the list. A filter that shortens the list lands on the last row.
+    fn clamp_blue_focus(&mut self, layout: &thor_logic::ScreenLayout) {
+        let Some(super::thor_focus::Wid::JobRow(cur)) = self.focus else { return };
+        if self.blue_row_n == 0 || (cur as usize) < self.blue_row_n {
+            return;
+        }
+        let last = self.blue_row_n - 1;
+        self.focus = Some(super::thor_focus::Wid::JobRow(last as u16));
+        self.reveal_blue_row(last, layout);
     }
 
     fn reveal_blue_row(&mut self, index: usize, layout: &thor_logic::ScreenLayout) {
@@ -14972,6 +15000,37 @@ mod tests {
         m.blue_card = Some(520);
         assert!(!m.pad_back());
         assert!(m.blue_card.is_none());
+        m.blue_card = None;
+        m.blue_row_n = 5;
+        m.focus = Some(Wid::JobRow(30));
+        assert!(m.nudge_blue(super::super::thor_focus::Dir::Down, &layout));
+        let Some(Wid::JobRow(i)) = m.focus else { panic!("the hand left the list") };
+        assert!(i < 5, "a filter that shortens the list clamps the row, got {i}");
+    }
+
+    #[test]
+    fn the_header_uses_the_face_the_skin_draws() {
+        let mut gu = super::super::game_ui::GameUi::with_font(crate::dat::font::Font::mono(8));
+        let sample = "Learned 2/3   Set 1/6 slots, 1/10 points   Skill 40";
+        gu.set_ttf(false);
+        assert!(!gu.draws_ttf(), "retail, with the switch off, draws the DAT font");
+        let dat = gu.text_width(sample);
+        gu.set_ttf(true);
+        assert!(gu.draws_ttf());
+        let inter = gu.text_width(sample);
+        assert_ne!(dat, inter, "the DAT font and Inter are not the same width");
+        let width = dat.min(inter) + 1.0;
+        gu.set_ttf(false);
+        let retail_lines = {
+            let mut retail = |s: &str| gu.text_width(s);
+            super::super::thor_blue::header_lines(2, 3, 1, 6, 1, 10, 40, false, width, false, false, &mut retail)
+        };
+        gu.set_ttf(true);
+        let modern_lines = {
+            let mut modern = |s: &str| gu.text_width(s);
+            super::super::thor_blue::header_lines(2, 3, 1, 6, 1, 10, 40, false, width, false, false, &mut modern)
+        };
+        assert_ne!(retail_lines, modern_lines, "the header fit follows the face");
     }
 
     #[test]
