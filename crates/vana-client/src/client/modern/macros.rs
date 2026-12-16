@@ -522,33 +522,46 @@ fn editor(ui: &mut Ui, m: &super::Modern, gu: &GameUi, e: &macroedit::EditorView
 
 /// The palette while Ctrl or Alt is held (FUN_101a3b20): its ten keys over the chat window, the cursor's cell lit.
 fn held_palette(p: &mut Panels, w: &World) {
-    let Some(mac) = w.macros.as_ref().filter(|_| w.palette.0 != 0 && !w.lua.hides("palette")) else { return };
+    // The layout editor shows the Ctrl palette while neither is held, so it can be placed.
+    let pal = match w.palette.0 {
+        0 if p.editing => 1,
+        k => k as usize,
+    };
+    let Some(mac) = w.macros.as_ref().filter(|_| pal != 0 && !w.lua.hides("palette")) else { return };
     let (m, ctx) = (p.m, p.ctx);
-    let pal = w.palette.0 as usize;
     let screen = ctx.content_rect();
     let width = 10.0 * (KEY_W + 6.0) + 44.0;
     let h = m.rects.borrow().get("macro palette").map_or(120.0, |r| r.height());
-    // On the chat window, else the screen's bottom (a faded chat window folds into the screen's edge).
+    // On the chat window, else the screen's bottom (a faded chat window folds into the screen's edge), until the
+    // player places it in the layout editor.
     let edge = m.chat_edge.get().filter(|c| !c.1).map_or(screen.max.y, |(r, _)| r.min.y).min(screen.max.y);
-    let at = pos2(screen.center().x - width / 2.0, edge - h - 6.0);
+    let placed = p.layout.contains_key("macro palette");
+    let at = (!placed).then(|| pos2(screen.center().x - width / 2.0, edge - h - 6.0));
     let label = if pal == 1 { "Ctrl" } else { "Alt" };
     let note = format!("{}  Set {}", mac.book_title(mac.book), mac.set + 1);
     let titles: Vec<String> = (0..10).map(|k| mac.recs[k + 10 * (pal - 1)].title()).collect();
     let off: Vec<bool> = (0..10).map(|k| m.macro_off(w, &mac.recs[k + 10 * (pal - 1)])).collect();
     let cur = w.palette.3[pal - 1];
-    p.panel_at(
-        "macro palette",
-        Some(Title { icon: Some("icons/macro"), text: label, note: Some(&note), name: false }),
-        width,
-        at,
-        |ui| {
-            ui.horizontal(|ui| {
-                for (k, t) in titles.iter().enumerate() {
-                    keycap(ui, m, k, t, (k == cur).then_some(true), off[k]);
-                }
-            });
-        },
-    );
+    let title = Some(Title { icon: Some("icons/macro"), text: label, note: Some(&note), name: false });
+    let keys = |ui: &mut Ui| {
+        ui.horizontal(|ui| {
+            for (k, t) in titles.iter().enumerate() {
+                keycap(ui, m, k, t, (k == cur).then_some(true), off[k]);
+            }
+        });
+    };
+    match at {
+        Some(at) => {
+            p.panel_at("macro palette", title, width, at, keys);
+            // The editor may move it from there; its place is saved once it does.
+            if p.editing {
+                p.fixed.remove("macro palette");
+            }
+        }
+        None => {
+            p.panel("macro palette", title, width, keys);
+        }
+    }
 }
 
 /// The storage the slot editor lists (mcrmogc's rows: child 1 -> container 0, 2 -> 1, 3 -> 2, the others theirs).
@@ -617,9 +630,14 @@ fn equip_sets(p: &mut Panels, w: &mut World, gu: &GameUi, v: &esmenu::View) {
                                 _ if resp.hovered() => "controls/item_slot_hover",
                                 _ => "controls/item_slot_normal",
                             };
-                            if let Some(sp) = m.art.sprite(face) {
-                                ui.painter().add(paint::nine_slice(&sp, r, 0.5, Color32::WHITE));
-                            }
+                            super::chrome::nine(
+                                ui.painter(),
+                                m,
+                                face,
+                                r,
+                                super::chrome::Scale::Fixed(0.5),
+                                Color32::WHITE,
+                            );
                             if e.grid == c {
                                 let col = if e.on_list { m.theme.color("bronze") } else { m.theme.color("focus") };
                                 ui.painter().rect_stroke(

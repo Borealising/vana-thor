@@ -28,6 +28,12 @@ pub fn width(ui: &Ui, label: &str, font: &FontId, min: f32) -> f32 {
 /// The baseline under a row of tabs (drawn before them, so the open tab covers it).
 pub fn baseline(p: &Painter, m: &super::Modern, row: Rect, alpha: f32) {
     let y = row.max.y - 0.5;
+    if m.theme.look.controls == super::theme::Chrome::Neon {
+        let (a, b) = (m.theme.color("accent"), m.theme.color("accent2"));
+        let r = Rect::from_min_max(pos2(row.min.x, y - 0.5), pos2(row.max.x, y + 0.5));
+        p.add(super::neon::hgradient(r, a.gamma_multiply(0.45 * alpha), b.gamma_multiply(0.15 * alpha)));
+        return;
+    }
     p.line_segment(
         [pos2(row.min.x, y), pos2(row.max.x, y)],
         Stroke::new(1.0, m.theme.color("bronze").gamma_multiply(0.6 * alpha)),
@@ -53,8 +59,13 @@ pub fn paint(p: &Painter, m: &super::Modern, r: Rect, label: &str, font: &FontId
         )
     };
     let t = if s.open { r } else { Rect::from_min_max(pos2(r.min.x, r.min.y + DROP), r.max) };
-    p.rect(t, radius, face.gamma_multiply(alpha), Stroke::new(1.0, edge.gamma_multiply(alpha)), StrokeKind::Inside);
-    if s.open {
+    let neon = m.theme.look.controls == super::theme::Chrome::Neon;
+    if neon {
+        super::neon::tab(p, m, t, s.open, s.hover, alpha);
+    } else {
+        p.rect(t, radius, face.gamma_multiply(alpha), Stroke::new(1.0, edge.gamma_multiply(alpha)), StrokeKind::Inside);
+    }
+    if s.open && !neon {
         // Open into the content: the bottom edge and the baseline under it painted over in the face.
         p.line_segment(
             [pos2(t.min.x + 1.0, t.max.y - 0.5), pos2(t.max.x - 1.0, t.max.y - 0.5)],

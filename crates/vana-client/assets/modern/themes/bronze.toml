@@ -1,0 +1,75 @@
+# The modern UI's first look: the production pack's bronze frames, charcoal and gold.
+# Every other theme starts from this one; a theme names only what it changes.
+
+[palette]
+charcoal = "#0a1118"
+surface = "#14212c"
+bronze = "#b88b49"
+gold = "#e4c077"
+focus = "#79b8ec"
+hp = "#e94c5b"
+mp = "#419ee6"
+tp = "#dba13b"
+text = "#e6e1d6"
+muted = "#8f9da6"
+# Accents the procedural styles draw with (glows, gradients).
+accent = "#e4c077"
+accent2 = "#b88b49"
+glow = "#e4c077"
+panel_top = "#1a2a37"
+panel_bottom = "#0c141c"
+alert = "#e94c5b"
+valid = "#3fc7b0"
+invalid = "#e94c5b"
+cast = "#e4c077"
+experience = "#e4c077"
+experience_capped = "#78aaff"
+# The unread count's text on its badge, an auto-translate phrase in the chat line.
+badge_text = "#18140c"
+phrase = "#80b0ff"
+# Timers by time left (from 30 s, 20 s, 10 s, under 10 s).
+timer_long = "#46be5a"
+timer_mid = "#dcc83c"
+timer_short = "#e68c3c"
+timer_end = "#dc3c3c"
+# Wide Scan: players, NPCs, monsters; the minimap's arrow for the player and its target ring.
+scan_player = "#6eaaff"
+scan_npc = "#6ed278"
+scan_monster = "#eb5f5f"
+minimap_self = "#f25522"
+minimap_target = "#dc2828"
+# The status icons' cursor box, the network meter (good, fair), the target arrow out of range.
+cursor_box = "#ff6a2a"
+net_good = "#58d068"
+net_fair = "#d8b040"
+pointer_far = "#ff6e5a"
+
+[fonts]
+# A bundled face (FiraSans-Regular, FiraSans-SemiBold, Inter-SemiBold, Inter-BoldItalic, JetBrainsMono-Regular) or a
+# .ttf / .otf file in the theme's folder.
+body = "FiraSans-Regular"
+title = "FiraSans-SemiBold"
+label = "Inter-BoldItalic"
+name = "Inter-SemiBold"
+mono = "JetBrainsMono-Regular"
+
+[sizes]
+ui = 16.0
+title = 18.0
+small = 14.5
+
+[style]
+# Window frames: pack, hairline, gilt, corners, shadow, neon.
+frame = "pack"
+# Menu rows: framed, hairline, soft, gilt, bevel, neon.
+rows = "gilt"
+# Buttons, fields, item slots, check boxes: pack or neon.
+controls = "pack"
+# HP / MP / TP and the other bars: pack or neon.
+gauges = "pack"
+# Corner radius of the drawn styles, glow strength (0 .. 2), border width.
+radius = 6.0
+glow = 0.0
+border = 1.0
+# Open / close animations: 0 off, 1 normal, 2 twice as fast.
+anim = 0.0

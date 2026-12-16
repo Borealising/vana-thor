@@ -665,6 +665,12 @@ enum Cmd {
         /// The panels, the menu and an edge window in a border style: pack, hairline, gilt, corners, shadow.
         #[arg(long)]
         borders: Option<String>,
+        /// A theme by name (Bronze, Neon, or one in the themes folder).
+        #[arg(long)]
+        theme: Option<String>,
+        /// The layout editor over the panels.
+        #[arg(long)]
+        edit: bool,
         /// The windows' background opacity (config modern_opacity).
         #[arg(long, default_value_t = 0.85)]
         opacity: f32,
@@ -698,6 +704,10 @@ enum Cmd {
         /// Title rows with long notes: the Commands window on long target names, a target with a long name.
         #[arg(long)]
         titles: bool,
+        /// Edge windows held by the top edge under the top bar (one open, one folded), and tab groups of them held by
+        /// the left and the right edges.
+        #[arg(long)]
+        top_edge: bool,
     },
     /// Disassemble a zone's event scripts (event DAT), with dialogue text inlined.
     EventDump {
@@ -765,6 +775,16 @@ enum Cmd {
         /// The player's race (1 Hume M .. 8 Galka) for value 0x7f87.
         #[arg(long, default_value_t = 0)]
         race: u8,
+        /// The player's name in the text (default "Player").
+        #[arg(long)]
+        player: Option<String>,
+        /// The player is female (the `[his/her]` forms).
+        #[arg(long)]
+        female: bool,
+        /// Print what was said, a JSON object a line: each message with its speaker's name as shown and its text
+        /// as a mod's `message` event has it, each choice, then the end.
+        #[arg(long)]
+        json: bool,
     },
     /// Decode a .bgw / .spw to WAV: --id N (effect id, or music number with --music) or --file.
     SoundDump {
@@ -1538,6 +1558,8 @@ fn main() -> Result<()> {
             font_strong,
             rows,
             borders,
+            theme,
+            edit,
             opacity,
             kit,
             alliance,
@@ -1545,6 +1567,7 @@ fn main() -> Result<()> {
             favs,
             modes,
             titles,
+            top_edge,
             settings,
             gm,
             controller,
@@ -1563,6 +1586,8 @@ fn main() -> Result<()> {
                     list,
                     rows,
                     borders,
+                    theme,
+                    edit,
                     opacity,
                     kit,
                     alliance,
@@ -1570,6 +1595,7 @@ fn main() -> Result<()> {
                     favs,
                     modes,
                     titles,
+                    top_edge,
                     settings,
                     gm,
                     controller,
@@ -1636,11 +1662,12 @@ fn main() -> Result<()> {
             voice::probe(&name, seconds, mic, record, channel, peer)
         }
         Cmd::EventSweep { zones } => event_vm::sweep(&zones),
-        Cmd::EventRun { zone, event, target, choice, param, race } => {
+        Cmd::EventRun { zone, event, target, choice, param, race, player, female, json } => {
             let mut p = [0u32; 8];
             p.iter_mut().zip(param).for_each(|(d, s)| *d = s);
             let c: Vec<Option<u32>> = choice.iter().map(|&c| (c >= 0).then_some(c as u32)).collect();
-            event_vm::run_cli(zone, event as u16, target, p, &c, race)
+            let o = event_vm::RunOptions { choices: &c, race, player, female, json };
+            event_vm::run_cli(zone, event as u16, target, p, o)
         }
         Cmd::ItemDump { lang, key, ids } => itemshot::dump(&lang, key, &ids),
         Cmd::ItemIconShot { ids, out, lang } => itemshot::icon_shot(&ids, &out, &lang),

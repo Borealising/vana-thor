@@ -233,6 +233,9 @@ pub fn draw(p: &mut Panels, w: &mut World) {
     for (mod_id, win) in w.lua.windows_where(|x| !x.edge && (x.open || x.animate)) {
         // One standing in for a built-in panel takes its id: its place, docking, /uimodes and hiding.
         let id = win.panel.clone().unwrap_or_else(|| format!("mod:{mod_id}:{}", win.id));
+        if !win.title.is_empty() {
+            p.m.set_title(&id, &win.title);
+        }
         if id == "focus" && target_down {
             continue;
         }
@@ -796,11 +799,10 @@ pub(super) fn body(
                 let shown = r.intersect(ui.clip_rect());
                 if shown.is_positive() {
                     let ppp = ctx.pixels_per_point();
-                    // Under the pointer, whether it is on top there: no panel or window over it (tips aside).
-                    let top = ctx.pointer_latest_pos().is_none_or(|q| {
-                        !shown.contains(q)
-                            || ctx.layer_id_at(q).is_none_or(|l| l == ui.layer_id() || l.order == egui::Order::Tooltip)
-                    });
+                    // Under the pointer, whether it is on top there: no panel, window or open list over it.
+                    let top = ctx
+                        .pointer_latest_pos()
+                        .is_none_or(|q| !shown.contains(q) || ctx.layer_id_at(q).is_none_or(|l| l == ui.layer_id()));
                     clicks.push(Click::CanvasAt(
                         i,
                         [r.min.x * ppp, r.min.y * ppp],
@@ -834,11 +836,10 @@ pub(super) fn body(
                     _ => {}
                 }
                 if let Some((x, y)) = at {
-                    // Any window or panel under the pointer (this one too): only the background layer is the HUD's.
-                    let covered = ctx.pointer_latest_pos().is_some_and(|q| {
-                        ctx.layer_id_at(q)
-                            .is_some_and(|l| !matches!(l.order, egui::Order::Background | egui::Order::Tooltip))
-                    });
+                    // Any window, panel or open list under the pointer (this one too): only the background layer is the HUD's.
+                    let covered = ctx
+                        .pointer_latest_pos()
+                        .is_some_and(|q| ctx.layer_id_at(q).is_some_and(|l| l.order != egui::Order::Background));
                     if resp.drag_started() {
                         clicks.push(Click::CanvasDrag(i, 0, x, y, covered));
                     } else if resp.drag_stopped() {

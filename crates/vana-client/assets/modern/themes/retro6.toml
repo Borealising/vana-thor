@@ -1,0 +1,5 @@
+# Retro over the game's window style 6: deep navy marble.
+base = "Retro 1 Blue"
+
+[style]
+window = 6
