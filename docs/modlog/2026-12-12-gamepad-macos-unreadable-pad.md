@@ -30,13 +30,17 @@ Nothing here is retail's: retail has no macOS client. It is about the device lay
   intensity control) level / 0xffff. The level itself is still `Rumble::frame`'s (FUN_10007ae0, unchanged).
   Checked on the DualSense Edge on Bluetooth outside the client: the engine opened, every start, level and stop
   call returned without an error, and the pad was felt buzzing (the user). Seen in game on the same pad (2026-12-13).
-- A controller without haptics, or whose engine fails before it has played, is asked again after 10 s (logged
-  once for that controller); an engine that fails after it has played is made again at the next level. (Before
-  the review of 2026-12-16 a failed start after a stop refused the controller for the session.) Not seen in game:
-  the DualSense's engine has not failed. The engine's `stoppedHandler` and `resetHandler` (called by Core Haptics
-  when the system stops the engine, as for the app going into the background or an audio interruption, or resets
-  its server, after which the players are dead) mark it stale; the next call with a level above 0, a held level
-  too, lets it go and makes another. Not seen in game: neither handler has been seen to fire.
+- The engine starts without the frame waiting (`startWithCompletionHandler:`): until Core Haptics reports it
+  running, a level is not applied, and the next call applies it (a held level repeats every fifth tick); the
+  player is made then. A controller without haptics, or whose engine fails to start or fails before it has
+  played, is asked again after 10 s (logged once for that controller); an engine that fails after it has played
+  is made again at the next level. The engine's `stoppedHandler` and `resetHandler` (called by Core Haptics when
+  the system stops the engine, as for the app going into the background or an audio interruption, or resets its
+  server, after which the players are dead) mark it stale; it is let go, and another is made a second later at a
+  call with a level above 0, a held level too (the system may stop each new engine at once while the app is in
+  the background). (Before the reviews of 2026-12-16: the engine started on the frame, blocking it; a failed start
+  after a stop refused the controller for the session; a stopped engine was not found.) Not seen in game: the
+  first rumble since the change, the handlers firing, a failed start.
 - The rumble holds its level until the next call, as an XInput pad's motors hold what XInputSetState last set
   (retail's FUN_10007ae0 sets them through FUN_10008ed0, the `XInputSetState` that FUN_10008e10 loads): if the
   frames stop (a stall), the pad goes on at that level until they come again. Not checked: what retail's motors

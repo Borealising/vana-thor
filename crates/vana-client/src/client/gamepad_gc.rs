@@ -18,9 +18,9 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_foundation::NSString;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 #[link(name = "GameController", kind = "framework")]
@@ -51,27 +51,41 @@ thread_local! {
     /// The controller that has no haptics, or whose engine failed before it ever played, and when it may be asked
     /// again.
     static REFUSED: RefCell<Option<(Obj, Instant)>> = const { RefCell::new(None) };
+    /// When an engine may be made again after the system stopped or reset the last one (`REBUILD_WAIT`).
+    static REBUILD: Cell<Option<Instant>> = const { Cell::new(None) };
 }
+
+/// How long after a stopped or reset engine another is made: the system can stop each new one at once (the app in
+/// the background), and `Rumble::frame` repeats a held level every fifth tick.
+const REBUILD_WAIT: Duration = Duration::from_secs(1);
 
 /// How long a refused controller is left alone before its haptics are asked for again (a pad just connected may
 /// not have its haptics yet).
 const RETRY: Duration = Duration::from_secs(10);
 
-/// A controller's haptic engine (a CHHapticEngine) and the player of the one endless event on it, with the level
-/// the player plays at (0: stopped).
+/// The engine's state (`Haptics::engine`), written by its blocks on a thread of Core Haptics' (CHHapticEngine.h:
+/// "callbacks arrive on a non-main thread") and read on the main thread.
+const STARTING: u8 = 0;
+const RUNNING: u8 = 1;
+/// Its start failed.
+const FAILED: u8 = 2;
+/// The system stopped it (the app in the background, an audio interruption: stoppedHandler) or reset its server
+/// (resetHandler), after which its players are dead.
+const STALE: u8 = 3;
+
+/// A controller's haptic engine (a CHHapticEngine), started without waiting (`startWithCompletionHandler:`), and
+/// the player of the one endless event on it, made once the engine runs, with the level it plays at (0: stopped).
 struct Haptics {
     controller: Obj,
-    /// Held while its player is in use.
-    _engine: Obj,
-    player: Obj,
+    engine: Obj,
+    /// STARTING, RUNNING, FAILED or STALE, from the engine's blocks.
+    state: Arc<AtomicU8>,
+    pattern: Obj,
+    player: Option<Obj>,
     level: u16,
     /// The player has played at a level above 0: a failure after that is the engine's (made again at the next
     /// level), not the controller's.
     played: bool,
-    /// Set by the engine's stoppedHandler or resetHandler (on a thread of Core Haptics'): the system stopped the
-    /// engine (the app in the background, an audio interruption) or reset its server, after which its players are
-    /// dead. The next `rumble` lets this one go and makes another.
-    stale: Arc<AtomicBool>,
 }
 
 /// GCExtendedGamepad's buttons as padsin's virtual numbers (gamepad::VIRTUAL by position: buttonA is the bottom
@@ -205,33 +219,39 @@ fn text(s: &AnyObject) -> String {
     unsafe { std::ffi::CStr::from_ptr(utf8) }.to_string_lossy().into_owned()
 }
 
-/// The controller's haptic engine, started, and a player of one continuous event at full intensity that lasts
-/// until it is stopped.
-fn open(controller: &AnyObject, stale: &Arc<AtomicBool>) -> Result<(Obj, Obj), String> {
-    let haptics = get(controller, "haptics").ok_or("the controller has no haptics")?;
+/// The controller's haptic engine, asked to start (the start completes on Core Haptics' thread; the frame does not
+/// wait for it), and the pattern of one continuous event at full intensity that lasts until its player stops.
+fn open(controller: Obj) -> Result<Haptics, String> {
+    let haptics = get(&controller, "haptics").ok_or("the controller has no haptics")?;
     let mut err: *mut AnyObject = std::ptr::null_mut();
+    let state = Arc::new(AtomicU8::new(STARTING));
     // SAFETY: GCDeviceHaptics and Core Haptics calls with the argument types their headers give, on the main
-    // thread; each `error:` is an NSError** that is written only on failure.
+    // thread; each `error:` is an NSError** that is written only on failure. The engine copies each block; the
+    // blocks only store to `state` (and log), as they run on another thread.
     unsafe {
         let engine: Option<Obj> = msg_send![&*haptics, createEngineWithLocality: GCHapticsLocalityDefault];
         let engine = engine.ok_or("no haptic engine")?;
-        // The handlers come on a thread of Core Haptics' (CHHapticEngine.h), so they only mark the engine stale.
-        // The engine copies each block.
-        let (s, r) = (stale.clone(), stale.clone());
+        let (s, r) = (state.clone(), state.clone());
         let stopped = block2::RcBlock::new(move |reason: isize| {
             log::debug!("gamepad (GameController) rumble: the engine stopped (reason {reason})");
-            s.store(true, Ordering::Relaxed);
+            s.store(STALE, Ordering::Release);
         });
         let reset = block2::RcBlock::new(move || {
             log::debug!("gamepad (GameController) rumble: the haptic server reset");
-            r.store(true, Ordering::Relaxed);
+            r.store(STALE, Ordering::Release);
         });
         let _: () = msg_send![&*engine, setStoppedHandler: &*stopped];
         let _: () = msg_send![&*engine, setResetHandler: &*reset];
-        let ok: bool = msg_send![&*engine, startAndReturnError: &mut err];
-        if !ok {
-            return Err(error(err));
-        }
+        let st = state.clone();
+        // Only from STARTING: a stop or reset that came first stays.
+        let started = block2::RcBlock::new(move |e: *mut AnyObject| {
+            let to = if e.is_null() { RUNNING } else { FAILED };
+            if to == FAILED {
+                log::debug!("gamepad (GameController) rumble: the engine did not start ({})", error(e));
+            }
+            let _ = st.compare_exchange(STARTING, to, Ordering::AcqRel, Ordering::Acquire);
+        });
+        let _: () = msg_send![&*engine, startWithCompletionHandler: &*started];
         let alloc: objc2::rc::Allocated<AnyObject> = msg_send![class!(CHHapticEventParameter), alloc];
         let full: Obj = msg_send![alloc, initWithParameterID: CHHapticEventParameterIDHapticIntensity, value: 1.0f32];
         let params: Obj = msg_send![class!(NSArray), arrayWithObject: &*full];
@@ -248,8 +268,7 @@ fn open(controller: &AnyObject, stale: &Arc<AtomicBool>) -> Result<(Obj, Obj), S
         let alloc: objc2::rc::Allocated<AnyObject> = msg_send![class!(CHHapticPattern), alloc];
         let pattern: Option<Obj> = msg_send![alloc, initWithEvents: &*events, parameters: &*none, error: &mut err];
         let pattern = pattern.ok_or_else(|| error(err))?;
-        let player: Option<Obj> = msg_send![&*engine, createPlayerWithPattern: &*pattern, error: &mut err];
-        Ok((engine, player.ok_or_else(|| error(err))?))
+        Ok(Haptics { controller, engine, state, pattern, player: None, level: 0, played: false })
     }
 }
 
@@ -257,11 +276,13 @@ fn open(controller: &AnyObject, stale: &Arc<AtomicBool>) -> Result<(Obj, Obj), S
 /// the player started) stops it first: else that pad could go on buzzing with nothing left to stop it.
 impl Drop for Haptics {
     fn drop(&mut self) {
-        // Always, as `level` is not yet set when a call fails after the start. A stopped player's error is logged.
+        // Always when there is a player, as `level` is not yet set when a call fails after the start. A stopped
+        // player's error is logged.
+        let Some(player) = &self.player else { return };
         let mut err: *mut AnyObject = std::ptr::null_mut();
         // SAFETY: CHHapticPatternPlayer's stopAtTime:error:, as `set` calls it; a failure (the controller gone) is
         // only logged.
-        let ok: bool = unsafe { msg_send![&*self.player, stopAtTime: 0.0f64, error: &mut err] };
+        let ok: bool = unsafe { msg_send![&**player, stopAtTime: 0.0f64, error: &mut err] };
         if !ok {
             log::debug!("gamepad (GameController) rumble stop: {}", error(err));
         }
@@ -269,17 +290,24 @@ impl Drop for Haptics {
 }
 
 impl Haptics {
-    /// The player at `level`: started from 0, stopped at 0, and its intensity set in between.
+    /// The player at `level`, made first if the engine has none yet: started from 0, stopped at 0, and its
+    /// intensity set in between. Called only while the engine runs.
     fn set(&mut self, level: u16) -> Result<(), String> {
         let mut err: *mut AnyObject = std::ptr::null_mut();
-        // SAFETY: CHHapticPatternPlayer calls with the argument types its header gives; time 0 is "now".
+        // SAFETY: CHHapticEngine and CHHapticPatternPlayer calls with the argument types their headers give; time 0
+        // is "now".
         unsafe {
+            if self.player.is_none() {
+                let p: Option<Obj> = msg_send![&*self.engine, createPlayerWithPattern: &*self.pattern, error: &mut err];
+                self.player = Some(p.ok_or_else(|| error(err))?);
+            }
+            let player = self.player.as_deref().unwrap_or_else(|| unreachable!());
             if level == 0 {
-                let ok: bool = msg_send![&*self.player, stopAtTime: 0.0f64, error: &mut err];
+                let ok: bool = msg_send![player, stopAtTime: 0.0f64, error: &mut err];
                 return if ok { Ok(()) } else { Err(error(err)) };
             }
             if self.level == 0 {
-                let ok: bool = msg_send![&*self.player, startAtTime: 0.0f64, error: &mut err];
+                let ok: bool = msg_send![player, startAtTime: 0.0f64, error: &mut err];
                 if !ok {
                     return Err(error(err));
                 }
@@ -292,7 +320,7 @@ impl Haptics {
                 relativeTime: 0.0f64,
             ];
             let gains: Obj = msg_send![class!(NSArray), arrayWithObject: &*gain];
-            let ok: bool = msg_send![&*self.player, sendParameters: &*gains, atTime: 0.0f64, error: &mut err];
+            let ok: bool = msg_send![player, sendParameters: &*gains, atTime: 0.0f64, error: &mut err];
             if ok { Ok(()) } else { Err(error(err)) }
         }
     }
@@ -300,19 +328,32 @@ impl Haptics {
 
 /// Both motors at `level` (XInputSetState's scale, 0 off), on the framework's pad that plays (`controllers`: the
 /// one last used). With two pads connected that can be another than gilrs's chosen one (padguid): a GCController
-/// shows no USB ids, so the two lists cannot be paired. A controller without haptics, or whose engine fails before
-/// it has played, is left alone for RETRY (logged once a controller); an engine that fails after it has played (the
-/// system stops one when its controller goes) is made again at the next level. An engine the system stopped or reset
-/// (its handlers mark it `stale`) is let go and made again at the next call with a level above 0, a held one too.
+/// shows no USB ids, so the two lists cannot be paired.
+///
+/// The engine starts without the frame waiting for it; until it runs a level is not applied, and the next call (a
+/// held level repeats every fifth tick) applies it. A controller without haptics, or whose engine fails to start or
+/// fails before it has played, is left alone for RETRY (logged once a controller); an engine that fails after it
+/// has played is made again at the next level. An engine the system stopped or reset (STALE) is let go and made
+/// again REBUILD_WAIT later, at a call with a level above 0, a held one too.
 ///
 /// The level holds until the next call, as an XInput pad's motors hold what XInputSetState last set (retail's
 /// FUN_10007ae0 sets them every fifth tick through FUN_10008ed0): if the frames stop (a stall), the pad goes on at
 /// that level until they come again. Ours, not checked against retail: whether retail stops its motors on a stall.
 pub fn rumble(level: u16) {
     HAPTICS.with_borrow_mut(|h| {
-        if h.as_ref().is_some_and(|h| h.stale.load(Ordering::Relaxed)) {
-            // Its players are dead: let it go (the stop on drop may fail, logged) and make another below.
-            *h = None;
+        let now = Instant::now();
+        match h.as_ref().map(|h| h.state.load(Ordering::Acquire)) {
+            Some(STALE) => {
+                // Its players are dead: let it go (the stop on drop may fail, logged) and make another later.
+                *h = None;
+                REBUILD.set(Some(now + REBUILD_WAIT));
+            }
+            Some(FAILED) => {
+                if let Some(old) = h.take() {
+                    refuse(&old.controller, "the engine did not start", now);
+                }
+            }
+            _ => {}
         }
         if level == 0 && h.as_ref().is_none_or(|h| h.level == 0) {
             return;
@@ -329,21 +370,30 @@ pub fn rumble(level: u16) {
             }
             let Some(c) = pad else { return };
             if h.is_none() {
-                let now = Instant::now();
-                if REFUSED.with_borrow(|r| r.as_ref().is_some_and(|(r, until)| same(r, &c) && now < *until)) {
+                if REFUSED.with_borrow(|r| r.as_ref().is_some_and(|(r, until)| same(r, &c) && now < *until))
+                    || REBUILD.get().is_some_and(|t| now < t)
+                {
                     return;
                 }
-                let stale = Arc::new(AtomicBool::new(false));
-                match open(&c, &stale) {
-                    Ok((engine, player)) => {
-                        log::info!("gamepad (GameController) rumble: {}", name(&c));
-                        *h = Some(Haptics { controller: c, _engine: engine, player, level: 0, played: false, stale });
+                let again = REBUILD.take().is_some();
+                match open(c.clone()) {
+                    Ok(made) => {
+                        if again {
+                            log::debug!("gamepad (GameController) rumble: {} (engine made again)", name(&c));
+                        } else {
+                            log::info!("gamepad (GameController) rumble: {}", name(&c));
+                        }
+                        *h = Some(made);
                     }
                     Err(e) => return refuse(&c, &e, now),
                 }
             }
         }
         let Some(s) = h else { return };
+        if s.state.load(Ordering::Acquire) != RUNNING {
+            // Still starting: the next call applies the level.
+            return;
+        }
         match s.set(level) {
             Ok(()) => {
                 s.level = level;
@@ -353,7 +403,7 @@ pub fn rumble(level: u16) {
                 if s.played {
                     log::debug!("gamepad (GameController) rumble: {e}");
                 } else {
-                    refuse(&s.controller, &e, Instant::now());
+                    refuse(&s.controller, &e, now);
                 }
                 *h = None;
             }
@@ -368,6 +418,7 @@ pub fn shutdown() {
     rumble(0);
     HAPTICS.take();
     REFUSED.take();
+    REBUILD.take();
 }
 
 fn same(a: &AnyObject, b: &AnyObject) -> bool {
