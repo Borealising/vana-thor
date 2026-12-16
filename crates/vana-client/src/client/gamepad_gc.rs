@@ -18,7 +18,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_foundation::NSString;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -48,26 +48,35 @@ thread_local! {
     static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The rumble's engine and player, once a pad has rumbled.
     static HAPTICS: RefCell<Option<Haptics>> = const { RefCell::new(None) };
-    /// The controller that has no haptics, or whose engine failed before it ever played, and when it may be asked
-    /// again.
-    static REFUSED: RefCell<Option<(Obj, Instant)>> = const { RefCell::new(None) };
-    /// The controller whose engine was let go after the system stopped or reset it, or after it failed once it had
-    /// played; when another may be made for it (`REBUILD_WAIT`); and whether the one let go had played.
-    static REBUILD: RefCell<Option<(Obj, Instant, bool)>> = const { RefCell::new(None) };
-    /// An engine has been made in this session: from then on one is kept ready (`warm`).
-    static USED: Cell<bool> = const { Cell::new(false) };
+    /// The controller whose engines have been lost in a row since its last play, and when another may be made.
+    static LOSSES: RefCell<Option<Loss>> = const { RefCell::new(None) };
+    /// The controller that has played a level in this session: the one `warm` keeps an engine ready for.
+    static PLAYED: RefCell<Option<Obj>> = const { RefCell::new(None) };
 }
 
-/// How long after a stopped or reset engine another is made: the system can stop each new one at once (the app in
-/// the background), and `Rumble::frame` repeats a held level every fifth tick.
-const REBUILD_WAIT: Duration = Duration::from_secs(1);
 /// A start whose completion has not come by then is taken for a failed one (the controller gone mid-start, the
 /// haptic server hung), so the controller is not left silent for the session with nothing logged.
 const START_LIMIT: Duration = Duration::from_secs(5);
+/// The wait before another engine after one lost, doubled for each loss in a row up to `LOSS_MAX`: the system can
+/// stop each new engine at once (the app in the background), and `Rumble::frame` repeats a held level every fifth
+/// tick, so without it an engine would be made about four times a second.
+const LOSS_FIRST: Duration = Duration::from_secs(1);
+const LOSS_MAX: Duration = Duration::from_secs(60);
+/// The loss in a row that is logged at info (the ones before are routine: a stop for the background, a reconnect).
+const LOSS_TOLD: u32 = 3;
 
-/// How long a refused controller is left alone before its haptics are asked for again (a pad just connected may
-/// not have its haptics yet).
-const RETRY: Duration = Duration::from_secs(10);
+/// A controller's engines lost in a row (stopped or reset by the system, a failed or timed-out start, a failed
+/// call, no haptics at all), and when another may be made for it. A level played clears it.
+struct Loss {
+    controller: Obj,
+    streak: u32,
+    until: Instant,
+}
+
+/// The wait after the `streak`-th loss in a row: LOSS_FIRST, doubled each time, at most LOSS_MAX.
+fn loss_wait(streak: u32) -> Duration {
+    LOSS_FIRST.saturating_mul(1 << streak.saturating_sub(1).min(16)).min(LOSS_MAX)
+}
 
 /// The engine's state (`Haptics::engine`), written by its blocks on a thread of Core Haptics' (CHHapticEngine.h:
 /// "callbacks arrive on a non-main thread") and read on the main thread.
@@ -91,11 +100,6 @@ struct Haptics {
     pattern: Obj,
     player: Option<Obj>,
     level: u16,
-    /// The player has played at a level above 0, or this engine was made again for the same controller after one
-    /// that had (REBUILD): a failure then is the engine's (made again REBUILD_WAIT later), not the controller's.
-    played: bool,
-    /// This engine's own player has played (not only `played` carried over from the one before).
-    own: bool,
 }
 
 /// GCExtendedGamepad's buttons as padsin's virtual numbers (gamepad::VIRTUAL by position: buttonA is the bottom
@@ -231,7 +235,7 @@ fn text(s: &AnyObject) -> String {
 
 /// The controller's haptic engine, asked to start (the start completes on Core Haptics' thread; the frame does not
 /// wait for it), and the pattern of one continuous event at full intensity that lasts until its player stops.
-fn open(controller: Obj, played: bool) -> Result<Haptics, String> {
+fn open(controller: Obj) -> Result<Haptics, String> {
     let haptics = get(&controller, "haptics").ok_or("the controller has no haptics")?;
     let mut err: *mut AnyObject = std::ptr::null_mut();
     let state = Arc::new(AtomicU8::new(STARTING));
@@ -242,7 +246,7 @@ fn open(controller: Obj, played: bool) -> Result<Haptics, String> {
         let engine: Option<Obj> = msg_send![&*haptics, createEngineWithLocality: GCHapticsLocalityDefault];
         let engine = engine.ok_or("no haptic engine")?;
         let (s, r) = (state.clone(), state.clone());
-        // Only from STARTING or RUNNING: a failed start stays FAILED (RETRY), not taken for a stop.
+        // Only from STARTING or RUNNING: a failed start stays FAILED, not taken for a stop.
         let to_stale = |a: &AtomicU8| {
             let cas = |from| a.compare_exchange(from, STALE, Ordering::AcqRel, Ordering::Acquire);
             let _ = cas(STARTING).or_else(|_| cas(RUNNING));
@@ -283,17 +287,7 @@ fn open(controller: Obj, played: bool) -> Result<Haptics, String> {
         let alloc: objc2::rc::Allocated<AnyObject> = msg_send![class!(CHHapticPattern), alloc];
         let pattern: Option<Obj> = msg_send![alloc, initWithEvents: &*events, parameters: &*none, error: &mut err];
         let pattern = pattern.ok_or_else(|| error(err))?;
-        Ok(Haptics {
-            controller,
-            engine,
-            state,
-            asked: Instant::now(),
-            pattern,
-            player: None,
-            level: 0,
-            played,
-            own: false,
-        })
+        Ok(Haptics { controller, engine, state, asked: Instant::now(), pattern, player: None, level: 0 })
     }
 }
 
@@ -362,12 +356,10 @@ impl Haptics {
 /// shows no USB ids, so the two lists cannot be paired.
 ///
 /// The engine starts without the frame waiting for it; until it runs a level is not applied, and the next call (a
-/// held level repeats every fifth tick) applies it. So that a short pulse is not lost to a start, `warm` keeps an
-/// engine ready once one has been made in the session; the session's first pulse can still be shorter than the
-/// start and go unfelt. A controller without haptics, or whose engine fails to start or fails before it has played,
-/// or whose start has not completed within START_LIMIT, is left alone for RETRY (logged once a controller). An
-/// engine the system stopped or reset (STALE), or that fails after it has played, is let go and made again for that
-/// controller REBUILD_WAIT later; the new one keeps the old one's `played`.
+/// held level repeats every fifth tick) applies it. `warm` keeps an engine ready for a controller that has played,
+/// so a short pulse after a stop or a reconnect does not wait for a start; a controller's first pulse in the session
+/// can be shorter than the start and go unfelt. Every engine lost (`lose`) makes the controller wait before the next
+/// one, longer for each loss in a row (`loss_wait`), until a level plays.
 ///
 /// The level holds until the next call, as an XInput pad's motors hold what XInputSetState last set (retail's
 /// FUN_10007ae0 sets them every fifth tick through FUN_10008ed0): if the frames stop (a stall), the pad goes on at
@@ -379,10 +371,13 @@ pub fn rumble(level: u16) {
         if level == 0 && h.as_ref().is_none_or(|h| h.level == 0) {
             return;
         }
-        // Asked on every call with a level: `Rumble::frame` repeats a held level, and the pad that plays can change
-        // under it.
-        if level != 0 && (!ready(h, now) || h.as_ref().is_some_and(|h| h.level == level)) {
-            return;
+        if level != 0 {
+            // Asked on every call with a level: `Rumble::frame` repeats a held level, and the pad that plays can
+            // change under it.
+            let pad = controllers().into_iter().next().map(|(c, _)| c);
+            if !ready(h, pad, now) || h.as_ref().is_some_and(|h| h.level == level) {
+                return;
+            }
         }
         let Some(s) = h else { return };
         if s.state.load(Ordering::Acquire) != RUNNING {
@@ -392,18 +387,17 @@ pub fn rumble(level: u16) {
         match s.set(level) {
             Ok(()) => {
                 s.level = level;
-                s.played |= level != 0;
-                s.own |= level != 0;
+                if level != 0 {
+                    LOSSES.with_borrow_mut(|l| {
+                        if l.as_ref().is_some_and(|l| same(&l.controller, &s.controller)) {
+                            *l = None;
+                        }
+                    });
+                    PLAYED.set(Some(s.controller.clone()));
+                }
             }
             Err(e) => {
-                if s.played {
-                    // Most likely stopped by the system before its stoppedHandler marked it: the same wait as STALE.
-                    // The standing goes on only if this engine itself played, so failures in a row end in RETRY.
-                    log::debug!("gamepad (GameController) rumble: {e}");
-                    REBUILD.set(Some((s.controller.clone(), now + REBUILD_WAIT, s.own)));
-                } else {
-                    refuse(&s.controller, &e, now);
-                }
+                lose(&s.controller, &e, now);
                 *h = None;
             }
         }
@@ -411,60 +405,41 @@ pub fn rumble(level: u16) {
 }
 
 /// The rumble is on, the window has the focus, and nothing plays (gamepad.rs, at each of `Rumble::frame`'s level-0
-/// calls; not in the background, where the system may stop every engine and one would be made each second): once
-/// an engine has been made in this session, one is kept ready for the pad that plays, so that a pulse after a stop
-/// (the app back from the background), a new pad, or a refusal's RETRY does not wait for a start. Before the
-/// session's first rumble the framework is not asked anything here.
+/// calls; not in the background, where the system may stop every engine): an engine is kept ready for the pad that
+/// plays if it is the controller that has played a level in this session, so that its pulse after a stop (the app
+/// back from the background) or a reconnect does not wait for a start. No other controller is asked anything here:
+/// a pad that has not rumbled gets no engine before it does.
 pub fn warm() {
-    if !USED.get() {
-        return;
-    }
     HAPTICS.with_borrow_mut(|h| {
         let now = Instant::now();
         settle(h, now);
-        ready(h, now);
+        let pad = controllers().into_iter().next().map(|(c, _)| c);
+        if PLAYED.with_borrow(|p| p.as_ref().is_some_and(|p| pad.as_ref().is_some_and(|c| same(p, c)))) {
+            ready(h, pad, now);
+        }
     });
 }
 
-/// Lets go of an engine the system stopped or reset (its controller to be made another REBUILD_WAIT later), or
-/// whose start failed or has not completed within START_LIMIT (its controller refused for RETRY, or REBUILD_WAIT
-/// for an engine made again after one that had played).
+/// Lets go of an engine the system stopped or reset, or whose start failed or has not completed within START_LIMIT:
+/// each a loss for its controller.
 fn settle(h: &mut Option<Haptics>, now: Instant) {
-    let state = h.as_ref().map(|h| match h.state.load(Ordering::Acquire) {
-        STARTING if now.duration_since(h.asked) >= START_LIMIT => FAILED,
-        st => st,
+    let why = h.as_ref().and_then(|h| match h.state.load(Ordering::Acquire) {
+        STARTING if now.duration_since(h.asked) >= START_LIMIT => Some("the engine's start did not complete"),
+        FAILED => Some("the engine did not start"),
+        STALE => Some("the engine was stopped or reset by the system"),
+        _ => None,
     });
-    match state {
-        Some(STALE) => {
-            // Its players are dead: let it go (stopped on drop; a failure there is logged) and make another later.
-            if let Some(old) = h.take() {
-                REBUILD.set(Some((old.controller.clone(), now + REBUILD_WAIT, old.played)));
-            }
-        }
-        Some(FAILED) => {
-            if let Some(old) = h.take() {
-                let why = match old.state.load(Ordering::Acquire) {
-                    STARTING => "the engine's start did not complete",
-                    _ => "the engine did not start",
-                };
-                if old.played {
-                    // Made again for a controller whose engine had played: one more try REBUILD_WAIT later, as
-                    // after a stop, without that standing, so a start that keeps failing is refused next time.
-                    log::debug!("gamepad (GameController) rumble: {why}");
-                    REBUILD.set(Some((old.controller.clone(), now + REBUILD_WAIT, false)));
-                } else {
-                    refuse(&old.controller, why, now);
-                }
-            }
-        }
-        _ => {}
+    if let Some(why) = why
+        && let Some(old) = h.take()
+    {
+        // Stopped on drop (a failure there is logged).
+        lose(&old.controller, why, now);
     }
 }
 
-/// An engine for the pad that plays: the one there, else one made now (it starts without waiting), unless the
-/// controller is refused or waiting after a stop. False with no pad, or none to be made yet.
-fn ready(h: &mut Option<Haptics>, now: Instant) -> bool {
-    let pad = controllers().into_iter().next().map(|(c, _)| c);
+/// An engine for `pad`, the pad that plays: the one there, else one made now (it starts without waiting), unless
+/// the controller is waiting after a loss. False with no pad, or none to be made yet.
+fn ready(h: &mut Option<Haptics>, pad: Option<Obj>, now: Instant) -> bool {
     if h.as_ref().is_some_and(|h| pad.as_ref().is_none_or(|c| !same(c, &h.controller))) {
         // Another pad plays now: the old one's engine goes with it (its player stopped on drop).
         *h = None;
@@ -473,36 +448,17 @@ fn ready(h: &mut Option<Haptics>, now: Instant) -> bool {
     if h.is_some() {
         return true;
     }
-    if REFUSED.with_borrow(|r| r.as_ref().is_some_and(|(r, until)| same(r, &c) && now < *until)) {
+    if LOSSES.with_borrow(|l| l.as_ref().is_some_and(|l| same(&l.controller, &c) && now < l.until)) {
         return false;
     }
-    // A wait after a stop is that controller's; for another the record goes.
-    let rebuilt = REBUILD.with_borrow_mut(|r| match r {
-        Some((rc, until, _)) if same(rc, &c) && now < *until => None,
-        Some((rc, _, played)) if same(rc, &c) => {
-            let played = *played;
-            *r = None;
-            Some(Some(played))
-        }
-        _ => {
-            *r = None;
-            Some(None)
-        }
-    });
-    let Some(again) = rebuilt else { return false };
-    match open(c.clone(), again.unwrap_or(false)) {
+    match open(c.clone()) {
         Ok(made) => {
-            USED.set(true);
-            if again.is_some() {
-                log::debug!("gamepad (GameController) rumble: {} (engine made again)", name(&c));
-            } else {
-                log::info!("gamepad (GameController) rumble: {}", name(&c));
-            }
+            log::debug!("gamepad (GameController) rumble: an engine for {}", name(&c));
             *h = Some(made);
             true
         }
         Err(e) => {
-            refuse(&c, &e, now);
+            lose(&c, &e, now);
             false
         }
     }
@@ -514,24 +470,44 @@ fn ready(h: &mut Option<Haptics>, now: Instant) -> bool {
 pub fn shutdown() {
     rumble(0);
     HAPTICS.take();
-    REFUSED.take();
-    REBUILD.take();
-    USED.set(false);
+    LOSSES.take();
+    PLAYED.take();
 }
 
 fn same(a: &AnyObject, b: &AnyObject) -> bool {
     std::ptr::eq(a, b)
 }
 
-/// `c` gave no rumble: left alone for RETRY, logged the first time for this controller. The controller is held,
-/// so another cannot take its address while it is refused.
-fn refuse(c: &Obj, e: &str, now: Instant) {
-    REFUSED.with_borrow_mut(|r| {
-        if r.as_ref().is_some_and(|(r, _)| same(r, c)) {
-            log::debug!("gamepad (GameController) {}: no rumble ({e})", name(c));
+/// An engine of `c`'s was lost (or none could be made): the next waits `loss_wait` of the losses in a row, the
+/// count going on for the same controller until a level plays. Logged at debug, and at info at the LOSS_TOLD-th in a
+/// row. The controller is held, so another cannot take its address while the record stands.
+fn lose(c: &Obj, why: &str, now: Instant) {
+    LOSSES.with_borrow_mut(|l| {
+        let streak = l.as_ref().filter(|l| same(&l.controller, c)).map_or(1, |l| l.streak.saturating_add(1));
+        let wait = loss_wait(streak);
+        if streak == LOSS_TOLD {
+            log::info!(
+                "gamepad (GameController) {}: no rumble ({why}), {streak} times in a row; trying again after up to {}s",
+                name(c),
+                LOSS_MAX.as_secs()
+            );
         } else {
-            log::info!("gamepad (GameController) {}: no rumble ({e}); asked again every {}s", name(c), RETRY.as_secs());
+            log::debug!("gamepad (GameController) {}: rumble lost ({why}); again in {}s", name(c), wait.as_secs());
         }
-        *r = Some((c.clone(), now + RETRY));
+        *l = Some(Loss { controller: c.clone(), streak, until: now + wait });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wait after a loss doubles with each in a row from one second, and stays at the cap.
+    #[test]
+    fn loss_waits_double_to_the_cap() {
+        let secs: Vec<u64> = (1..=9).map(|n| loss_wait(n).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(loss_wait(0), LOSS_FIRST);
+        assert_eq!(loss_wait(u32::MAX), LOSS_MAX);
+    }
 }
