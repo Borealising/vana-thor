@@ -26,18 +26,24 @@ Nothing here is retail's: retail has no macOS client. It is about the device lay
   gilrs or not. `gamepad_gc::rumble` now takes the motors' level for every pad on macOS: the controller's own
   Core Haptics engine (`GCController.haptics`, its default locality: the handles on most controllers), one
   continuous event of `GCHapticDurationInfinite` started and stopped with the level, its intensity (the dynamic
-  intensity control) level / 0xffff. The level
-  itself is still `Rumble::frame`'s (FUN_10007ae0, unchanged). Checked on the DualSense Edge on Bluetooth outside
-  the client: the engine opened, every start, level and stop call returned without an error, and the pad was felt
-  buzzing (the user). Seen in game on the same pad (2026-12-13).
+  intensity control) level / 0xffff. The level itself is still `Rumble::frame`'s (FUN_10007ae0, unchanged).
+  Checked on the DualSense Edge on Bluetooth outside the client: the engine opened, every start, level and stop
+  call returned without an error, and the pad was felt buzzing (the user). Seen in game on the same pad (2026-12-13).
 - A controller without haptics, or whose engine fails before it has played, is asked again after 10 s (logged
   once for that controller); an engine that fails after it has played is made again at the next level. (Before
   the review of 2026-12-16 a failed start after a stop refused the controller for the session.) Not seen in game:
   the DualSense's engine has not failed.
+- The event lasts until its player is stopped, so a player let go (another pad plays now, or a call failed after
+  its start) is stopped first, and the client closing stops the rumble when its pad state is dropped (on macOS the
+  event loop returns). Not covered: a crash in the middle of a rumble (whether the system stops the event when the
+  process ends was not checked). Not seen in game: none of these cases has been met.
+- A mute pad when the framework lists no pad with the extended profile reads as released (before, and before this
+  change on every mute pad, gilrs's last state stayed held with nothing to let it go). Not seen in game.
 - Not covered: two pads at once. The rumble goes to the framework's pad that plays (the one last used), which can
   be another than gilrs's chosen one (padguid); a GCController shows no USB ids to pair the two by. The mute test
   is keyed by USB ids, so a second pad of the same model counts as mute while one of them is. Not checked: whether
-  the framework's first rumble puts a DualSense that gilrs reads into its extended mode; if it does, the pad reads
-  nothing until the listener's next one-second window closes with no readable report (one to two seconds), and
-  the fallback reads it from then on. The pad seen in that mode was in it before the client used the framework
+  the framework's first rumble puts a DualSense that gilrs reads into its extended mode; if it does, the pad keeps
+  the input gilrs read last (a stick held then reads as still held) until the listener's next one-second window
+  closes with no readable report (one to two seconds), and the fallback reads it from then on. The same gap comes
+  whenever a pad goes mute. The pad seen in that mode was in it before the client used the framework
   (2026-12-12, before the rumble commit). Only the DualSense Edge was tried.
