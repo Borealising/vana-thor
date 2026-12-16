@@ -261,7 +261,8 @@ pub struct Mixer {
     /// Play requests taken this mix, published to `Status::taken`.
     taken_now: Vec<u32>,
     /// The mods' sounds ended here since the last publish, for `Status::stolen`. No more than its room are kept: at
-    /// half of it the publish waits for the lists, so it would take that many in one mix to lose one.
+    /// half of it the publish waits for the lists, and commands are taken only while a full table's worth of steals
+    /// still fits, so none is lost. What the shared list has no room for stays here until it has.
     stolen_now: Vec<(u32, bool)>,
     rx: Receiver<Cmd>,
     rate: u32,
@@ -603,17 +604,18 @@ impl Mixer {
         let alive = if wait { self.status.alive.lock().ok() } else { self.status.alive.try_lock().ok() };
         if let Some(mut a) = alive {
             // The stolen handles go out before the list loses them, and are read after it (Audio::alive, then
-            // Audio::stolen): whoever sees a handle gone already has why. With their list busy the alive list
-            // waits a mix with them.
+            // Audio::stolen): whoever sees a handle gone already has why. With their list busy, or without room
+            // for all of them, the alive list waits a mix with them.
             let told = self.stolen_now.is_empty() || {
                 let s = if wait { self.status.stolen.lock().ok() } else { self.status.stolen.try_lock().ok() };
-                // Into the room their list has and no further (never an allocation here): with nobody reading
-                // it for that many steals, the ones past it are dropped, and those sounds end as "finished".
-                s.map(|mut s| {
-                    let room = s.capacity() - s.len();
-                    s.extend(self.stolen_now.drain(..).take(room));
+                // Into the room their list has and no further (never an allocation here): what does not fit stays
+                // in stolen_now for the next mix, and the alive list keeps those handles until it has gone out.
+                // stolen_now cannot grow meanwhile past its own room: commands wait while it is near full.
+                s.is_some_and(|mut s| {
+                    let n = (s.capacity() - s.len()).min(self.stolen_now.len());
+                    s.extend(self.stolen_now.drain(..n));
+                    self.stolen_now.is_empty()
                 })
-                .is_some()
             };
             if told {
                 a.clear();
@@ -904,7 +906,8 @@ mod tests {
     }
 
     /// Reading the stolen handles leaves the shared list its room, and the mixer never puts more in it than that:
-    /// publishing must not allocate in the audio callback.
+    /// publishing must not allocate in the audio callback. The steals past that room wait for it, with the alive
+    /// list and the commands, and none is lost: each ends as taken once the list is read again.
     #[test]
     fn stolen_list_keeps_its_room() {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -914,15 +917,60 @@ mod tests {
         assert!(room >= ROOM);
         let mut out = vec![0f32; 2 * 480];
         // Nobody reads for more steals than the list has room for: one mod sound after another at a share of one.
-        for n in 0..3 * ROOM as u32 {
+        let n = 3 * ROOM as u32;
+        for k in 0..n {
             let (dec, priority) = (silence(480_000), crate::audio::MOD_PRIORITY);
-            tx.send(Cmd::PlaySe { dec, level: 127, pan: 0x40, priority, handle: l(n), limit: 2 }).unwrap();
+            tx.send(Cmd::PlaySe { dec, level: 127, pan: 0x40, priority, handle: l(k), limit: 2 }).unwrap();
             m.render(&mut out);
         }
         assert_eq!(m.status.stolen.lock().unwrap().len(), room);
         assert_eq!(m.status.stolen.lock().unwrap().capacity(), room);
-        assert_eq!(m.status.take_stolen().len(), room);
+        assert_eq!(m.stolen_now.capacity(), ROOM);
+        // The game still counts the handles that did not fit as playing: in the alive list, or (started since it
+        // was held back) not yet published as taken, so still on their way (Audio::alive).
+        let alive = m.status.alive.lock().unwrap().clone();
+        let taken = m.status.taken.lock().unwrap().clone();
+        assert!(!m.stolen_now.is_empty());
+        assert!(m.stolen_now.iter().all(|(h, _)| alive.contains(h) || !taken.contains(h)));
+        let mut ended = m.status.take_stolen();
         assert_eq!(m.status.stolen.lock().unwrap().capacity(), room);
+        for _ in 0..n {
+            m.render(&mut out);
+            ended.extend(m.status.take_stolen());
+        }
+        assert_eq!(ended, (0..n - 1).map(|k| (l(k), false)).collect::<Vec<_>>());
+        assert_eq!(*m.status.alive.lock().unwrap(), vec![l(n - 1)]);
+    }
+
+    /// A hundred mod sounds asked for in one frame at the default limit, with two mixes between the game's reads
+    /// (as at 60 fps): more steals than the shared list's room between two reads. Every sound that leaves the alive
+    /// list has its steal there by the read that sees it gone, so none ends as "finished".
+    #[test]
+    fn steals_past_the_room_wait_for_the_next_read() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut m = Mixer::new(rx, 48000, Arc::new(Status::default()));
+        let l = |n: u32| crate::audio::MOD_HANDLES.start + n;
+        let n = 100;
+        for k in 0..n {
+            let (dec, priority) = (silence(480_000), crate::audio::MOD_PRIORITY);
+            tx.send(Cmd::PlaySe { dec, level: 127, pan: 0x40, priority, handle: l(k), limit: 12 }).unwrap();
+        }
+        let mut out = vec![0f32; 2 * 480];
+        let (mut seen, mut ended) = (Vec::new(), Vec::new());
+        for _ in 0..n {
+            m.render(&mut out);
+            m.render(&mut out);
+            // The game's read, in Audio's order: taken, alive, then stolen.
+            seen.extend(m.status.taken.lock().unwrap().drain(..));
+            let alive = m.status.alive.lock().unwrap().clone();
+            ended.extend(m.status.take_stolen());
+            for h in &seen {
+                assert!(alive.contains(h) || ended.contains(&(*h, false)), "{h:#x} gone without why");
+            }
+        }
+        assert_eq!(seen, (0..n).map(l).collect::<Vec<_>>());
+        assert_eq!(ended, (0..n - 6).map(|k| (l(k), false)).collect::<Vec<_>>());
+        assert_eq!(held(&m), (n - 6..n).map(l).collect::<Vec<_>>());
     }
 
     #[test]

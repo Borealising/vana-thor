@@ -59,8 +59,13 @@ has ended).
 - `Status::stolen` gets the mods' voices only (the game's own steals, in a fight or from the lobby's effect
   engines, are nobody's to ask about), is made with its room (`Status::default`), is read by draining
   (`Status::take_stolen`, so it keeps that room) and is never filled past it: the publish runs in the audio
-  callback and must not allocate. With nobody reading for more steals than the room (64), the ones past it are
-  dropped and those sounds end as "finished" (test `stolen_list_keeps_its_room`).
+  callback and must not allocate. Steals past its room (64) between two reads, as from a hundred mod sounds in
+  one frame with two mixes before the game reads, stay in the mixer's `stolen_now` and go out at a later mix; until
+  they have, the alive list is not rewritten and the taken handles are not published, and `stolen_now` does not
+  grow meanwhile, as commands wait while it is near full (tests `stolen_list_keeps_its_room`,
+  `steals_past_the_room_wait_for_the_next_read`). Before, the ones past the room were dropped and those sounds
+  ended as "finished". The list is read in the world only (`lua::audio::frame`); outside it `update_audio` drains
+  it, so steals left from the frames before a logout do not hold the alive list back in the lobby.
 - Seen and heard in game (2026-12-14), with a test mod's tones: a sound that runs out ends "finished" after its
   length, and `audio.playing` is true from the call and false after; `audio.stop` silences it at once and it ends
   "stopped"; at Sound Effect Channels 20, 12 and 20 sounds at once keep 10 and end the rest "taken" at once, with
