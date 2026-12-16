@@ -788,7 +788,15 @@ fn state_hash(
                 h
             }
         }
-        1 => hash_gear(h, w),
+        1 => {
+            let h = hash_gear(h, w);
+            // The equipped grid does not read bags or job-data.txt. The Upgrades chip does.
+            if model.gear_upgrades() {
+                mix(h, super::thor_upgrades::wake_hash(true, &super::thor_upgrades::wake_of(w)))
+            } else {
+                h
+            }
+        }
         2 => hash_party(h, w),
         3 => hash_items(h, w, model.bag),
         4 => hash_keys(h, w),

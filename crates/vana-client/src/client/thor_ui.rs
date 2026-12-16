@@ -1024,6 +1024,22 @@ pub struct Model {
     /// 0 commands, 1 job. The short page's chip.
     pets_chip: u8,
     pets_chip_tapped: bool,
+    /// 0 equipped, 1 upgrades. Config `thor_gear_view`.
+    gear_view: u8,
+    gear_view_tapped: bool,
+    /// The slot whose path card is open.
+    upgrade_card: Option<u8>,
+    /// The row to put the pad back on when the card closes.
+    upgrade_from: Option<u8>,
+    upgrade_scroll: f32,
+    upgrade_max: f32,
+    upgrade_lines: usize,
+    /// Scroll of the upgrade list.
+    upgrade_list: f32,
+    upgrade_list_max: f32,
+    /// Bags, job and job-data.txt generation the cached page was built from.
+    upgrade_key: u64,
+    upgrade_cached: Option<super::thor_upgrades::Page>,
     /// The rows last drawn, in hit order. A tap reads this list.
     pet_rows: Vec<super::thor_pets::Line>,
     /// Command and job rows in that paint. The pad's focus list uses the same counts.
@@ -1607,6 +1623,17 @@ impl Model {
             pets_tap: true,
             pets_chip: 0,
             pets_chip_tapped: false,
+            gear_view: 0,
+            gear_view_tapped: false,
+            upgrade_card: None,
+            upgrade_from: None,
+            upgrade_scroll: 0.0,
+            upgrade_max: 0.0,
+            upgrade_lines: 1,
+            upgrade_list: 0.0,
+            upgrade_list_max: 0.0,
+            upgrade_key: 0,
+            upgrade_cached: None,
             pet_rows: Vec::new(),
             pet_cmd_n: 0,
             pet_job_n: 0,
@@ -1722,6 +1749,10 @@ impl Model {
         h = fold(h, self.blue_family as u64);
         h = fold(h, self.blue_card.unwrap_or(0) as u64);
         h = fold(h, self.blue_scroll as u32 as u64);
+        h = fold(h, self.gear_view as u64);
+        h = fold(h, self.upgrade_card.unwrap_or(99) as u64);
+        h = fold(h, self.upgrade_scroll as u32 as u64);
+        h = fold(h, self.upgrade_list as u32 as u64);
         h = fold(h, self.ime_tell_to.as_ref().map_or(0, |n| n.len() + 1) as u64);
         // Covered is its own bit. `target_bits` stays on the mob, so opening the chat line still repaints.
         h = fold(h, u64::from(self.target_show && !self.target_hide));
@@ -2036,6 +2067,7 @@ impl Model {
         self.persist_time_group(cfg);
         self.persist_pets_chip(cfg);
         self.persist_blue_chip(cfg);
+        self.persist_gear_view(cfg);
         self.persist_warp_group(cfg);
         self.note_cross(cfg, w.as_deref_mut(), now);
         self.take_cross(cfg, w.as_deref_mut());
@@ -2077,6 +2109,25 @@ impl Model {
         if let Err(e) = cfg.save() {
             log::warn!("thor: saving the blue magic chip: {e:#}");
         }
+    }
+
+    /// Writes the Gear chip (Equipped or Upgrades). Tests skip the file so they cannot replace the player's config.
+    fn persist_gear_view(&mut self, cfg: &mut crate::config::Config) {
+        if !std::mem::take(&mut self.gear_view_tapped) {
+            return;
+        }
+        cfg.thor_gear_view = self.gear_view;
+        if cfg!(test) {
+            return;
+        }
+        if let Err(e) = cfg.save() {
+            log::warn!("thor: saving the gear view: {e:#}");
+        }
+    }
+
+    /// True while the Gear tab is showing Upgrades. The equipped grid does not use this.
+    pub(super) fn gear_upgrades(&self) -> bool {
+        super::thor_upgrades::view_id(self.gear_view) == super::thor_upgrades::VIEW_UPGRADES
     }
 
     /// Writes a tapped Warps group. Tests skip the file so they cannot replace the player's config.
@@ -3096,6 +3147,11 @@ impl Model {
             self.hits_stale = true;
             return false;
         }
+        if self.tab == 1 && self.upgrade_card.is_some() {
+            self.close_upgrade();
+            self.hits_stale = true;
+            return false;
+        }
         if self.rules_open {
             self.close_rules();
             return false;
@@ -3335,8 +3391,15 @@ impl Model {
             self.beast_scroll = (self.beast_scroll - dy).clamp(0.0, self.beast_max);
         } else if self.blue_card.is_some() && self.tab == super::thor_logic::BLUE_TAB {
             self.blue_scroll = (self.blue_scroll - dy).clamp(0.0, self.blue_max);
+        } else if self.upgrade_card.is_some() && self.tab == 1 {
+            self.upgrade_scroll = (self.upgrade_scroll - dy).clamp(0.0, self.upgrade_max);
         } else if self.help.is_none() {
-            if self.tab == 2 && matches!(self.press, Some(Kind::List)) {
+            if self.tab == 1
+                && self.gear_upgrades()
+                && matches!(self.press, None | Some(Kind::List | Kind::JobRow(_) | Kind::JobChip(_)))
+            {
+                self.upgrade_list = (self.upgrade_list - dy).clamp(0.0, self.upgrade_list_max);
+            } else if self.tab == 2 && matches!(self.press, Some(Kind::List)) {
                 self.party_scroll = (self.party_scroll - dy).clamp(0.0, self.party_max);
             } else if self.picker_open() && matches!(self.press, Some(Kind::List | Kind::GmRow(_))) {
                 // A drag that started on a row scrolls the list. The lift is a tap only when it did not move.
@@ -3494,15 +3557,23 @@ impl Model {
                 self.map_pan[0] = (self.map_pan[0] + dx).clamp(-400.0, 400.0);
                 self.map_pan[1] = (self.map_pan[1] + dy).clamp(-400.0, 400.0);
             }
-            1 => match self.focus {
-                Some(super::thor_focus::Wid::Status) => {
-                    self.status_scroll = (self.status_scroll + dy).clamp(0.0, self.status_max);
+            1 => {
+                if self.upgrade_card.is_some() {
+                    self.upgrade_scroll = (self.upgrade_scroll + dy).clamp(0.0, self.upgrade_max);
+                } else if self.gear_upgrades() {
+                    self.upgrade_list = (self.upgrade_list + dy).clamp(0.0, self.upgrade_list_max);
+                } else {
+                    match self.focus {
+                        Some(super::thor_focus::Wid::Status) => {
+                            self.status_scroll = (self.status_scroll + dy).clamp(0.0, self.status_max);
+                        }
+                        Some(super::thor_focus::Wid::Levels) => {
+                            self.levels_scroll = (self.levels_scroll + dy).clamp(0.0, self.levels_max);
+                        }
+                        _ => self.gear_scroll = (self.gear_scroll + dy).clamp(0.0, self.gear_max),
+                    }
                 }
-                Some(super::thor_focus::Wid::Levels) => {
-                    self.levels_scroll = (self.levels_scroll + dy).clamp(0.0, self.levels_max);
-                }
-                _ => self.gear_scroll = (self.gear_scroll + dy).clamp(0.0, self.gear_max),
-            },
+            }
             2 => self.party_scroll = (self.party_scroll + dy).clamp(0.0, self.party_max),
             3 => {
                 if matches!(self.focus, Some(super::thor_focus::Wid::Bag(_))) && self.bag_rail {
@@ -3697,6 +3768,16 @@ impl Model {
                 return Some(Kind::Close);
             }
         }
+        if id.is_none() && self.upgrade_card.is_some() && self.tab == 1 {
+            let bar = self.current_nav(&layout);
+            let help_layout = thor_logic::help_page(&layout, bar.occlude);
+            let plate =
+                super::thor_bestiary::card_plate(help_layout.body, help_layout.target, self.upgrade_lines.max(1));
+            let close = super::thor_bestiary::close_at(plate, help_layout.target);
+            if in_rect(p, close) || (in_rect(p, help_layout.body) && !in_rect(p, plate)) {
+                return Some(Kind::Close);
+            }
+        }
         if id.is_none() && self.map_tools && self.tab == 0 {
             let card = thor_logic::map_tools(&layout).card;
             // The painted card grabs its empty space. A stale frame has no hits yet, so do the same here:
@@ -3816,7 +3897,8 @@ impl Model {
                 || self.gear.is_some()
                 || self.pup_draft.is_some()
                 || self.pup_ask.is_some()
-                || self.blue_card.is_some(),
+                || self.blue_card.is_some()
+                || self.upgrade_card.is_some(),
             beast: self.beast_card.is_some(),
             picker: self.picker_open() || matches!(self.ask, Some(super::thor_page::Ask::ZoneForMob)),
             pins: self.pins_open,
@@ -3843,6 +3925,7 @@ impl Model {
                 self.close_pup_pad();
                 self.pup_ask = None;
                 self.blue_card = None;
+                self.close_upgrade();
             }
             thor_logic::BackLayer::Beast => self.close_beast_card(),
             thor_logic::BackLayer::Picker => self.picker_back(),
@@ -4267,6 +4350,11 @@ impl Model {
             self.blue_ids.clear();
             self.blue_row_n = 0;
         }
+        if self.tab == 1 && t != 1 {
+            self.upgrade_card = None;
+            self.upgrade_from = None;
+            self.upgrade_scroll = 0.0;
+        }
         self.tab = t;
         self.rules_open = false;
         self.cross_edit = 0;
@@ -4376,6 +4464,7 @@ impl Model {
                 self.gear = None;
                 self.close_beast_card();
                 self.blue_card = None;
+                self.close_upgrade();
             }
             Kind::Bag(c) => {
                 self.hits_stale = true;
@@ -4774,7 +4863,9 @@ impl Model {
             Kind::CrossRow(i) => self.cross_pick(w.as_deref_mut(), i),
             Kind::CrossCover => {}
             Kind::JobChip(i) => {
-                if self.tab == super::thor_logic::BLUE_TAB {
+                if self.tab == 1 {
+                    self.gear_chip_tap(i);
+                } else if self.tab == super::thor_logic::BLUE_TAB {
                     self.blue_chip_tap(i);
                 } else if self.pets_chip != i {
                     self.pets_chip = i;
@@ -4787,7 +4878,9 @@ impl Model {
                 }
             }
             Kind::JobRow(i) => {
-                if self.tab == super::thor_logic::BLUE_TAB {
+                if self.tab == 1 {
+                    self.open_upgrade(i);
+                } else if self.tab == super::thor_logic::BLUE_TAB {
                     self.blue_open(i);
                 } else {
                     self.pet_run(w, i, false);
@@ -5584,7 +5677,7 @@ impl Model {
         let page = &page;
         match self.tab {
             0 => self.map_page(gu, w, layout, span, map),
-            1 => self.gear_page(gu, w, page, set_name),
+            1 => self.gear_page(gu, w, layout, page, set_name),
             2 => self.party_page(gu, w, page.body),
             3 => self.items_page(gu, w, page),
             4 => self.keyboard_page(gu, w, page),
@@ -5746,6 +5839,11 @@ impl Model {
             },
             blue_card: self.blue_card.is_some(),
             blue_lines: self.blue_lines.max(1),
+            gear_view: super::thor_upgrades::view_id(self.gear_view),
+            upgrade_card: self.upgrade_card.is_some(),
+            upgrade_lines: self.upgrade_lines.max(1),
+            upgrade_list: self.upgrade_list,
+            gear_stop: -1.0,
             nav_n: self.nav_n,
             nav_shrunk: self.nav_shrunk,
             nav_sheet: self.nav_sheet,
@@ -5861,6 +5959,9 @@ impl Model {
         }
         if !self.blue_family_tapped {
             self.blue_family = cfg.thor_blue_family;
+        }
+        if !self.gear_view_tapped {
+            self.gear_view = super::thor_upgrades::view_id(cfg.thor_gear_view);
         }
         self.blue_notice = cfg.thor_blue_notice;
         let pets = cfg.thor_pets_tab && super::thor_pets::pet_job(main, sub);
@@ -6146,7 +6247,9 @@ impl Model {
 
     fn target_covered(&self, w: Option<&super::World>) -> bool {
         super::thor_logic::TargetCover {
-            beast: self.beast_card.is_some() || (self.tab == super::thor_logic::BLUE_TAB && self.blue_card.is_some()),
+            beast: self.beast_card.is_some()
+                || (self.tab == super::thor_logic::BLUE_TAB && self.blue_card.is_some())
+                || (self.tab == 1 && self.upgrade_card.is_some()),
             help: self.help.is_some(),
             gear: self.gear.is_some(),
             map_tools: self.map_tools,
@@ -6293,7 +6396,11 @@ impl Model {
             map_tools: self.map_tools,
             sheet: self.nav_sheet || self.pins_open,
             rules: self.rules_open,
-            item_card: self.help.is_some() || self.gear.is_some() || self.beast_card.is_some() || self.blue_card.is_some(),
+            item_card: self.help.is_some()
+                || self.gear.is_some()
+                || self.beast_card.is_some()
+                || self.blue_card.is_some()
+                || self.upgrade_card.is_some(),
             chip: self.chip_action.is_some(),
             collapsed: self.menu_open,
             popup: self.popup.is_some(),
@@ -6423,6 +6530,7 @@ impl Model {
             || self.rules_open
             || self.help.is_some()
             || self.beast_card.is_some()
+            || self.upgrade_card.is_some()
             || self.popup.is_some()
             || self.pins_open
             || self.menu_open
@@ -7429,7 +7537,8 @@ impl Model {
                 {
                     cached
                 } else {
-                    let built = super::thor_blue::open_page(world, &names, self.blue_chip, self.blue_family, layout.size);
+                    let built =
+                        super::thor_blue::open_page(world, &names, self.blue_chip, self.blue_family, layout.size);
                     self.blue_key = key;
                     self.blue_cached = Some(built.clone());
                     built
@@ -7470,7 +7579,8 @@ impl Model {
         }
         for (i, r) in geom.chips.iter().enumerate().take(geom.chip_n as usize) {
             let label = blue_chip_label(i, self.blue_family, &names, r[2]);
-            let on = i as u8 == self.blue_chip || (i == super::thor_blue::CHIP_FAMILY as usize && self.blue_family != 0);
+            let on =
+                i as u8 == self.blue_chip || (i == super::thor_blue::CHIP_FAMILY as usize && self.blue_family != 0);
             let ink = if on { YELLOW } else { WHITE };
             self.hits.push((*r, Kind::JobChip(i as u8)));
             gu.companion_text(&fit_label(gu, &label, r[2] - 8.0), r[0] + r[2] * 0.5, r[1] + 2.0, 1, ink);
@@ -7484,7 +7594,8 @@ impl Model {
             let Some(row) = page.rows.get(placed.index) else { continue };
             let title = fit_label(gu, &row.title, placed.rect[2] - 8.0);
             gu.companion_text(&title, placed.rect[0] + 4.0, placed.text_y, 0, WHITE);
-            if matches!(geom.mode, super::thor_blue::PageMode::Wrap) && placed.advice_y > 0.0 && !row.advice.is_empty() {
+            if matches!(geom.mode, super::thor_blue::PageMode::Wrap) && placed.advice_y > 0.0 && !row.advice.is_empty()
+            {
                 let advice = fit_label(gu, &row.advice, placed.rect[2] - 8.0);
                 gu.companion_text(&advice, placed.rect[0] + 4.0, placed.advice_y, 0, GREY);
             }
@@ -8859,6 +8970,11 @@ impl Model {
             && let Some(stop) = strip_top
         {
             page.chat_stop = stop;
+        }
+        if page.tab == 1
+            && let Some(stop) = strip_top
+        {
+            page.gear_stop = stop;
         }
         let mut ws = super::thor_focus::widgets_at(layout, &page, spots);
         // A server prompt, the help card, or the collapsed Menu returns before the page's list.
@@ -11007,6 +11123,7 @@ impl Model {
         &mut self,
         gu: &mut GameUi,
         w: Option<&super::World>,
+        screen: &thor_logic::ScreenLayout,
         layout: &thor_logic::ScreenLayout,
         set_name: Option<&str>,
     ) {
@@ -11015,9 +11132,14 @@ impl Model {
             gu.companion_text("Equipment is here once you are in game.", placed.name[0], placed.name[1], 0, WHITE);
             return;
         };
+        if self.gear_upgrades() {
+            self.sync_upgrades(world);
+            let stop = self.drawn_strip(screen).map(|g| g.card[1]);
+            self.paint_upgrades(gu, layout, &placed, stop);
+            return;
+        }
         let label = set_name.unwrap_or("No equip set matches");
-        let ny = placed.name[1] + (placed.name[3] - 16.0).max(0.0) / 2.0;
-        gu.companion_text(label, placed.name[0] + 4.0, ny, 0, if set_name.is_some() { YELLOW } else { GREY });
+        self.paint_gear_chips(gu, placed.name, label, if set_name.is_some() { YELLOW } else { GREY });
         self.gear_max = placed.max_scroll;
         self.gear_scroll = self.gear_scroll.clamp(0.0, self.gear_max);
         for (slot, r) in placed.visible(self.gear_scroll) {
@@ -11050,6 +11172,174 @@ impl Model {
                 Some((id, c, i, true))
             });
         }
+    }
+
+    /// Equipped | Upgrades, and the label to their right. The grid under the name row is unchanged.
+    fn paint_gear_chips(&mut self, gu: &mut GameUi, name: [f32; 4], label: &str, label_ink: [u8; 4]) {
+        let (chips, rest) = super::thor_upgrades::chip_band(name);
+        let y = name[1] + (name[3] - 16.0).max(0.0) / 2.0;
+        let titles = ["Equipped", "Upgrades"];
+        for (i, rect) in chips.iter().enumerate() {
+            let on = super::thor_upgrades::view_id(self.gear_view) == i as u8;
+            let text = fit_label(gu, titles[i], (rect[2] - 4.0).max(1.0));
+            gu.companion_text(&text, rect[0], y, 0, if on { YELLOW } else { WHITE });
+            self.hits.push((*rect, Kind::JobChip(i as u8)));
+        }
+        if !label.is_empty() {
+            let text = fit_label(gu, label, (rest[2] - 4.0).max(1.0));
+            gu.companion_text(&text, rest[0], y, 0, label_ink);
+        }
+    }
+
+    fn gear_chip_tap(&mut self, i: u8) {
+        let next = super::thor_upgrades::view_id(i);
+        if self.gear_view == next {
+            return;
+        }
+        self.gear_view = next;
+        self.gear_view_tapped = true;
+        self.close_upgrade();
+        self.upgrade_list = 0.0;
+        self.hits_stale = true;
+    }
+
+    fn sync_upgrades(&mut self, world: &super::World) {
+        let wake = super::thor_upgrades::wake_of(world);
+        let key = super::thor_upgrades::wake_hash(true, &wake);
+        if self.upgrade_key != key || self.upgrade_cached.is_none() {
+            self.upgrade_cached = Some(super::thor_upgrades::open_page(world));
+            self.upgrade_key = key;
+        }
+        if let Some(slot) = self.upgrade_card
+            && self.upgrade_cached.as_ref().and_then(|p| p.rows.get(slot as usize)).is_none()
+        {
+            self.upgrade_card = None;
+            self.upgrade_from = None;
+        }
+    }
+
+    fn open_upgrade(&mut self, index: u16) {
+        let Ok(slot) = u8::try_from(index) else { return };
+        let Some(row) = self.upgrade_cached.as_ref().and_then(|p| p.rows.get(slot as usize)) else { return };
+        self.upgrade_from = Some(slot);
+        self.upgrade_card = Some(slot);
+        self.upgrade_scroll = 0.0;
+        self.upgrade_lines = row.lines.len().max(1);
+        self.hits_stale = true;
+    }
+
+    fn close_upgrade(&mut self) {
+        let opened = self.upgrade_from.take();
+        let was = self.upgrade_card.take().is_some();
+        self.upgrade_scroll = 0.0;
+        if was && let Some(slot) = opened {
+            self.focus = Some(super::thor_focus::Wid::JobRow(slot as u16));
+        }
+    }
+
+    /// One row per slot. Built when the bags, the job, or the data file change. Sends nothing.
+    fn paint_upgrades(
+        &mut self,
+        gu: &mut GameUi,
+        layout: &thor_logic::ScreenLayout,
+        placed: &thor_logic::GearLayout,
+        strip_top: Option<f32>,
+    ) {
+        let job = self.upgrade_cached.as_ref().map(|p| p.job_label.clone()).unwrap_or_default();
+        self.paint_gear_chips(gu, placed.name, &job, WHITE);
+        let Some(page) = self.upgrade_cached.clone() else { return };
+        let area = super::thor_upgrades::list_area(layout.body, placed.name, strip_top);
+        let compact = super::thor_upgrades::compact_panel(layout.size);
+        let geom = super::thor_upgrades::list_layout(area, layout.target, page.rows.len(), self.upgrade_list, 0.0);
+        self.upgrade_list_max = geom.max_scroll;
+        self.upgrade_list = self.upgrade_list.clamp(0.0, self.upgrade_list_max);
+        gu.parts().0.set_clip(Some(geom.list));
+        let floor = geom.list[1] + geom.list[3];
+        for placed_row in &geom.rows {
+            let Some(row) = page.rows.get(placed_row.index) else { continue };
+            self.paint_upgrade_row(gu, placed_row.rect, placed_row.text_y, row, compact);
+            let hit = super::thor_focus::clip_above(placed_row.rect, floor);
+            if hit[3] > 1.0 {
+                self.hits.push((hit, Kind::JobRow(row.slot as u16)));
+            }
+        }
+        gu.parts().0.set_clip(None);
+        if let Some(slot) = self.upgrade_card
+            && let Some(row) = page.rows.get(slot as usize)
+        {
+            self.paint_upgrade_card(gu, layout, &row.lines);
+        }
+    }
+
+    fn paint_upgrade_row(
+        &mut self,
+        gu: &mut GameUi,
+        rect: [f32; 4],
+        y: f32,
+        row: &super::thor_upgrades::Row,
+        compact: bool,
+    ) {
+        let x = rect[0] + 4.0;
+        let w = (rect[2] - 8.0).max(1.0);
+        let ink = super::thor_upgrades::tone_ink(row.tone);
+        if row.name.is_empty() {
+            let text = fit_label(gu, &row.mark, w);
+            gu.companion_text(&text, x, y, 0, ink);
+            return;
+        }
+        if compact {
+            let slot_w = (w * 0.22).max(28.0);
+            let mark_w = (w * 0.18).max(24.0);
+            let name_w = (w - slot_w - mark_w).max(20.0);
+            gu.companion_text(&fit_label(gu, &row.slot_name, slot_w - 2.0), x, y, 0, GREY);
+            gu.companion_text(&fit_label(gu, &row.name, name_w - 2.0), x + slot_w, y, 0, ink);
+            gu.companion_text(&fit_label(gu, &row.short_mark, mark_w), x + slot_w + name_w, y, 0, WHITE);
+            return;
+        }
+        let slot_w = (w * 0.12).max(40.0);
+        let bag_w = (w * 0.16).max(48.0);
+        let mark_w = (w * 0.40).max(80.0);
+        let name_w = (w - slot_w - bag_w - mark_w).max(40.0);
+        gu.companion_text(&fit_label(gu, &row.slot_name, slot_w - 4.0), x, y, 0, GREY);
+        gu.companion_text(&fit_label(gu, &row.name, name_w - 4.0), x + slot_w, y, 0, ink);
+        gu.companion_text(&fit_label(gu, &row.bag, bag_w - 4.0), x + slot_w + name_w, y, 0, GREY);
+        gu.companion_text(&fit_label(gu, &row.mark, mark_w), x + slot_w + name_w + bag_w, y, 0, WHITE);
+    }
+
+    /// The path from this piece, and what is still missing. Same plate as a Bestiary card. Sends nothing.
+    fn paint_upgrade_card(
+        &mut self,
+        gu: &mut GameUi,
+        layout: &thor_logic::ScreenLayout,
+        lines: &[super::thor_upgrades::CardLine],
+    ) {
+        let bar = self.current_nav(layout);
+        let help = thor_logic::help_page(layout, bar.occlude);
+        let step = super::thor_blue::card_step(help.target);
+        self.upgrade_lines = super::thor_blue::plate_rows(lines.len().max(1), step);
+        let plate = super::thor_bestiary::card_plate(help.body, help.target, self.upgrade_lines);
+        let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
+        draw_popup_scrim(gu, lw, lh);
+        self.hits.push((layout.body, Kind::Close));
+        self.hits.push((plate, Kind::List));
+        draw_ffxi_window(gu, plate);
+        let close = super::thor_bestiary::close_at(plate, help.target);
+        let inner_top = plate[1] + 8.0;
+        let inner_h = (plate[3] - 16.0).max(step);
+        self.upgrade_max = (lines.len() as f32 * step - inner_h).max(0.0);
+        self.upgrade_scroll = self.upgrade_scroll.clamp(0.0, self.upgrade_max);
+        let clip = [plate[0] + 8.0, inner_top, (plate[2] - 16.0).max(1.0), inner_h];
+        gu.parts().0.set_clip(Some(clip));
+        let mut y = inner_top - self.upgrade_scroll;
+        for line in lines {
+            if y + step > clip[1] && y < clip[1] + clip[3] && !line.text.is_empty() {
+                let ink = if line.complete { [0x40, 0x80, 0x40, 0x80] } else { WHITE };
+                gu.companion_text(&fit_label(gu, &line.text, clip[2]), clip[0], y, 0, ink);
+            }
+            y += step;
+        }
+        gu.parts().0.set_clip(None);
+        self.paint_close_x(gu, plate, close, Kind::Close);
     }
 
     fn status(&mut self, gu: &mut GameUi, w: &super::World, area: [f32; 4], cols: u32) {
@@ -14768,11 +15058,19 @@ fn blue_chip_label(i: usize, family: u8, names: &[String], width: f32) -> String
     match i {
         0 => "All".to_string(),
         1 => {
-            if width < 72.0 { "Miss".to_string() } else { "Missing".to_string() }
+            if width < 72.0 {
+                "Miss".to_string()
+            } else {
+                "Missing".to_string()
+            }
         }
         2 => "Set".to_string(),
         3 => {
-            if width < 96.0 { "Seen".to_string() } else { "Seen teacher".to_string() }
+            if width < 96.0 {
+                "Seen".to_string()
+            } else {
+                "Seen teacher".to_string()
+            }
         }
         _ => {
             if family == 0 {
@@ -19215,6 +19513,62 @@ mod tests {
     }
 
     #[test]
+    fn the_upgrades_card_opens_from_the_pad_scrolls_and_back_closes_it() {
+        use super::super::thor_upgrades::{Card, CardLine, NO_HIGHER, Page, Row, Tone};
+        let row = |slot: u8| Row {
+            slot,
+            slot_name: "Head".into(),
+            name: if slot == 4 { "Helm".into() } else { String::new() },
+            bag: if slot == 4 { "Mog Safe".into() } else { String::new() },
+            mark: if slot == 4 { "+1 exists, Lv 74".into() } else { NO_HIGHER.into() },
+            short_mark: if slot == 4 { "+1".into() } else { String::new() },
+            tone: if slot == 4 { Tone::Owned } else { Tone::Empty },
+            card: Card { note: Some("path".into()), steps: Vec::new(), shopping: Vec::new() },
+            lines: vec![CardLine { text: "path".into(), complete: false }],
+        };
+        let mut m = Model::new();
+        let idle = m.stamp();
+        assert_eq!(idle, m.stamp(), "an idle gear page does not repaint");
+        m.tab = 1;
+        m.gear_view = super::super::thor_upgrades::VIEW_UPGRADES;
+        assert_ne!(m.stamp(), idle, "the chip is part of the frame");
+        m.upgrade_cached = Some(Page { job_label: "WAR75".into(), rows: (0..16).map(row).collect() });
+        m.focus = Some(Wid::JobRow(4));
+        let screen = [1240u32, 1080];
+        let layout = thor_logic::screen_layout(screen, 2.5);
+        let mut span = 1.0;
+        m.apply_pad(&[3], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        assert_eq!(m.upgrade_card, Some(4));
+        let open = m.page_widgets(&layout, &m.focus_in(), &[]);
+        assert!(open.iter().any(|w| w.id == Wid::Close));
+        assert!(open.iter().all(|w| !matches!(w.id, Wid::JobRow(_))), "the list is not a stop under the card");
+        assert!(m.target_covered(None), "the target strip stays off the card");
+        m.place_hand(&open);
+        assert_eq!(m.focus, Some(Wid::Close));
+        m.prev_pad.clear();
+        m.upgrade_max = 400.0;
+        m.upgrade_scroll = 0.0;
+        let before = m.stamp();
+        m.apply_pad(&[], [0.0, 0.0, 0.0, -1.0, 0.0, 0.0], false, 0.016, None, &layout, &mut span);
+        assert!(m.upgrade_scroll > 0.0, "the stick scrolls the card");
+        assert_ne!(m.stamp(), before, "scrolling the card repaints");
+        m.apply_pad(&[0], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        assert!(m.upgrade_card.is_none(), "B closes the card");
+        assert_eq!(m.focus, Some(Wid::JobRow(4)), "B returns to the row");
+        m.upgrade_card = Some(4);
+        m.upgrade_lines = 8;
+        m.hits_stale = true;
+        let bar = m.current_nav(&layout);
+        let help_layout = thor_logic::help_page(&layout, bar.occlude);
+        let plate = super::super::thor_bestiary::card_plate(help_layout.body, help_layout.target, m.upgrade_lines);
+        let at = super::super::thor_bestiary::close_at(plate, help_layout.target);
+        let outside = [help_layout.body[0] + 2.0, help_layout.body[1] + 2.0];
+        assert!(!super::in_rect(outside, plate), "the corner sits outside the plate");
+        assert!(matches!(m.fresh_hit(outside, screen, None), Some(Kind::Close)), "a tap beside the card closes it");
+        let mid = [at[0] + at[2] * 0.5, at[1] + at[3] * 0.5];
+        assert!(matches!(m.fresh_hit(mid, screen, None), Some(Kind::Close)));
+    }
+
     fn the_bestiary_close_is_the_item_card_square() {
         let mut m = Model::new();
         m.tab = thor_logic::BESTIARY_TAB;

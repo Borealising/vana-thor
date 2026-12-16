@@ -785,6 +785,10 @@ pub struct Config {
     /// Which list the short Pets page shows. 0 commands, 1 job. The chips write this.
     #[serde(default)]
     pub thor_pets_chip: u8,
+    /// Which Gear view is showing. 0 equipped, 1 upgrades. The chips on that tab write this.
+    /// It is not a row in Companion settings. A config saved before the field existed opens on equipped.
+    #[serde(default)]
+    pub thor_gear_view: u8,
     /// A card on the companion while a monster is targeted. On by default, including a config
     /// saved before this field existed. Off hides the card. Written only when it is turned off.
     #[serde(default = "default_on", skip_serializing_if = "is_on")]
@@ -1386,6 +1390,7 @@ impl Default for Config {
             thor_fishing_tab: true,
             thor_pets_tap: true,
             thor_pets_chip: 0,
+            thor_gear_view: 0,
             thor_target_card: true,
             thor_crossbar_top: false,
             thor_crossbar_top_migrated: true,
@@ -2448,7 +2453,9 @@ mod tests {
         assert!(c.thor_blue_notice);
         assert_eq!((c.thor_blue_chip, c.thor_blue_family), (0, 0));
         assert_eq!(c.thor_pets_chip, 0);
+        assert_eq!(c.thor_gear_view, 0);
         let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.thor_gear_view, 0, "a config from before the chips opens on the equipped grid");
         assert!(old.thor_pets_tab && old.thor_pets_tap && old.thor_blue_notice);
         let fresh = serde_json::to_string(&Config::default()).unwrap();
         assert!(!fresh.contains("thor_pets_tap"), "the default is not written");

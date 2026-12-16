@@ -283,6 +283,16 @@ pub struct FocusIn {
     pub blue_card: bool,
     /// Lines in that card.
     pub blue_lines: usize,
+    /// 0 equipped, 1 upgrades. The Gear tab's chips.
+    pub gear_view: u8,
+    /// The upgrade path card is open. Focus stays on Close.
+    pub upgrade_card: bool,
+    /// Lines in that card. Sizes the plate the same way the paint does.
+    pub upgrade_lines: usize,
+    /// Scroll of the upgrade list, in layout px.
+    pub upgrade_list: f32,
+    /// Top of the drawn target strip, in layout px. Negative when the strip is not drawn.
+    pub gear_stop: f32,
     /// Data rows on the Bestiary list.
     pub beast_n: usize,
     /// The gm-data note has a row under the header.
@@ -370,6 +380,11 @@ impl Default for FocusIn {
             beast_lines: 1,
             blue_card: false,
             blue_lines: 1,
+            gear_view: 0,
+            upgrade_card: false,
+            upgrade_lines: 1,
+            upgrade_list: 0.0,
+            gear_stop: -1.0,
             beast_n: 0,
             beast_note: false,
             picker: false,
@@ -1176,6 +1191,13 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         push_nav(&mut out, &help_layout, page, &pins, pin_n);
         return out;
     }
+    if page.upgrade_card && page.tab == 1 {
+        let help_layout = thor_logic::help_page(layout, bar.occlude);
+        let plate = super::thor_bestiary::card_plate(help_layout.body, help_layout.target, page.upgrade_lines.max(1));
+        push(&mut out, Wid::Close, super::thor_bestiary::close_at(plate, help_layout.target));
+        push_nav(&mut out, &help_layout, page, &pins, pin_n);
+        return out;
+    }
     // The same rectangle `draw` uses. While the loot slot is held the page stops at the card,
     // not at the pill, so a fixed footer is not a focus stop under the card. A press keeps the slot.
     let loot =
@@ -1379,6 +1401,26 @@ fn map_tool_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout) {
 
 fn gear_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
     let g = thor_logic::gear_layout(layout);
+    let (chips, _) = super::thor_upgrades::chip_band(g.name);
+    for (i, r) in chips.iter().enumerate() {
+        push(out, Wid::JobChip(i as u8), *r);
+    }
+    if page.gear_view == super::thor_upgrades::VIEW_UPGRADES {
+        let stop = (page.gear_stop >= 0.0).then_some(page.gear_stop);
+        let area = super::thor_upgrades::list_area(layout.body, g.name, stop);
+        let geom = super::thor_upgrades::list_layout(area, layout.target, 16, page.upgrade_list, 0.0);
+        let floor = geom.list[1] + geom.list[3];
+        for placed in geom.rows {
+            let rect = clip_above(placed.rect, floor);
+            if rect[3] <= 1.0 {
+                continue;
+            }
+            if let Ok(id) = u16::try_from(placed.index) {
+                push(out, Wid::JobRow(id), rect);
+            }
+        }
+        return;
+    }
     for (slot, r) in g.visible(page.gear_scroll) {
         push(out, Wid::Gear(slot as u8), r);
     }
