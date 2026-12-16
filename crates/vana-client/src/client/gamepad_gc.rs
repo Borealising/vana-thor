@@ -526,9 +526,6 @@ fn same(a: &AnyObject, b: &AnyObject) -> bool {
     std::ptr::eq(a, b)
 }
 
-/// An engine of `c`'s was lost (or none could be made): the next waits `loss_wait` of the losses in a row, the
-/// count going on for the same controller until a level plays. Logged at debug, and at info at the LOSS_TOLD-th in a
-/// row. The controller is held, so another cannot take its address while the record stands.
 /// An idle engine of `c`'s was stopped by the system: the next waits LOSS_FIRST, so that a system stopping every
 /// engine at once still gets at most one a second, and the losses in a row stay as they were.
 fn pause(c: &Obj, why: &str, now: Instant) {
@@ -539,6 +536,9 @@ fn pause(c: &Obj, why: &str, now: Instant) {
     });
 }
 
+/// An engine of `c`'s was lost (or none could be made): the next waits `loss_wait` of the losses in a row, the
+/// count going on for the same controller until a level plays. Logged at debug, and at info at the LOSS_TOLD-th in a
+/// row. The controller is held, so another cannot take its address while the record stands.
 fn lose(c: &Obj, why: &str, now: Instant) {
     LOSSES.with_borrow_mut(|l| {
         let streak = l.as_ref().filter(|l| same(&l.controller, c)).map_or(1, |l| l.streak.saturating_add(1));
