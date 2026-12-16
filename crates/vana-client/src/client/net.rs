@@ -98,6 +98,9 @@ pub struct EntityUpdate {
     /// 0x00E u32 @0x28 bit 31 -> entity +0x130 bit 18 (FUN_100cd040): the character draws at half alpha, whatever the
     /// near-camera fade says. Cleared on our entity by 0x037.
     pub half_fade: Option<bool>,
+    /// Mask 0x04: entity +0x130 bit 0 = the 0x00E's u32 @0x28 bit 7 (FUN_1009b640, 30261204_0); the 0x00D clears it
+    /// (FUN_10099bd0). With it the actor's draw leaves out the viewport and occlusion test (client `box_shown`).
+    pub no_screen_test: Option<bool>,
     /// The face target's ActIndex, (u32 @0x18 >> 17) & 0x7fff with the position (actor +0x1f8; LSB facetarget).
     pub face: Option<u16>,
     /// Mask 0x04, u8 @0x28 bit 0x04 (LSB PetNewFlag; actor +0x12c bit 23): the model is made with 'spop'.
@@ -1803,6 +1806,8 @@ fn entity(p: &SubPacket, kind: EntityKind) -> EntityUpdate {
         mon_stat: sub_flag.filter(|&f| !f && p.u8(0x20) & 1 == 0).map(|_| p.u8(0x2A) & 3),
         half_fade: (kind == EntityKind::Npc && flags & 0x04 != 0 && p.data.len() >= 0x2C)
             .then(|| p.u32(0x28) >> 31 != 0),
+        no_screen_test: (flags & 0x04 != 0 && p.data.len() >= 0x2C)
+            .then(|| kind == EntityKind::Npc && p.u32(0x28) & 0x80 != 0),
         hp_bits: (kind == EntityKind::Npc && flags & 0x04 != 0 && p.data.len() >= 0x2C)
             .then(|| (p.u8(0x22) & 1 != 0, p.u8(0x22) & 1 == 0 && p.u8(0x2B) & 0x20 != 0)),
         face: (flags & 1 != 0).then(|| ((p.u32(0x18) >> 17) & 0x7fff) as u16),
@@ -1874,6 +1879,7 @@ impl EntityUpdate {
             sub_flag: None,
             mon_stat: None,
             half_fade: None,
+            no_screen_test: None,
             face: None,
             spawn_fx: None,
             shadowless: None,
