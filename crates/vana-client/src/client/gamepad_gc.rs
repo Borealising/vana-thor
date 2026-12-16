@@ -38,6 +38,9 @@ unsafe extern "C" {
 
 type Obj = Retained<AnyObject>;
 
+/// The background monitoring is turned on once (`controllers`).
+static MONITOR: std::sync::Once = std::sync::Once::new();
+
 thread_local! {
     /// The pads' names at the last poll, to log the ones that come and go.
     static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -114,8 +117,23 @@ fn name(controller: &AnyObject) -> String {
 }
 
 /// The connected controllers that have the extended profile (two sticks, four face buttons, shoulders, triggers),
-/// the one that plays first.
+/// the one that plays first. Every use of the framework (`state`, `rumble`) starts here, so the background
+/// monitoring is turned on before the framework is first asked anything. With it on, the framework keeps the pads'
+/// state (and which one plays) current while another program has the focus, as gilrs does; `poll` decides whether
+/// a pad in the background plays (config gamepad_background). With the framework's default (not monitored in the
+/// background) a stick or button released in the background would read as still held on coming back.
 fn controllers() -> Vec<(Obj, Obj)> {
+    MONITOR.call_once(|| {
+        let sel = objc2::sel!(setShouldMonitorBackgroundEvents:);
+        // SAFETY: a BOOL class property of GCController (macOS 11.3); older systems do not have it and are not
+        // asked.
+        unsafe {
+            let has: bool = msg_send![class!(GCController), respondsToSelector: sel];
+            if has {
+                let _: () = msg_send![class!(GCController), setShouldMonitorBackgroundEvents: true];
+            }
+        }
+    });
     // SAFETY: GameController class methods and NSArray access on the main thread.
     let (all, current): (Vec<Obj>, Option<Obj>) = unsafe {
         let list: Obj = msg_send![class!(GCController), controllers];
@@ -130,19 +148,8 @@ fn controllers() -> Vec<(Obj, Obj)> {
     v
 }
 
-/// The pad that plays, as gamepad.rs reads one; none with no controller connected. The framework keeps the pads'
-/// state current while another program has the focus too, as gilrs does: `poll` decides whether a pad in the
-/// background plays (config gamepad_background). With the framework's default (not monitored in the background) a
-/// stick or button released in the background would read as still held on coming back.
+/// The pad that plays, as gamepad.rs reads one; none with no controller connected (the background: `controllers`).
 pub fn state() -> Option<Pad> {
-    let sel = objc2::sel!(setShouldMonitorBackgroundEvents:);
-    // SAFETY: a BOOL class property of GCController (macOS 11.3); older systems do not have it and are not asked.
-    unsafe {
-        let has: bool = msg_send![class!(GCController), respondsToSelector: sel];
-        if has {
-            let _: () = msg_send![class!(GCController), setShouldMonitorBackgroundEvents: true];
-        }
-    }
     let pads = controllers();
     let names: Vec<String> = pads.iter().map(|(c, _)| name(c)).collect();
     SEEN.with_borrow_mut(|seen| {
@@ -276,22 +283,23 @@ impl Haptics {
 /// one last used). With two pads connected that can be another than gilrs's chosen one (padguid): a GCController
 /// shows no USB ids, so the two lists cannot be paired. A controller without haptics, or whose engine fails before
 /// it has played, is left alone for RETRY (logged once a controller); an engine that fails after it has played (the
-/// system stops one when its controller goes) is made again at the next level.
+/// system stops one when its controller goes) is made again at the next level. A held level is sent again each time
+/// `Rumble::frame` repeats it, so an engine the system has stopped since is found by that call failing.
+///
+/// The level holds until the next call, as an XInput pad's motors hold what XInputSetState last set (retail's
+/// FUN_10007ae0 sets them every fifth tick through FUN_10008ed0): if the frames stop (a stall), the pad goes on at
+/// that level until they come again. Ours, not checked against retail: whether retail stops its motors on a stall.
 pub fn rumble(level: u16) {
     HAPTICS.with_borrow_mut(|h| {
         if level == 0 && h.as_ref().is_none_or(|h| h.level == 0) {
             return;
         }
         if level != 0 {
-            // Asked before the level is compared: `Rumble::frame` repeats a held level, and the pad that plays can
-            // change under it.
+            // Asked on every call: `Rumble::frame` repeats a held level, and the pad that plays can change under it.
             let pad = controllers().into_iter().next().map(|(c, _)| c);
             if h.as_ref().is_some_and(|h| pad.as_ref().is_none_or(|c| !same(c, &h.controller))) {
                 // Another pad plays now: the old one's engine goes with it (its player stopped on drop).
                 *h = None;
-            }
-            if h.as_ref().is_some_and(|h| h.level == level) {
-                return;
             }
             let Some(c) = pad else { return };
             if h.is_none() {

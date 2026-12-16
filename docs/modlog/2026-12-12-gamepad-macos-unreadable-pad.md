@@ -14,9 +14,10 @@ Nothing here is retail's: retail has no macOS client. It is about the device lay
   asked for its pads (`client/gamepad_gc.rs`, the `extendedGamepad` profile of `GCController.current`), and its
   pad plays only while gilrs's chosen pad is mute. A pad gilrs reads, or an idle one, is read through gilrs as
   before (its rumble goes through the framework, below). The framework's `shouldMonitorBackgroundEvents` is
-  always on, so its pad's state stays current in the background as gilrs's does, and `poll` applies
-  `gamepad_background` to both. (With it off while `gamepad_background` was off, a stick released in the
-  background could read as held on coming back: found in review, 2026-12-16; not seen in game.)
+  turned on before the framework is first asked anything (for a pad or a rumble), so its pads' state stays
+  current in the background as gilrs's does, and `poll` applies `gamepad_background` to both. (With it off while
+  `gamepad_background` was off, a stick released in the background could read as held on coming back: found in
+  review, 2026-12-16; not seen in game.)
 - Checked on the same pad: the listener called it mute after its second window, and the framework listed it with
   the extended profile. Seen in game on that pad (DualSense Edge, Bluetooth, macOS 27): play through the fallback
   in a 42-minute session, the fallback taking the pad again after a reconnect (2026-12-12), and buttons assigned
@@ -32,7 +33,13 @@ Nothing here is retail's: retail has no macOS client. It is about the device lay
 - A controller without haptics, or whose engine fails before it has played, is asked again after 10 s (logged
   once for that controller); an engine that fails after it has played is made again at the next level. (Before
   the review of 2026-12-16 a failed start after a stop refused the controller for the session.) Not seen in game:
-  the DualSense's engine has not failed.
+  the DualSense's engine has not failed. A held level is sent again each time `Rumble::frame` repeats it (every
+  fifth tick), so an engine the system has stopped since is found by that call failing and made again (not
+  checked: that a stopped engine fails that call).
+- The rumble holds its level until the next call, as an XInput pad's motors hold what XInputSetState last set
+  (retail's FUN_10007ae0 sets them through FUN_10008ed0, the `XInputSetState` that FUN_10008e10 loads): if the
+  frames stop (a stall), the pad goes on at that level until they come again. Not checked: what retail's motors
+  do in a stall beyond that.
 - The event lasts until its player is stopped, so a player let go (another pad plays now, or a call failed after
   its start) is stopped first, and the client closing mid-rumble stops it in `App::exiting`, which winit calls
   both when the window closes and on AppKit's terminate (Cmd+Q, the Dock's Quit, logout; the process then exits
