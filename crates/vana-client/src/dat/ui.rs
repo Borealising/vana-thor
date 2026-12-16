@@ -158,12 +158,15 @@ impl Sprite {
         let (x0, x1, y0, y1) = (xs.clone().min()?, xs.max()?, ys.clone().min()?, ys.max()?);
         let cells = self.cells.iter().filter_map(|c| bake_cell(c, images.get(&c.texture)?, [x0, y0])).collect();
         Some(BakedSprite {
-            size: [(x1 - x0).max(1) as f32, (y1 - y0).max(1) as f32],
+            size: [(x1 as i32 - x0 as i32).max(1) as f32, (y1 as i32 - y0 as i32).max(1) as f32],
             origin: [x0 as f32, y0 as f32],
             cells,
         })
     }
 }
+
+/// The largest cell side `bake_cell` bakes, in texels.
+const CELL_MAX: u32 = 4096;
 
 /// One cell's texels with a border of one texel round them, drawn with the uv one texel in, so what a filtered sample
 /// at the cell's edge mixes in is the border, whatever the sampler does past a texture's edge (the classic UI's
@@ -190,6 +193,10 @@ impl Sprite {
 /// drawn from its image with wrapping, not from this.
 fn bake_cell(c: &Cell, img: &UiImage, origin: [i16; 2]) -> Option<BakedCell> {
     let (w, h) = (c.size[0].max(1) as u32, c.size[1].max(1) as u32);
+    // A broken DAT or pack can give any u16 size: such a cell is left out, as one without its image is.
+    if w > CELL_MAX || h > CELL_MAX {
+        return None;
+    }
     let (bw, bh) = (w + 2, h + 2);
     let (iw, ih) = (img.width.max(1), img.height.max(1));
     let mode = match (c.blend[0], c.blend[1], c.blend[2], c.blend[3]) {
@@ -200,7 +207,7 @@ fn bake_cell(c: &Cell, img: &UiImage, origin: [i16; 2]) -> Option<BakedCell> {
         _ => CellMode::Alpha,
     };
     let col = c.colors.map(|k| k.map(|v| v as f32 / 128.0));
-    let mut rgba = vec![0u8; (bw * bh * 4) as usize];
+    let mut rgba = vec![0u8; bw as usize * bh as usize * 4];
     for by in 0..bh {
         for bx in 0..bw {
             // (tx, ty): the texel from the cell's first, -1 and w (h) the border's.
@@ -224,7 +231,7 @@ fn bake_cell(c: &Cell, img: &UiImage, origin: [i16; 2]) -> Option<BakedCell> {
                 (at as i64 + t).rem_euclid(n as i64) as u32
             };
             let (u, v) = (src(tx, iw, c.uv[0], w), src(ty, ih, c.uv[1], h));
-            let si = ((v * img.width + u) * 4) as usize;
+            let si = (v as usize * img.width as usize + u as usize) * 4;
             let Some(s) = img.rgba.get(si..si + 4) else { continue };
             let p: [f32; 4] = std::array::from_fn(|i| (s[i] as f32 / 255.0 * k[i]).min(1.0));
             // The alpha test (GREATER 0) cuts what blend off and the opaque blend draw whole.
@@ -262,7 +269,7 @@ fn bake_cell(c: &Cell, img: &UiImage, origin: [i16; 2]) -> Option<BakedCell> {
         std::mem::swap(&mut v0, &mut v1);
     }
     Some(BakedCell {
-        corners: c.corners.map(|p| [(p[0] - origin[0]) as f32, (p[1] - origin[1]) as f32]),
+        corners: c.corners.map(|p| [(p[0] as i32 - origin[0] as i32) as f32, (p[1] as i32 - origin[1] as i32) as f32]),
         uv: [[u0, v0], [u1, v0], [u0, v1], [u1, v1]],
         blend: match mode {
             CellMode::Add => CellBlend::Add,
@@ -644,6 +651,19 @@ mod tests {
         assert_eq!(c.blend, CellBlend::Over);
         assert_eq!(bake(cell([1, 0, 2, 1], WHITE, 0), &[0; 8]).blend, CellBlend::Add);
         assert_eq!(bake(cell([1, 2, 0, 1], WHITE, 0), &[0; 8]).blend, CellBlend::Subtract);
+    }
+
+    /// A cell of a broken DAT's size is left out, not baked (its buffer's size would wrap), and corners far apart
+    /// do not overflow.
+    #[test]
+    fn bake_leaves_out_a_huge_cell() {
+        let mut huge = cell([1, 0, 1, 0], WHITE, 0);
+        huge.size = [u16::MAX, u16::MAX];
+        huge.corners = [[i16::MIN, i16::MIN], [i16::MAX, i16::MIN], [i16::MIN, i16::MAX], [i16::MAX, i16::MAX]];
+        let img = UiImage { width: 2, height: 1, rgba: vec![255; 8] };
+        let images = HashMap::from([("t".to_string(), img)]);
+        let s = Sprite { cells: vec![huge, cell([1, 0, 1, 0], WHITE, 0)] }.bake(&images).unwrap();
+        assert_eq!((s.cells.len(), s.size), (1, [65535.0, 65535.0]));
     }
 
     /// Blend off (byte 0 clear) draws whole where the alpha test passes; the opaque blend draws Cs As whole.
