@@ -956,7 +956,7 @@ mod tests {
         assert_eq!(t.color("accent"), neon.color("accent"));
         assert_eq!(t.look, neon.look);
         assert_eq!((t.ui, t.small), (20.0, 14.5));
-        assert_eq!(t.fonts.get("title").map(String::as_str), Some(dir.join("Mine/x.ttf").to_str().unwrap()));
+        assert_eq!(t.fonts.get("title").map(String::as_str), Some(dir.join("Mine").join("x.ttf").to_str().unwrap()));
         assert!(t.stale());
         assert_eq!(bad.name, "Bad");
         assert_eq!((bad.color("accent"), bad.look), (neon.color("accent"), neon.look));
