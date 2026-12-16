@@ -38,9 +38,11 @@ Nothing here is retail's: retail has no macOS client. It is about the device lay
   Core Haptics when the system stops the engine, as for the app going into the background or an audio interruption, or
   resets its server, after which the players are dead) mark it stale; it is let go, and another is made a second later
   at a call with a level above 0, a held level too (the system may stop each new engine at once while the app is in the
-  background). (Before the reviews of 2026-12-16: the engine started on the frame, blocking it; a failed start after a
-  stop refused the controller for the session; a stopped engine was not found.) Not seen in game: the first rumble since
-  the change, the handlers firing, a failed start.
+  background). A failed start stays failed (the handlers mark only a starting or running engine), an engine made again
+  after a stop is treated as the same controller's (its failures wait a second, not 10 s), and an engine let go is
+  stopped, not only released. (Before the reviews of 2026-12-16: the engine started on the frame, blocking it; a failed
+  start after a stop refused the controller for the session; a stopped engine was not found.) Not seen in game: the
+  first rumble since the change, the handlers firing, a failed start.
 - The rumble holds its level until the next call, as an XInput pad's motors hold what XInputSetState last set
   (retail's FUN_10007ae0 sets them through FUN_10008ed0, the `XInputSetState` that FUN_10008e10 loads): if the
   frames stop (a stall), the pad goes on at that level until they come again. Not checked: what retail's motors

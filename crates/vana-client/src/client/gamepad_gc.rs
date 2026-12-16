@@ -88,8 +88,8 @@ struct Haptics {
     pattern: Obj,
     player: Option<Obj>,
     level: u16,
-    /// The player has played at a level above 0: a failure after that is the engine's (made again at the next
-    /// level), not the controller's.
+    /// The player has played at a level above 0, or this engine was made again after one that had (`again`): a
+    /// failure then is the engine's (made again REBUILD_WAIT later), not the controller's.
     played: bool,
 }
 
@@ -226,7 +226,7 @@ fn text(s: &AnyObject) -> String {
 
 /// The controller's haptic engine, asked to start (the start completes on Core Haptics' thread; the frame does not
 /// wait for it), and the pattern of one continuous event at full intensity that lasts until its player stops.
-fn open(controller: Obj) -> Result<Haptics, String> {
+fn open(controller: Obj, again: bool) -> Result<Haptics, String> {
     let haptics = get(&controller, "haptics").ok_or("the controller has no haptics")?;
     let mut err: *mut AnyObject = std::ptr::null_mut();
     let state = Arc::new(AtomicU8::new(STARTING));
@@ -237,13 +237,18 @@ fn open(controller: Obj) -> Result<Haptics, String> {
         let engine: Option<Obj> = msg_send![&*haptics, createEngineWithLocality: GCHapticsLocalityDefault];
         let engine = engine.ok_or("no haptic engine")?;
         let (s, r) = (state.clone(), state.clone());
+        // Only from STARTING or RUNNING: a failed start stays FAILED (RETRY), not taken for a stop.
+        let to_stale = |a: &AtomicU8| {
+            let cas = |from| a.compare_exchange(from, STALE, Ordering::AcqRel, Ordering::Acquire);
+            let _ = cas(STARTING).or_else(|_| cas(RUNNING));
+        };
         let stopped = block2::RcBlock::new(move |reason: isize| {
             log::debug!("gamepad (GameController) rumble: the engine stopped (reason {reason})");
-            s.store(STALE, Ordering::Release);
+            to_stale(&s);
         });
         let reset = block2::RcBlock::new(move || {
             log::debug!("gamepad (GameController) rumble: the haptic server reset");
-            r.store(STALE, Ordering::Release);
+            to_stale(&r);
         });
         let _: () = msg_send![&*engine, setStoppedHandler: &*stopped];
         let _: () = msg_send![&*engine, setResetHandler: &*reset];
@@ -273,24 +278,30 @@ fn open(controller: Obj) -> Result<Haptics, String> {
         let alloc: objc2::rc::Allocated<AnyObject> = msg_send![class!(CHHapticPattern), alloc];
         let pattern: Option<Obj> = msg_send![alloc, initWithEvents: &*events, parameters: &*none, error: &mut err];
         let pattern = pattern.ok_or_else(|| error(err))?;
-        Ok(Haptics { controller, engine, state, asked: Instant::now(), pattern, player: None, level: 0, played: false })
+        Ok(Haptics { controller, engine, state, asked: Instant::now(), pattern, player: None, level: 0, played: again })
     }
 }
 
-/// The event lasts until its player is stopped, so a Haptics let go (another pad plays now, or a call failed after
-/// the player started) stops it first: else that pad could go on buzzing with nothing left to stop it.
+/// The event lasts until its player is stopped, so a Haptics let go (another pad plays now, a call failed after the
+/// player started, a stopped or timed-out engine) stops it first: else that pad could go on buzzing with nothing
+/// left to stop it. The engine is stopped too, rather than only released (its stoppedHandler is not called for a
+/// stop the client asks for, CHHapticEngine.h).
 impl Drop for Haptics {
     fn drop(&mut self) {
-        // Always when there is a player, as `level` is not yet set when a call fails after the start. A stopped
-        // player's error is logged.
-        let Some(player) = &self.player else { return };
-        let mut err: *mut AnyObject = std::ptr::null_mut();
-        // SAFETY: CHHapticPatternPlayer's stopAtTime:error:, as `set` calls it; a failure (the controller gone) is
-        // only logged.
-        let ok: bool = unsafe { msg_send![&**player, stopAtTime: 0.0f64, error: &mut err] };
-        if !ok {
-            log::debug!("gamepad (GameController) rumble stop: {}", error(err));
+        // The player always when there is one, as `level` is not yet set when a call fails after the start. A
+        // stopped player's error is logged.
+        if let Some(player) = &self.player {
+            let mut err: *mut AnyObject = std::ptr::null_mut();
+            // SAFETY: CHHapticPatternPlayer's stopAtTime:error:, as `set` calls it; a failure (the controller gone)
+            // is only logged.
+            let ok: bool = unsafe { msg_send![&**player, stopAtTime: 0.0f64, error: &mut err] };
+            if !ok {
+                log::debug!("gamepad (GameController) rumble stop: {}", error(err));
+            }
         }
+        let none: Option<&block2::Block<dyn Fn(*mut AnyObject)>> = None;
+        // SAFETY: CHHapticEngine's stopWithCompletionHandler:, whose handler is nullable (CHHapticEngine.h:269).
+        let _: () = unsafe { msg_send![&*self.engine, stopWithCompletionHandler: none] };
     }
 }
 
@@ -389,7 +400,7 @@ pub fn rumble(level: u16) {
                     return;
                 }
                 let again = REBUILD.take().is_some();
-                match open(c.clone()) {
+                match open(c.clone(), again) {
                     Ok(made) => {
                         if again {
                             log::debug!("gamepad (GameController) rumble: {} (engine made again)", name(&c));
@@ -414,7 +425,8 @@ pub fn rumble(level: u16) {
             }
             Err(e) => {
                 if s.played {
-                    // Most likely stopped by the system before its stoppedHandler marked it: the same wait as STALE.
+                    // Most likely stopped by the system before its stoppedHandler marked it: the same wait as STALE
+                    // (and for an engine made again after one, which is the same controller's).
                     log::debug!("gamepad (GameController) rumble: {e}");
                     REBUILD.set(Some(now + REBUILD_WAIT));
                 } else {
