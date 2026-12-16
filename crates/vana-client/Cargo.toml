@@ -97,8 +97,9 @@ libloading = "0.8"
 # The HID report listener (client/gamepad_mute.rs) uses the same two, with the features gilrs already builds.
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFArray", "CFDictionary", "CFNumber", "CFRunLoop", "CFString", "std"] }
 objc2-io-kit = { version = "0.3.2", default-features = false, features = ["hid", "libc", "pwr_mgt", "std"] }
-# The GameController framework's pads (client/gamepad_gc.rs); both already in the tree through winit.
+# The GameController framework's pads (client/gamepad_gc.rs); all three already in the tree through winit.
 objc2 = "0.6.5"
+block2 = "0.6.2"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"] }
 
 [target."cfg(unix)".dependencies]

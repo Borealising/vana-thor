@@ -21836,7 +21836,7 @@ impl ApplicationHandler for App {
     /// the Dock's Quit, logout), after which the process exits without dropping App.
     #[cfg(target_os = "macos")]
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        gamepad_gc::rumble(0);
+        gamepad_gc::shutdown();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {

@@ -33,9 +33,10 @@ Nothing here is retail's: retail has no macOS client. It is about the device lay
 - A controller without haptics, or whose engine fails before it has played, is asked again after 10 s (logged
   once for that controller); an engine that fails after it has played is made again at the next level. (Before
   the review of 2026-12-16 a failed start after a stop refused the controller for the session.) Not seen in game:
-  the DualSense's engine has not failed. A held level is sent again each time `Rumble::frame` repeats it (every
-  fifth tick), so an engine the system has stopped since is found by that call failing and made again (not
-  checked: that a stopped engine fails that call).
+  the DualSense's engine has not failed. The engine's `stoppedHandler` and `resetHandler` (called by Core Haptics
+  when the system stops the engine, as for the app going into the background or an audio interruption, or resets
+  its server, after which the players are dead) mark it stale; the next call with a level above 0, a held level
+  too, lets it go and makes another. Not seen in game: neither handler has been seen to fire.
 - The rumble holds its level until the next call, as an XInput pad's motors hold what XInputSetState last set
   (retail's FUN_10007ae0 sets them through FUN_10008ed0, the `XInputSetState` that FUN_10008e10 loads): if the
   frames stop (a stall), the pad goes on at that level until they come again. Not checked: what retail's motors
@@ -43,8 +44,9 @@ Nothing here is retail's: retail has no macOS client. It is about the device lay
 - The event lasts until its player is stopped, so a player let go (another pad plays now, or a call failed after
   its start) is stopped first, and the client closing mid-rumble stops it in `App::exiting`, which winit calls
   both when the window closes and on AppKit's terminate (Cmd+Q, the Dock's Quit, logout; the process then exits
-  without dropping `App`). Not covered: a crash in the middle of a rumble (whether the system stops the event when
-  the process ends was not checked). Not seen in game: none of these cases has been met.
+  without dropping `App`). `exiting` also empties the module's thread-locals, so their destructors, which run
+  inside `exit()` on that path, make no Core Haptics call. Not covered: a crash in the middle of a rumble (whether
+  the system stops the event when the process ends was not checked). Not seen in game: none of these cases has been met.
 - A mute pad when the framework lists no pad with the extended profile still reads gilrs's state, as before: the
   last input gilrs read stays held. Releasing it there would also let go of a held stick on a pad that sends its
   standard report only on a change while it streams a vendor report (review, 2026-12-16).

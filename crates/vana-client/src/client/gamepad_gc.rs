@@ -19,6 +19,8 @@ use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_foundation::NSString;
 use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[link(name = "GameController", kind = "framework")]
@@ -52,7 +54,7 @@ thread_local! {
 }
 
 /// How long a refused controller is left alone before its haptics are asked for again (a pad just connected may
-/// not have its haptics yet; an engine can be stopped by the system).
+/// not have its haptics yet).
 const RETRY: Duration = Duration::from_secs(10);
 
 /// A controller's haptic engine (a CHHapticEngine) and the player of the one endless event on it, with the level
@@ -66,6 +68,10 @@ struct Haptics {
     /// The player has played at a level above 0: a failure after that is the engine's (made again at the next
     /// level), not the controller's.
     played: bool,
+    /// Set by the engine's stoppedHandler or resetHandler (on a thread of Core Haptics'): the system stopped the
+    /// engine (the app in the background, an audio interruption) or reset its server, after which its players are
+    /// dead. The next `rumble` lets this one go and makes another.
+    stale: Arc<AtomicBool>,
 }
 
 /// GCExtendedGamepad's buttons as padsin's virtual numbers (gamepad::VIRTUAL by position: buttonA is the bottom
@@ -201,7 +207,7 @@ fn text(s: &AnyObject) -> String {
 
 /// The controller's haptic engine, started, and a player of one continuous event at full intensity that lasts
 /// until it is stopped.
-fn open(controller: &AnyObject) -> Result<(Obj, Obj), String> {
+fn open(controller: &AnyObject, stale: &Arc<AtomicBool>) -> Result<(Obj, Obj), String> {
     let haptics = get(controller, "haptics").ok_or("the controller has no haptics")?;
     let mut err: *mut AnyObject = std::ptr::null_mut();
     // SAFETY: GCDeviceHaptics and Core Haptics calls with the argument types their headers give, on the main
@@ -209,6 +215,19 @@ fn open(controller: &AnyObject) -> Result<(Obj, Obj), String> {
     unsafe {
         let engine: Option<Obj> = msg_send![&*haptics, createEngineWithLocality: GCHapticsLocalityDefault];
         let engine = engine.ok_or("no haptic engine")?;
+        // The handlers come on a thread of Core Haptics' (CHHapticEngine.h), so they only mark the engine stale.
+        // The engine copies each block.
+        let (s, r) = (stale.clone(), stale.clone());
+        let stopped = block2::RcBlock::new(move |reason: isize| {
+            log::debug!("gamepad (GameController) rumble: the engine stopped (reason {reason})");
+            s.store(true, Ordering::Relaxed);
+        });
+        let reset = block2::RcBlock::new(move || {
+            log::debug!("gamepad (GameController) rumble: the haptic server reset");
+            r.store(true, Ordering::Relaxed);
+        });
+        let _: () = msg_send![&*engine, setStoppedHandler: &*stopped];
+        let _: () = msg_send![&*engine, setResetHandler: &*reset];
         let ok: bool = msg_send![&*engine, startAndReturnError: &mut err];
         if !ok {
             return Err(error(err));
@@ -283,14 +302,18 @@ impl Haptics {
 /// one last used). With two pads connected that can be another than gilrs's chosen one (padguid): a GCController
 /// shows no USB ids, so the two lists cannot be paired. A controller without haptics, or whose engine fails before
 /// it has played, is left alone for RETRY (logged once a controller); an engine that fails after it has played (the
-/// system stops one when its controller goes) is made again at the next level. A held level is sent again each time
-/// `Rumble::frame` repeats it, so an engine the system has stopped since is found by that call failing.
+/// system stops one when its controller goes) is made again at the next level. An engine the system stopped or reset
+/// (its handlers mark it `stale`) is let go and made again at the next call with a level above 0, a held one too.
 ///
 /// The level holds until the next call, as an XInput pad's motors hold what XInputSetState last set (retail's
 /// FUN_10007ae0 sets them every fifth tick through FUN_10008ed0): if the frames stop (a stall), the pad goes on at
 /// that level until they come again. Ours, not checked against retail: whether retail stops its motors on a stall.
 pub fn rumble(level: u16) {
     HAPTICS.with_borrow_mut(|h| {
+        if h.as_ref().is_some_and(|h| h.stale.load(Ordering::Relaxed)) {
+            // Its players are dead: let it go (the stop on drop may fail, logged) and make another below.
+            *h = None;
+        }
         if level == 0 && h.as_ref().is_none_or(|h| h.level == 0) {
             return;
         }
@@ -301,16 +324,20 @@ pub fn rumble(level: u16) {
                 // Another pad plays now: the old one's engine goes with it (its player stopped on drop).
                 *h = None;
             }
+            if h.as_ref().is_some_and(|h| h.level == level) {
+                return;
+            }
             let Some(c) = pad else { return };
             if h.is_none() {
                 let now = Instant::now();
                 if REFUSED.with_borrow(|r| r.as_ref().is_some_and(|(r, until)| same(r, &c) && now < *until)) {
                     return;
                 }
-                match open(&c) {
+                let stale = Arc::new(AtomicBool::new(false));
+                match open(&c, &stale) {
                     Ok((engine, player)) => {
                         log::info!("gamepad (GameController) rumble: {}", name(&c));
-                        *h = Some(Haptics { controller: c, _engine: engine, player, level: 0, played: false });
+                        *h = Some(Haptics { controller: c, _engine: engine, player, level: 0, played: false, stale });
                     }
                     Err(e) => return refuse(&c, &e, now),
                 }
@@ -332,6 +359,15 @@ pub fn rumble(level: u16) {
             }
         }
     });
+}
+
+/// The client closes (`App::exiting`): the rumble stops, and nothing of the framework's is left in this thread's
+/// locals, whose destructors would otherwise call into Core Haptics from inside `exit()` (AppKit's terminate ends
+/// the process there, after `exiting`).
+pub fn shutdown() {
+    rumble(0);
+    HAPTICS.take();
+    REFUSED.take();
 }
 
 fn same(a: &AnyObject, b: &AnyObject) -> bool {
