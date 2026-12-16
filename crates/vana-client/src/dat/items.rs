@@ -542,6 +542,14 @@ impl Recent {
     }
 }
 
+/// One pass over the armour and weapon files. `complete` is false when a file ended early.
+#[derive(Clone, Debug)]
+#[cfg_attr(test, allow(dead_code))]
+pub struct EquipRead {
+    pub rows: Vec<EquipRow>,
+    pub complete: bool,
+}
+
 impl Items {
     pub fn load(index: &DatIndex, lang: Lang) -> Result<Items> {
         let stride = |p: &std::path::Path, n: u32| match std::fs::metadata(p).map(|m| m.len()) {
@@ -558,6 +566,22 @@ impl Items {
 
     pub fn lang(&self) -> Lang {
         self.lang
+    }
+
+    /// Language and the item-file paths. An equipment cache misses when either changes.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn source_key(&self) -> (u8, u64) {
+        let mut h = 0x6974_656d_u64 ^ u64::from(self.lang as u8);
+        for slot in &self.paths {
+            h = h.wrapping_mul(0x100_0000_01B3);
+            if let Some((path, size)) = slot {
+                for b in path.to_string_lossy().as_bytes() {
+                    h = h.wrapping_mul(0x100_0000_01B3).wrapping_add(u64::from(*b));
+                }
+                h = h.wrapping_mul(0x100_0000_01B3).wrapping_add(*size as u64);
+            }
+        }
+        (self.lang as u8, h)
     }
 
     /// A Primer category's topic ids (FUN_1015d310: u16 count @6, u32 ids from @8).
@@ -610,28 +634,35 @@ impl Items {
     ///
     /// `peek` opens the file for every id. The Upgrades view needs the whole equipment list once,
     /// so this walks each file and leaves descriptions and icons behind. A test build does not call it.
+    /// A path the index does not have is a file this install lacks. A short read is not a finished list.
     #[cfg_attr(test, allow(dead_code))]
-    pub fn equip_rows(&self) -> Vec<EquipRow> {
-        let mut out = Vec::new();
+    pub fn equip_rows(&self) -> EquipRead {
+        let mut rows = Vec::new();
+        let mut complete = true;
         for (i, range) in RANGES.iter().enumerate() {
             if !matches!(range.2, Kind::Armor | Kind::Weapon) {
                 continue;
             }
             let Some((path, size)) = self.paths.get(i).and_then(|p| p.as_ref()) else { continue };
-            let Ok(mut f) = std::fs::File::open(path) else { continue };
+            let Ok(mut f) = std::fs::File::open(path) else {
+                complete = false;
+                continue;
+            };
             let wide = *size == 0x1400;
             let mut buf = vec![0u8; *size];
             let count = (range.1 - range.0) as usize;
+            let mut got = 0usize;
             for _ in 0..count {
                 if f.read_exact(&mut buf).is_err() {
                     break;
                 }
+                got += 1;
                 buf.iter_mut().for_each(|b| *b = b.rotate_right(5));
                 let it = parse(&buf, range.2, self.lang, wide);
                 if it.id == 0 || it.slots == 0 || (it.name.is_empty() && it.singular.is_empty()) {
                     continue;
                 }
-                out.push(EquipRow {
+                rows.push(EquipRow {
                     id: it.id,
                     name: it.name,
                     log: it.singular,
@@ -640,8 +671,11 @@ impl Items {
                     level: it.level,
                 });
             }
+            if got != count {
+                complete = false;
+            }
         }
-        out
+        EquipRead { rows, complete }
     }
 
     /// A lookup one of our caches answered, `name` the record's: the record cache counts it as retail's would. The

@@ -1034,6 +1034,8 @@ pub struct Model {
     upgrade_scroll: f32,
     upgrade_max: f32,
     upgrade_lines: usize,
+    /// Line step used when the path card opens, so the plate matches the one paint draws.
+    upgrade_step: f32,
     /// Scroll of the upgrade list.
     upgrade_list: f32,
     upgrade_list_max: f32,
@@ -1630,6 +1632,7 @@ impl Model {
             upgrade_scroll: 0.0,
             upgrade_max: 0.0,
             upgrade_lines: 1,
+            upgrade_step: 16.0,
             upgrade_list: 0.0,
             upgrade_list_max: 0.0,
             upgrade_key: 0,
@@ -2977,6 +2980,7 @@ impl Model {
         layout: &thor_logic::ScreenLayout,
         span: &mut f32,
     ) -> bool {
+        self.note_upgrade_step(layout);
         self.hand = true;
         self.wiki_key = None;
         self.wiki_scroll = [0; 2];
@@ -3685,6 +3689,7 @@ impl Model {
             return Some(kind);
         }
         let layout = thor_logic::screen_for(screen, self.density, self.shown());
+        self.note_upgrade_step(&layout);
         if let Some(k) = self.menu_touch(p, &layout, w) {
             return Some(k);
         }
@@ -11221,19 +11226,25 @@ impl Model {
 
     fn gear_chip_tap(&mut self, i: u8) {
         let next = super::thor_upgrades::view_id(i);
+        // Clear before the same-chip return. A second tap on the open chip was leaving the card up.
+        self.help = None;
+        self.gear = None;
+        self.help_page = 0;
+        self.close_upgrade();
         if self.gear_view == next {
+            self.hits_stale = true;
             return;
         }
         self.gear_view = next;
         self.gear_view_tapped = true;
-        self.close_upgrade();
         self.upgrade_list = 0.0;
-        // A tab change drops the item card. The chip does the same: a leftover description sits on
-        // the list, and its close is the same control as the path card's.
-        self.help = None;
-        self.gear = None;
-        self.help_page = 0;
         self.hits_stale = true;
+    }
+
+    fn note_upgrade_step(&mut self, layout: &thor_logic::ScreenLayout) {
+        let bar = self.current_nav(layout);
+        let help = thor_logic::help_page(layout, bar.occlude);
+        self.upgrade_step = super::thor_blue::card_step(help.target);
     }
 
     fn sync_upgrades(&mut self, world: &super::World) {
@@ -11260,7 +11271,7 @@ impl Model {
         self.upgrade_from = Some(slot);
         self.upgrade_card = Some(slot);
         self.upgrade_scroll = 0.0;
-        self.upgrade_lines = row.lines.len().max(1);
+        self.upgrade_lines = super::thor_upgrades::path_plate_rows(row.lines.len(), self.upgrade_step);
         self.hits_stale = true;
     }
 
@@ -11324,12 +11335,10 @@ impl Model {
             return;
         }
         if compact {
-            let slot_w = (w * 0.22).max(28.0);
-            let mark_w = (w * 0.18).max(24.0);
-            let name_w = (w - slot_w - mark_w).max(20.0);
-            gu.companion_text(&fit_label(gu, &row.slot_name, slot_w - 2.0), x, y, 0, GREY);
-            gu.companion_text(&fit_label(gu, &row.name, name_w - 2.0), x + slot_w, y, 0, ink);
-            gu.companion_text(&fit_label(gu, &row.short_mark, mark_w), x + slot_w + name_w, y, 0, WHITE);
+            let [slot_w, name_w, mark_w] = super::thor_upgrades::compact_widths(w);
+            gu.companion_text(&fit_label(gu, &row.slot_name, (slot_w - 2.0).max(1.0)), x, y, 0, GREY);
+            gu.companion_text(&fit_label(gu, &row.name, (name_w - 2.0).max(1.0)), x + slot_w, y, 0, ink);
+            gu.companion_text(&fit_label(gu, &row.short_mark, mark_w.max(1.0)), x + slot_w + name_w, y, 0, WHITE);
             return;
         }
         let slot_w = (w * 0.12).max(40.0);
@@ -11352,8 +11361,9 @@ impl Model {
         let bar = self.current_nav(layout);
         let help = thor_logic::help_page(layout, bar.occlude);
         let step = super::thor_blue::card_step(help.target);
-        // One extra row keeps the close control's band, so the text can start under the X.
-        self.upgrade_lines = super::thor_blue::plate_rows(lines.len().max(1), step).saturating_add(1);
+        self.upgrade_step = step;
+        // Same count `open_upgrade` stored: one extra row keeps the text under the X.
+        self.upgrade_lines = super::thor_upgrades::path_plate_rows(lines.len(), step);
         let plate = super::thor_bestiary::card_plate(help.body, help.target, self.upgrade_lines);
         let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
         draw_popup_scrim(gu, lw, lh);
@@ -19653,8 +19663,59 @@ mod tests {
         assert!(m.help.is_none(), "the description does not stay over the list");
         assert_eq!(m.help_page, 0, "the next card does not open on the old page");
         assert!(!m.focus_in().help, "focus is the upgrade list, not the leftover card");
+        m.gear = Some(4);
+        m.help = Some((100, 0, 1, true));
+        m.help_page = 2;
+        m.gear_chip_tap(super::super::thor_upgrades::VIEW_UPGRADES);
+        assert!(m.gear.is_none() && m.help.is_none() && m.help_page == 0, "the same chip clears the card too");
     }
 
+    #[test]
+    fn opening_the_path_card_sizes_the_plate_the_way_paint_does() {
+        use super::super::thor_upgrades::{Card, CardLine, Page, Row, Tone, path_plate_rows};
+        let lines = vec![
+            CardLine { text: "one".into(), complete: false },
+            CardLine { text: "two".into(), complete: false },
+            CardLine { text: "three".into(), complete: true },
+            CardLine { text: "four".into(), complete: false },
+        ];
+        let n = lines.len();
+        let row = |slot: u8| Row {
+            slot,
+            slot_name: "Head".into(),
+            name: if slot == 4 { "Helm".into() } else { String::new() },
+            bag: String::new(),
+            mark: "next".into(),
+            short_mark: "next".into(),
+            tone: if slot == 4 { Tone::Owned } else { Tone::Empty },
+            card: Card { note: None, steps: Vec::new(), shopping: Vec::new() },
+            lines: if slot == 4 { lines.clone() } else { Vec::new() },
+        };
+        let mut m = Model::new();
+        m.tab = 1;
+        m.gear_view = super::super::thor_upgrades::VIEW_UPGRADES;
+        m.upgrade_cached = Some(Page { job_label: "WAR75".into(), rows: (0..16).map(row).collect(), list_ready: true });
+        m.focus = Some(Wid::JobRow(4));
+        let screen = [1240u32, 1080];
+        let layout = thor_logic::screen_layout(screen, 2.5);
+        let mut span = 1.0;
+        m.apply_pad(&[3], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        assert_eq!(m.upgrade_card, Some(4));
+        let bar = m.current_nav(&layout);
+        let help = thor_logic::help_page(&layout, bar.occlude);
+        let step = super::super::thor_blue::card_step(help.target);
+        let expect = path_plate_rows(n, step);
+        assert_eq!(m.upgrade_lines, expect, "opening stores the count paint draws");
+        assert_eq!(expect, super::super::thor_blue::plate_rows(n, step).saturating_add(1));
+        assert_ne!(m.upgrade_lines, n, "the plate is not the raw line count");
+        let open = m.page_widgets(&layout, &m.focus_in(), &[]);
+        let plate = super::super::thor_bestiary::card_plate(help.body, help.target, m.upgrade_lines);
+        let at = super::super::thor_bestiary::close_at(plate, help.target);
+        let widget = open.iter().find(|w| w.id == Wid::Close).expect("the pad close control");
+        assert_eq!(widget.rect, at, "the pad's close square uses that plate");
+    }
+
+    #[test]
     fn the_bestiary_close_is_the_item_card_square() {
         let mut m = Model::new();
         m.tab = thor_logic::BESTIARY_TAB;

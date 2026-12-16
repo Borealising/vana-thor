@@ -47,6 +47,28 @@ pub fn compact_panel(size: [u32; 2]) -> bool {
     size[1] <= 220
 }
 
+/// Slot, name and mark widths on a short panel. The 28 / 20 / 24 floors shrink when the row is narrower.
+pub fn compact_widths(w: f32) -> [f32; 3] {
+    let w = w.max(1.0);
+    let mut slot_w = (w * 0.22).max(28.0);
+    let mut mark_w = (w * 0.18).max(24.0);
+    let mut name_w = (w - slot_w - mark_w).max(20.0);
+    let sum = slot_w + mark_w + name_w;
+    if sum > w {
+        let scale = w / sum;
+        slot_w *= scale;
+        mark_w *= scale;
+        name_w *= scale;
+    }
+    [slot_w, name_w, mark_w]
+}
+
+/// Plate rows for a path card. The pad, a tap and the paint share this, including the extra row
+/// that keeps the text under the close square.
+pub fn path_plate_rows(line_n: usize, step: f32) -> usize {
+    super::thor_blue::plate_rows(line_n.max(1), step).saturating_add(1)
+}
+
 /// The base name and the "+N" rank. A trailing "+10" is rank 10, not a "+1" with a leftover 0.
 /// An empty base (the whole name was "+1") is not a family.
 pub fn split_rank(name: &str) -> (String, u16) {
@@ -216,6 +238,8 @@ pub struct Query<'a> {
     pub job_level: u8,
     pub job_name: &'a str,
     pub catalog: &'a [Fact],
+    /// Id to index in `catalog`. Built with the list, so a bag change does not scan it per stack.
+    pub by_id: &'a HashMap<u32, usize>,
     pub held: &'a [Stack],
     pub book: Option<&'a Book>,
     pub names: Names<'a>,
@@ -289,21 +313,26 @@ fn currency_material(
 }
 
 fn trade_materials(names: &Names, held: &[Stack], up: &Upgrade, spent: &HashMap<u32, u32>) -> Vec<Material> {
+    // Earlier steps stay in `spent`. Lines on this step take their share in order, including an
+    // `item:` currency of an id the materials already used.
+    let mut owing = spent.clone();
     let mut out = Vec::new();
     for &(id, need) in &up.items {
         if need == 0 {
             continue;
         }
-        let have = left_of(held, id, spent);
+        let have = left_of(held, id, &owing);
         out.push(Material { name: item_name(names, id), need, have, complete: have >= need, counted: true });
+        let slot = owing.entry(id).or_insert(0);
+        *slot = slot.saturating_add(need);
     }
-    if let Some(c) = currency_material(names, held, &up.currency, up.amount, spent) {
+    if let Some(c) = currency_material(names, held, &up.currency, up.amount, &owing) {
         out.push(c);
     }
     out
 }
 
-/// This step's items are gone for the steps after it. Lines on the same step share one remainder.
+/// This step's items are gone for the steps after it.
 fn note_spent(spent: &mut HashMap<u32, u32>, up: &Upgrade) {
     for &(id, need) in &up.items {
         if need == 0 {
@@ -321,10 +350,10 @@ fn note_spent(spent: &mut HashMap<u32, u32>, up: &Upgrade) {
     }
 }
 
-fn fact_named<'a>(catalog: &'a [Fact], id: u32, names: &Names) -> String {
-    catalog
-        .iter()
-        .find(|f| f.id == id)
+fn fact_named(catalog: &[Fact], by_id: &HashMap<u32, usize>, id: u32, names: &Names) -> String {
+    by_id
+        .get(&id)
+        .and_then(|&i| catalog.get(i))
         .map(|f| piece_label(&f.name, &f.log))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| item_name(names, id))
@@ -394,7 +423,14 @@ fn next_mark(place: &str, item_n: usize, currency: Option<&str>) -> String {
     }
 }
 
-fn walk_path(start: u32, book: &Book, catalog: &[Fact], held: &[Stack], names: &Names) -> (Vec<Step>, Vec<ShopLine>) {
+fn walk_path(
+    start: u32,
+    book: &Book,
+    catalog: &[Fact],
+    by_id: &HashMap<u32, usize>,
+    held: &[Stack],
+    names: &Names,
+) -> (Vec<Step>, Vec<ShopLine>) {
     let mut steps = Vec::new();
     let mut seen = HashSet::new();
     let mut spent: HashMap<u32, u32> = HashMap::new();
@@ -404,8 +440,8 @@ fn walk_path(start: u32, book: &Book, catalog: &[Fact], held: &[Stack], names: &
         let materials = trade_materials(names, held, up, &spent);
         note_spent(&mut spent, up);
         steps.push(Step {
-            from_name: fact_named(catalog, cur, names),
-            to_name: fact_named(catalog, up.to, names),
+            from_name: fact_named(catalog, by_id, cur, names),
+            to_name: fact_named(catalog, by_id, up.to, names),
             place: npc_place(names, up.npc, up.zone),
             materials,
         });
@@ -418,7 +454,9 @@ fn walk_path(start: u32, book: &Book, catalog: &[Fact], held: &[Stack], names: &
     let mut order = Vec::new();
     let mut at = start;
     let mut seen = HashSet::new();
-    while seen.insert(at) {
+    let mut walked = 0usize;
+    while walked < PATH_CAP && seen.insert(at) {
+        walked += 1;
         let Some(up) = book.upgrade_from(at).first() else { break };
         for &(id, need) in &up.items {
             if need == 0 {
@@ -538,7 +576,7 @@ pub fn build(q: &Query) -> Page {
             if stack.worn_slot.is_some_and(|ws| ws != slot) {
                 continue;
             }
-            let Some(fact) = q.catalog.iter().find(|f| f.id == stack.id as u32) else { continue };
+            let Some(fact) = q.by_id.get(&(stack.id as u32)).and_then(|&i| q.catalog.get(i)) else { continue };
             if fact.slots & mask == 0 || fact.jobs & bit == 0 {
                 continue;
             }
@@ -576,7 +614,7 @@ pub fn build(q: &Query) -> Page {
         let bag = bag_label(pick.stack.container, pick.worn);
         let tone = tone_of(pick);
         let (mark, short_mark, card) = if let Some(book) = q.book.filter(|_| pick.upgrade) {
-            let (steps, shopping) = walk_path(pick.fact.id, book, q.catalog, q.held, &q.names);
+            let (steps, shopping) = walk_path(pick.fact.id, book, q.catalog, q.by_id, q.held, &q.names);
             if steps.is_empty() {
                 let (mark, short) = pick
                     .next
@@ -688,8 +726,10 @@ pub struct Wake {
     pub slots: u64,
     pub job: u16,
     pub data: u64,
-    /// 0 until item names are loaded. The list is rebuilt when they arrive.
+    /// 0 until item names are loaded. Replacing the names table (another folder or language) changes it.
     pub names: u64,
+    /// Equipment cells. `set_equip` does not renew `slots`, so a worn swap is its own part of the key.
+    pub equip: u64,
 }
 
 pub fn wake_hash(open: bool, w: &Wake) -> u64 {
@@ -701,7 +741,31 @@ pub fn wake_hash(open: bool, w: &Wake) -> u64 {
     h = mix(h, w.slots);
     h = mix(h, w.job as u64);
     h = mix(h, w.data);
-    mix(h, w.names)
+    h = mix(h, w.names);
+    mix(h, w.equip)
+}
+
+/// Worn cells. An empty slot still mixes, so two patterns cannot share a hash by skipping a hole.
+fn equip_stamp(equip: &[Option<(u8, u8)>; 16]) -> u64 {
+    let mut h = 0x6571_7570u64;
+    for (slot, cell) in equip.iter().enumerate() {
+        let v = match cell {
+            Some((c, i)) => (slot as u64) << 16 | u64::from(*c) << 8 | u64::from(*i),
+            None => 0,
+        };
+        h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(v.wrapping_add(1));
+    }
+    h
+}
+
+/// A loaded names table. Address 0 would look like "names not loaded", so a live table is at least 1.
+fn names_token(ptr: u64, lang: u8) -> u64 {
+    ptr.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(u64::from(lang)).max(1)
+}
+
+fn names_stamp(names: Option<&Arc<crate::dat::names::Names>>) -> u64 {
+    let Some(n) = names else { return 0 };
+    names_token(Arc::as_ptr(n) as u64, n.lang as u8)
 }
 
 pub fn wake_of(w: &World) -> Wake {
@@ -710,7 +774,8 @@ pub fn wake_of(w: &World) -> Wake {
         slots: w.inv.slots_gen,
         job: (job as u16) << 8 | level as u16,
         data: jobdata::stamp(),
-        names: u64::from(w.names.is_some()),
+        names: names_stamp(w.names.as_ref()),
+        equip: equip_stamp(&w.inv.equip),
     }
 }
 
@@ -739,21 +804,61 @@ fn fact_of(it: &crate::dat::items::Item) -> Fact {
     Fact { id: it.id, name: it.name.clone(), log: it.singular.clone(), slots: it.slots, jobs: it.jobs, level: it.level }
 }
 
-/// The equipment list, read once. A test build does not walk the player's item files.
-fn equip_catalog(items: &crate::dat::items::Items) -> Arc<Vec<Fact>> {
+/// Folder and language of one equipment read. A different install does not share the list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CatalogKey {
+    lang: u8,
+    files: u64,
+}
+
+struct EquipList {
+    facts: Vec<Fact>,
+    by_id: HashMap<u32, usize>,
+}
+
+fn index_facts(facts: &[Fact]) -> HashMap<u32, usize> {
+    let mut by_id = HashMap::with_capacity(facts.len());
+    for (i, f) in facts.iter().enumerate() {
+        by_id.entry(f.id).or_insert(i);
+    }
+    by_id
+}
+
+fn empty_equip() -> Arc<EquipList> {
+    Arc::new(EquipList { facts: Vec::new(), by_id: HashMap::new() })
+}
+
+/// A short or empty read is not stored. The next paint tries the files again.
+fn store_catalog(complete: bool, rows: usize) -> bool {
+    complete && rows > 0
+}
+
+fn cached_list(held: &Option<(CatalogKey, Arc<EquipList>)>, key: CatalogKey) -> Option<Arc<EquipList>> {
+    held.as_ref().filter(|(k, _)| *k == key).map(|(_, list)| Arc::clone(list))
+}
+
+/// The equipment list, read once per folder and language. A test build does not walk the player's item files.
+fn equip_catalog(items: &crate::dat::items::Items) -> Arc<EquipList> {
     #[cfg(test)]
     {
         let _ = items;
-        return Arc::new(Vec::new());
+        return empty_equip();
     }
     #[cfg(not(test))]
     {
-        static CACHE: Mutex<Option<Arc<Vec<Fact>>>> = Mutex::new(None);
-        if let Some(hit) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        static CACHE: Mutex<Option<(CatalogKey, Arc<EquipList>)>> = Mutex::new(None);
+        let (lang, files) = items.source_key();
+        let key = CatalogKey { lang, files };
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cached_list(&guard, key) {
             return hit;
         }
-        let facts: Vec<Fact> = items
-            .equip_rows()
+        let read = items.equip_rows();
+        if !store_catalog(read.complete, read.rows.len()) {
+            return empty_equip();
+        }
+        let facts: Vec<Fact> = read
+            .rows
             .iter()
             .map(|row| Fact {
                 id: row.id,
@@ -764,11 +869,10 @@ fn equip_catalog(items: &crate::dat::items::Items) -> Arc<Vec<Fact>> {
                 level: row.level,
             })
             .collect();
-        let arc = Arc::new(facts);
-        if !arc.is_empty() {
-            log::info!("upgrades: read {} equipment records", arc.len());
-            *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(arc.clone());
-        }
+        let by_id = index_facts(&facts);
+        let arc = Arc::new(EquipList { facts, by_id });
+        log::info!("upgrades: read {} equipment records", arc.facts.len());
+        *guard = Some((key, Arc::clone(&arc)));
         arc
     }
 }
@@ -778,8 +882,8 @@ pub fn open_page(w: &World) -> Page {
     let (job, level) = w.stats.as_ref().map(|s| (s.main.0, s.main.1)).unwrap_or((0, 0));
     let job_name = super::items::JOBS.get(job as usize).copied().unwrap_or("");
     let book = jobdata::book();
-    let base = w.names.as_ref().map(|n| equip_catalog(&n.items)).unwrap_or_else(|| Arc::new(Vec::new()));
-    let list_ready = !base.is_empty();
+    let base = w.names.as_ref().map(|n| equip_catalog(&n.items)).unwrap_or_else(empty_equip);
+    let list_ready = !base.facts.is_empty();
     let worn_of: HashMap<(u8, u8), u8> =
         w.inv.equip.iter().enumerate().filter_map(|(slot, cell)| cell.map(|key| (key, slot as u8))).collect();
     let mut held = Vec::new();
@@ -789,19 +893,37 @@ pub fn open_page(w: &World) -> Page {
         }
         held.push(Stack { id, container: c, count, worn_slot: worn_of.get(&(c, i)).copied() });
     }
-    let mut catalog = base.as_ref().clone();
+    // The shared list is borrowed. A held piece the files did not list is appended on a copy.
+    let mut extra = Vec::new();
     if let Some(names) = w.names.as_ref() {
         for s in &held {
-            if catalog.iter().any(|f| f.id == s.id as u32) {
+            let id = s.id as u32;
+            if base.by_id.contains_key(&id) || extra.iter().any(|f: &Fact| f.id == id) {
                 continue;
             }
-            if let Some(it) = names.items.peek(s.id as u32)
+            if let Some(it) = names.items.peek(id)
                 && it.slots != 0
             {
-                catalog.push(fact_of(&it));
+                extra.push(fact_of(&it));
             }
         }
     }
+    let mut facts_buf = None;
+    let mut ids_buf = None;
+    if !extra.is_empty() {
+        let mut facts = base.facts.clone();
+        let mut ids = base.by_id.clone();
+        for f in extra {
+            let id = f.id;
+            let ix = facts.len();
+            facts.push(f);
+            ids.entry(id).or_insert(ix);
+        }
+        facts_buf = Some(facts);
+        ids_buf = Some(ids);
+    }
+    let catalog: &[Fact] = facts_buf.as_deref().unwrap_or(&base.facts);
+    let by_id = ids_buf.as_ref().unwrap_or(&base.by_id);
     let zone_name = |z: u16| {
         w.names
             .as_ref()
@@ -823,9 +945,9 @@ pub fn open_page(w: &World) -> Page {
         file.get(&id).cloned().unwrap_or_default()
     };
     let item_name = |id: u32| {
-        catalog
-            .iter()
-            .find(|f| f.id == id)
+        by_id
+            .get(&id)
+            .and_then(|&i| catalog.get(i))
             .map(|f| piece_label(&f.name, &f.log))
             .filter(|s| !s.is_empty())
             .or_else(|| {
@@ -838,7 +960,7 @@ pub fn open_page(w: &World) -> Page {
     };
     let names = Names { item: &item_name, zone: &zone_name, npc: &npc_name };
     let mut page =
-        build(&Query { job, job_level: level, job_name, catalog: &catalog, held: &held, book: book.as_deref(), names });
+        build(&Query { job, job_level: level, job_name, catalog, by_id, held: &held, book: book.as_deref(), names });
     page.list_ready = list_ready;
     page
 }
@@ -926,11 +1048,13 @@ mod tests {
         let item = no_names;
         let zone = zone_named;
         let npc = npc_blank;
+        let ids = index_facts(&catalog);
         let page = build(&Query {
             job: 1,
             job_level: 75,
             job_name: "WAR",
             catalog: &catalog,
+            by_id: &ids,
             held: &held,
             book: None,
             names: Names { item: &item, zone: &zone, npc: &npc },
@@ -953,11 +1077,13 @@ mod tests {
         let lone = fact(40, "Belt", "Belt", 1 << 10, WAR, 10);
         catalog.push(lone);
         let held = vec![stack(40, 0, Some(10))];
+        let ids = index_facts(&catalog);
         let page = build(&Query {
             job: 1,
             job_level: 75,
             job_name: "WAR",
             catalog: &catalog,
+            by_id: &ids,
             held: &held,
             book: None,
             names: Names { item: &item, zone: &zone, npc: &npc },
@@ -975,11 +1101,13 @@ mod tests {
         let zone = zone_named;
         let npc = npc_blank;
         let worn = vec![stack(10, 1, Some(4)), stack(11, 0, None)];
+        let ids = index_facts(&catalog);
         let page = build(&Query {
             job: 1,
             job_level: 75,
             job_name: "WAR",
             catalog: &catalog,
+            by_id: &ids,
             held: &worn,
             book: None,
             names: Names { item: &item, zone: &zone, npc: &npc },
@@ -991,11 +1119,13 @@ mod tests {
         assert_eq!(head.mark, "+1 exists, Lv 74");
         assert_ne!(head.mark, "+10 exists, Lv 80", "+10 is not the next step after the base");
         let both = vec![stack(10, 1, None), stack(11, 0, None)];
+        let ids = index_facts(&catalog);
         let page = build(&Query {
             job: 1,
             job_level: 75,
             job_name: "WAR",
             catalog: &catalog,
+            by_id: &ids,
             held: &both,
             book: None,
             names: Names { item: &item, zone: &zone, npc: &npc },
@@ -1004,11 +1134,13 @@ mod tests {
         assert_eq!(head.name, "Helm +1", "with nothing worn, the row is the higher piece you hold");
         assert_eq!(head.mark, "+10 exists, Lv 80");
         let owned_top = vec![stack(12, 1, None)];
+        let ids = index_facts(&catalog);
         let page = build(&Query {
             job: 1,
             job_level: 75,
             job_name: "WAR",
             catalog: &catalog,
+            by_id: &ids,
             held: &owned_top,
             book: None,
             names: Names { item: &item, zone: &zone, npc: &npc },
@@ -1036,11 +1168,13 @@ mod tests {
         let item = no_names;
         let zone = zone_named;
         let npc = |id: u32, _zone: u16| if id == 42 { "Sagheera".into() } else { String::new() };
+        let ids = index_facts(&catalog);
         let page = build(&Query {
             job: 1,
             job_level: 75,
             job_name: "WAR",
             catalog: &catalog,
+            by_id: &ids,
             held: &held,
             book: Some(&book),
             names: Names { item: &item, zone: &zone, npc: &npc },
@@ -1091,11 +1225,13 @@ mod tests {
         let item = |_id: u32| String::new();
         let zone = |_z: u16| String::new();
         let npc = npc_blank;
+        let ids = index_facts(&catalog);
         let page = build(&Query {
             job: 1,
             job_level: 50,
             job_name: "WAR",
             catalog: &catalog,
+            by_id: &ids,
             held: &held,
             book: Some(&book),
             names: Names { item: &item, zone: &zone, npc: &npc },
@@ -1115,7 +1251,7 @@ mod tests {
 
     #[test]
     fn an_idle_stamp_holds_and_the_three_panels_clear_the_target_strip() {
-        let wake = Wake { slots: 4, job: (1 << 8) | 75, data: 9, names: 0 };
+        let wake = Wake { slots: 4, job: (1 << 8) | 75, data: 9, names: 0, equip: 0 };
         assert_eq!(wake_hash(true, &wake), wake_hash(true, &wake));
         assert_eq!(wake_hash(false, &wake), 0, "the equipped chip does not take the upgrade stamp");
         let mut moved = wake;
@@ -1162,7 +1298,7 @@ mod tests {
 
     #[test]
     fn names_arriving_changes_the_stamp_and_an_empty_list_is_not_kept() {
-        let wake = Wake { slots: 4, job: (1 << 8) | 75, data: 9, names: 0 };
+        let wake = Wake { slots: 4, job: (1 << 8) | 75, data: 9, names: 0, equip: 0 };
         let key = wake_hash(true, &wake);
         let ready = Wake { names: 1, ..wake };
         assert_ne!(key, wake_hash(true, &ready), "item names arriving rebuilds the list");
@@ -1183,7 +1319,8 @@ mod tests {
         let page = super::super::thor_logic::page_for(&screen, 1, bar.occlude);
         let help = super::super::thor_logic::help_page(&page, bar.occlude);
         let step = super::super::thor_blue::card_step(help.target);
-        let rows = super::super::thor_blue::plate_rows(4, step).saturating_add(1);
+        let rows = path_plate_rows(4, step);
+        assert_eq!(rows, super::super::thor_blue::plate_rows(4, step).saturating_add(1));
         let plate = super::super::thor_bestiary::card_plate(help.body, help.target, rows);
         let close = super::super::thor_bestiary::close_at(plate, help.target);
         let body = super::super::thor_blue::card_text_top(plate, close);
@@ -1198,5 +1335,130 @@ mod tests {
         assert!(clip_x + under <= close[0] + 0.01, "that line ends before the square");
         let clear = line_room(clip_x, clip_w, close, body, step);
         assert!((clear - clip_w).abs() < 0.01, "a line under the square keeps the full width");
+    }
+
+    #[test]
+    fn an_equip_swap_changes_the_stamp_and_a_replaced_names_table_does_too() {
+        let mut inv = super::super::items::Inventory::default();
+        inv.set(0, 1, 10, 1);
+        let bag_gen = inv.slots_gen;
+        inv.set_equip(4, 1, 0);
+        assert_eq!(inv.slots_gen, bag_gen, "equipping does not renew the bag generation");
+        let bare = equip_stamp(&[None; 16]);
+        let worn = equip_stamp(&inv.equip);
+        assert_ne!(bare, worn);
+        let wake = Wake { slots: bag_gen, job: (1 << 8) | 75, data: 9, names: 1, equip: bare };
+        let swapped = Wake { equip: worn, ..wake };
+        assert_ne!(wake_hash(true, &wake), wake_hash(true, &swapped), "the worn cell is part of the page key");
+        let here = names_token(0x1000, 1);
+        let replaced = names_token(0x2000, 1);
+        let other_lang = names_token(0x1000, 2);
+        assert_ne!(here, 0);
+        assert_ne!(here, replaced, "a replaced names table is a new key");
+        assert_ne!(here, other_lang, "another language is a new key");
+        let named = Wake { names: here, ..wake };
+        let renamed = Wake { names: replaced, ..named };
+        assert_ne!(wake_hash(true, &named), wake_hash(true, &renamed));
+    }
+
+    #[test]
+    fn one_step_reserves_a_repeated_item_before_the_next_line() {
+        let catalog = helm_catalog();
+        let book = jobdata::parse("V1\nUPGRADE\n10\t11\t1\t77\titem:100\t3\t100:2\n").unwrap();
+        let held = vec![stack(10, 1, None), stack_n(100, 0, 4)];
+        let item = no_names;
+        let zone = zone_named;
+        let npc = npc_blank;
+        let ids = index_facts(&catalog);
+        let page = build(&Query {
+            job: 1,
+            job_level: 75,
+            job_name: "WAR",
+            catalog: &catalog,
+            by_id: &ids,
+            held: &held,
+            book: Some(&book),
+            names: Names { item: &item, zone: &zone, npc: &npc },
+        });
+        let mats = &page.rows[4].card.steps[0].materials;
+        assert_eq!(mats.len(), 2);
+        assert_eq!((mats[0].name.as_str(), mats[0].have, mats[0].need, mats[0].complete), ("Bead", 4, 2, true));
+        assert_eq!(
+            (mats[1].name.as_str(), mats[1].have, mats[1].need, mats[1].complete),
+            ("Bead", 2, 3, false),
+            "the currency line is coloured from what the material line still left"
+        );
+        let bead = page.rows[4].card.shopping.iter().find(|s| s.name == "Bead").unwrap();
+        assert_eq!((bead.need, bead.have), (5, 4), "the shopping line is still the sum");
+        let again = jobdata::parse("V1\nUPGRADE\n10\t11\t1\t77\tnone\t0\t100:2,100:3\n").unwrap();
+        let ids = index_facts(&catalog);
+        let page = build(&Query {
+            job: 1,
+            job_level: 75,
+            job_name: "WAR",
+            catalog: &catalog,
+            by_id: &ids,
+            held: &held,
+            book: Some(&again),
+            names: Names { item: &item, zone: &zone, npc: &npc },
+        });
+        let mats = &page.rows[4].card.steps[0].materials;
+        assert_eq!((mats[0].have, mats[0].need, mats[0].complete), (4, 2, true));
+        assert_eq!((mats[1].have, mats[1].need, mats[1].complete), (2, 3, false));
+    }
+
+    #[test]
+    fn the_shopping_list_stops_at_the_same_step_cap() {
+        let mut text = String::from("V1\nUPGRADE\n");
+        for i in 1..40u32 {
+            text.push_str(&format!("{i}\t{}\t1\t77\tnone\t0\t100:1\n", i + 1));
+        }
+        let book = jobdata::parse(&text).unwrap();
+        let catalog = vec![fact(1, "Helm", "Helm", HEAD, WAR, 40)];
+        let held = vec![stack(1, 0, None)];
+        let item = no_names;
+        let zone = zone_named;
+        let npc = npc_blank;
+        let ids = index_facts(&catalog);
+        let page = build(&Query {
+            job: 1,
+            job_level: 75,
+            job_name: "WAR",
+            catalog: &catalog,
+            by_id: &ids,
+            held: &held,
+            book: Some(&book),
+            names: Names { item: &item, zone: &zone, npc: &npc },
+        });
+        let head = &page.rows[4];
+        assert_eq!(head.card.steps.len(), PATH_CAP);
+        let bead = head.card.shopping.iter().find(|s| s.name == "Bead").unwrap();
+        assert_eq!(bead.need, PATH_CAP as u32, "steps past the cap are not in the shopping list");
+    }
+
+    #[test]
+    fn a_partial_read_is_not_stored_and_another_install_misses() {
+        assert!(!store_catalog(false, 12), "a short file is not a finished list");
+        assert!(!store_catalog(true, 0), "an empty list is tried again");
+        assert!(store_catalog(true, 12));
+        let english = CatalogKey { lang: 1, files: 0x111 };
+        let other_folder = CatalogKey { lang: 1, files: 0x222 };
+        let japanese = CatalogKey { lang: 0, files: 0x111 };
+        let list = Arc::new(EquipList { facts: vec![fact(1, "Helm", "Helm", HEAD, WAR, 40)], by_id: HashMap::new() });
+        let held = Some((english, Arc::clone(&list)));
+        assert!(cached_list(&held, english).is_some());
+        assert!(cached_list(&held, other_folder).is_none(), "another folder does not reuse the list");
+        assert!(cached_list(&held, japanese).is_none(), "another language does not reuse the list");
+    }
+
+    #[test]
+    fn a_narrow_compact_row_stays_inside_the_width() {
+        let wide = compact_widths(400.0);
+        assert!(wide[0] >= 28.0 && wide[2] >= 24.0 && wide[1] >= 20.0);
+        assert!((wide.iter().sum::<f32>() - 400.0).abs() < 1.0 || wide.iter().sum::<f32>() <= 400.0);
+        let narrow = compact_widths(40.0);
+        let sum = narrow.iter().sum::<f32>();
+        assert!(sum <= 40.0 + 0.01, "28 + 24 + 20 does not overflow a 40-wide row, sum {sum}");
+        assert!(narrow.iter().all(|w| *w > 0.0));
     }
 }
