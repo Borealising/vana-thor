@@ -838,6 +838,8 @@ fn state_hash(
             // unix second only on this tab, the same way the crossbar's countdown does.
             // The loadout queue is mixed here only, so another tab does not repaint on each step.
             let h = mix(h, super::thor_pets::wake_hash(true, &super::thor_pets::wake_of(w)));
+            // A job-data.txt added or replaced while the tab is open has to repaint the totals.
+            let h = mix(h, super::jobdata::stamp());
             mix(h, model.pup_bits())
         }
         super::thor_logic::TIME_TAB => {

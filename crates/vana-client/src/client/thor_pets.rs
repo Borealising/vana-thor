@@ -222,6 +222,8 @@ pub struct Facts {
     pub ready: Option<Ready>,
     pub auto: Option<Auto>,
     pub food: Vec<Food>,
+    /// Attachment modifier totals from `job-data.txt`. Empty when that file is absent.
+    pub totals: Vec<String>,
 }
 
 /// What a Pets row does. `None` is the existing pet command (or a line that only displays).
@@ -414,6 +416,9 @@ pub fn page_from(f: &Facts) -> Page {
         let head = if auto.head.is_empty() { "head" } else { auto.head.as_str() };
         let frame = if auto.frame.is_empty() { "frame" } else { auto.frame.as_str() };
         job.push(quiet(format!("{head}, {frame}, {} attachments", auto.attachments)));
+        for line in &f.totals {
+            job.push(quiet(line.clone()));
+        }
         for e in 0..8usize {
             let parts: Vec<&str> =
                 auto.parts.iter().filter(|p| p.element as usize == e).map(|p| p.desc.as_str()).collect();
@@ -612,10 +617,12 @@ pub fn facts_of(w: &World) -> Facts {
         let mut frame = String::new();
         let mut attachments = 0usize;
         let mut parts = Vec::new();
+        let mut fitted = Vec::new();
         for i in 0..14 {
             let Some(id) = super::pupset::slot_item(i, super::pupset::slot(w, side, i)) else { continue };
             if i >= 2 {
                 attachments += 1;
+                fitted.push(id as u32);
             }
             let name = super::pupset::item_name(w, id);
             if i == 0 {
@@ -644,6 +651,18 @@ pub fn facts_of(w: &World) -> Facts {
             cap,
             parts,
         });
+        // The file is optional. With it, one block sums the equipped attachments. Without it the page is unchanged.
+        let overdrive = f.statuses.iter().any(|s| s.name == "Overdrive");
+        if let Some(book) = super::jobdata::book() {
+            f.totals = super::jobdata::attachment_totals(
+                book.as_ref(),
+                &fitted,
+                &f.maneuvers,
+                overdrive,
+                v.hp.1 as i32,
+                v.mp.1 as i32,
+            );
+        }
     }
     f
 }
@@ -2003,6 +2022,37 @@ mod tests {
         assert!(page.job.iter().any(|l| l.text.contains("Harlequin Head")));
         assert!(page.job.iter().any(|l| l.text.starts_with("STR 61 +5")));
         assert!(page.job.iter().any(|l| l.text.starts_with("CHR 1 -2")));
+        assert!(page.job.iter().all(|l| l.text != "Totals"), "no file, no totals block");
+    }
+
+    #[test]
+    fn attachment_totals_sit_above_the_descriptions() {
+        let mut facts = Facts {
+            auto: Some(Auto {
+                name: String::new(),
+                hp: (1, 1),
+                mp: (1, 1),
+                skills: [(0, 0); 3],
+                stats: [(0, 0); 7],
+                head: "Head".into(),
+                frame: "Frame".into(),
+                attachments: 1,
+                used: [0; 8],
+                cap: [0; 8],
+                parts: vec![Part { element: 0, desc: "Adds fire".into() }],
+            }),
+            totals: vec!["Totals".into(), "ATTP +9".into()],
+            ..Facts::default()
+        };
+        let page = page_from(&facts);
+        let head = page.job.iter().position(|l| l.text.contains("Head")).unwrap();
+        assert_eq!(page.job[head + 1].text, "Totals");
+        assert_eq!(page.job[head + 2].text, "ATTP +9");
+        assert!(page.job.iter().any(|l| l.text == "Adds fire"));
+        facts.totals.clear();
+        let bare = page_from(&facts);
+        assert!(bare.job.iter().all(|l| l.text != "Totals"));
+        assert!(bare.job.iter().any(|l| l.text == "Adds fire"));
     }
 
     #[test]
