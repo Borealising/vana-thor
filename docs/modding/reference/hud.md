@@ -27,7 +27,7 @@ end)
 | [`hud.bubble(id, spec)`](#hudbubble) | Creates or replaces a speech bubble with a tail pointing at a place. |
 | [`hud.bar(id, spec)`](#hudbar) | Creates or replaces a bar filled from 0 to 1. |
 | [`hud.map(id, spec)`](#hudmap) | Creates or replaces a window onto the zone's map. |
-| [`hud.image(id, spec)`](#hudimage) | Creates or replaces a PNG image from the mod's folder. |
+| [`hud.image(id, spec)`](#hudimage) | Creates or replaces an image: a PNG from the mod's folder, or a sprite of the game's own art. |
 | [`hud.portrait(id, spec)`](#hudportrait) | Creates or replaces a live portrait of an actor's face. |
 | [`hud.icon(id, spec)`](#hudicon) | Creates or replaces an item's, a status effect's, a spell's or an ability's icon. |
 | [`hud.set(id, fields)`](#hudset) | Changes some fields of an element. |
@@ -38,6 +38,7 @@ end)
 | [`hud.opacity(window, opacity)`](#hudopacity) | Sets the opacity of one of your HUD windows. |
 | [`hud.screen()`](#hudscreen) | The game window's size in pixels, and the UI's scale. |
 | [`hud.bounds(id)`](#hudbounds) | Where an element was drawn last frame. |
+| [`hud.sprite_info(game, index)`](#hudsprite_info) | A game sprite's size, and where it sits from the point the game draws it from. |
 
 ## Places, sizes and layers
 
@@ -360,8 +361,22 @@ end)
 hud.image(id, spec)
 ```
 
-Creates or replaces an image from a PNG file in your mod's folder. The file is read when you call this, so a missing
-or broken file is an error at once.
+Creates or replaces an image from a PNG file in your mod's folder (`path`), or from a sprite of the game's own menu
+art (`game` and `index`). Either is read when you call this, so a missing or broken file, or a sprite the game does
+not have, is an error at once.
+
+A game sprite is read from the player's own game files as the client has them loaded (the in-game menus' sprite
+libraries), so a mod can draw the game's art without carrying a copy of it. It is drawn piece by piece as the game
+draws it, in both interfaces: turned pieces, added and subtracted pieces, and the window style's pieces (library
+`"menu    win00"`) in the style the windows use now. `colour` and [`hud.opacity`](#hudopacity) fade every piece
+evenly. One difference remains: the modern interface cannot subtract colours, so a subtracted piece darkens what is
+under it there instead (close over light backgrounds, lighter over dark ones).
+
+A game sprite can only be set in the mod phase: while the mod loads, in an event handler, a command handler, a
+bind's function or a coroutine, with a character in the world. Code the client runs inline has no UI data to read it
+from (a chat, battle or typed-line filter, a packet hook, an input filter, a `when_done` callback), nor does a
+handler in the lobby, and `game` raises there, as `res.status_info` and `game.map` do. From such a place, note what to show and make the image in the next `frame` event, or make it
+up front and switch `visible`. A `path` works anywhere.
 
 **Parameters**
 
@@ -375,15 +390,22 @@ or broken file is an error at once.
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `x`, `y`, `visible`, `layer` | | | As for [every element](#places-sizes-and-layers). |
-| `path` | `string` | (required) | The PNG's path inside the mod's folder, with `/` between folders, e.g. `"img/frame.png"`. It cannot leave the folder: no `..`, no leading `/`, no `:`. |
-| `w` | `number` | the image's width | Its drawn width in window pixels. |
-| `h` | `number` | the image's height | Its drawn height in window pixels. |
+| `path` | `string` | (this or `game`) | The PNG's path inside the mod's folder, with `/` between folders, e.g. `"img/frame.png"`. It cannot leave the folder: no `..`, no leading `/`, no `:`. |
+| `game` | `string` | (this or `path`) | A sprite library of the game's menus by its name, the spaces inside it included, e.g. `"menu    keytops3"`. Trailing spaces (the game's files pad a name to 16 characters, `"menu    frames  "`) and letter case make no difference. Needs `index`. |
+| `index` | `integer` | (required with `game`) | The sprite's number in the library, from 0. |
+| `w` | `number` | the image's width | Its drawn width in window pixels. A game sprite left without one takes its width in the current window style. To scale a game sprite and keep its shape, take its size from [`hud.sprite_info`](#hudsprite_info). |
+| `h` | `number` | the image's height | Its drawn height in window pixels, as `w`. |
 | `colour` | `{r, g, b, a}` | white | A tint the image's colours are multiplied by; `a` fades it. |
 
 **Returns** nothing.
 
 **Errors**
-- No `path`: a conversion error.
+- Neither `path` nor `game`: `an image needs path (a PNG) or game and index (a game sprite)`.
+- Both: `an image takes path or game, not both`.
+- `game` without `index`: `game needs index: the sprite's number in the library`.
+- `index` without `game`: `index needs game: the sprite library the number is in`.
+- A library or sprite the game's menus do not have: `no game sprite N in "..."`.
+- `game` outside the mod phase (a filter, a packet hook, an input filter, a `when_done` callback, the lobby): `the game's UI data is not available here (only in the mod phase)`.
 - A path that would leave the mod's folder: `"...": outside the mod's folder`.
 - A file that cannot be read: the path and the system's reason.
 - A file that is not a PNG: the path, the reason and `(a PNG)`.
@@ -393,9 +415,11 @@ or broken file is an error at once.
 
 ```lua
 hud.image("logo", {x = -74, y = -74, path = "img/logo.png", w = 64, h = 64, colour = {255, 255, 255, 200}})
+-- The game's own map marker for a home point.
+hud.image("home", {x = 40, y = 40, game = "menu    keytops3", index = 516})
 ```
 
-`hud.set(id, {path = "img/other.png"})` swaps the picture; it takes the new file's size unless the same call gives `w` and `h`. A file changed on disk shows the next time it is loaded (`hud.image` or a `path` in `hud.set`).
+`hud.set(id, {path = "img/other.png"})` swaps the picture; it takes the new file's size unless the same call gives `w` and `h`. A file changed on disk shows the next time it is loaded (`hud.image` or a `path` in `hud.set`). `hud.set(id, {game = "...", index = N})` swaps to a game sprite the same way, in the mod phase only, as `hud.image`. Give both each time: `index` alone raises, even for another sprite of the library the image already shows.
 
 ## `hud.portrait`
 
@@ -515,8 +539,9 @@ cannot change: create it again for that. A field left out keeps its value, so to
 **Returns** nothing.
 
 **Errors** No element with that id: `no HUD element "..."`. Fields of the wrong kind raise the same errors as the
-create call. A `path` on an element that is not an image: `path is an image's field`; a `path` that cannot be loaded
-raises the errors of [`hud.image`](#hudimage).
+create call. A `path` or `game` on an element that is not an image: `path and game are an image's fields`; one that cannot be
+loaded raises the errors of [`hud.image`](#hudimage). `index` without `game` (on any element):
+`index needs game: the sprite library the number is in`.
 
 **Example**
 
@@ -757,4 +782,44 @@ commands.register("measure", function()
   local b = hud.bounds("title")
   if b then hud.rect("underline", {x = b.x, y = b.y + b.h, w = b.w, h = 2, colour = {255, 255, 255}}) end
 end)
+```
+
+## `hud.sprite_info`
+
+```lua
+hud.sprite_info(game, index) -> table?
+```
+
+A game sprite's size, and where its top-left sits from its origin: the point the game draws the sprite from. Use it
+to scale a sprite and keep its shape, and to draw it as the game would with its origin on a given point. Many sprites
+are not centred on their origin: the home point crystal (`"menu    keytops3"` 516) reaches 2 pixels above its origin
+and 14 below it.
+
+The sprite is the one [`hud.image`](#hudimage) draws for the same `game` and `index`, so the sizes match. Like
+`hud.image`'s `game`, it can only be read in the mod phase, and it raises elsewhere.
+
+**Parameters**
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `game` | `string` | yes | A sprite library of the game's menus by its name, as `hud.image` takes it. |
+| `index` | `integer` | yes | The sprite's number in the library, from 0. |
+
+**Returns** `table` or `nil`: `w` and `h`, the sprite's size in its own pixels (for `"menu    win00"`, in the window
+style the windows use now), and `x` and `y`, its top-left from its origin in the same pixels (negative: above or left
+of the origin). `nil` when the library has no such sprite (a negative `index` included).
+
+**Errors**
+- Outside the mod phase: `the game's UI data is not available here (only in the mod phase)`.
+
+**Example**
+
+```lua
+-- The map's up arrow (8 x 14) at 1.5 times the game's size, drawn as the game draws it with its origin at (100, 80).
+local s = hud.sprite_info("menu    keytops3", 525)
+local k = 1.5
+hud.image("up", {
+  game = "menu    keytops3", index = 525,
+  x = 100 + s.x * k, y = 80 + s.y * k, w = s.w * k, h = s.h * k,
+})
 ```
