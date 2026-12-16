@@ -1,8 +1,9 @@
 //! macOS (not retail): finds the pads gilrs lists but cannot read, so gamepad.rs can read them through the
-//! GameController framework (gamepad_gc.rs) and leave every other pad with gilrs. gilrs reads a pad's HID elements. A DualSense on Bluetooth, once something has asked for its
-//! extended mode (macOS's own controller support does), stops sending the report that holds its sticks and buttons
-//! (0x01) and sends report 0x31 only, whose one element is a vendor-defined blob: gilrs has the pad and never an
-//! input from it. (Seen with a DualSense Edge on macOS 27: 131 reports a second, all 0x31.)
+//! GameController framework (gamepad_gc.rs) and leave every other pad with gilrs. gilrs reads a pad's HID elements.
+//! A DualSense on Bluetooth, once something has asked for its extended mode (macOS's own controller support is the
+//! likely asker; not traced), stops sending the report that holds its sticks and buttons (0x01) and sends report
+//! 0x31 only, whose one element is a vendor-defined blob: gilrs has the pad and never an input from it. (Seen with a
+//! DualSense Edge on macOS 27: 131 reports a second, all 0x31.)
 //!
 //! A second IOHIDManager on a thread of its own listens to the same game controllers gilrs matches, without seizing
 //! them, and counts each one's input reports by kind: a report whose id has an input element on a standard usage page
@@ -108,7 +109,8 @@ pub fn watch() {
     });
 }
 
-/// A pad with these USB ids sends only reports gilrs cannot read.
+/// A pad with these USB ids sends only reports gilrs cannot read. Keyed by the ids alone (gilrs-core 0.6's macOS pad
+/// shows its ids and a UUID made from them and the version, not its HID device or location), so a second pad of the same model counts as mute while one of them is.
 pub fn mute(vendor: u16, product: u16) -> bool {
     let devices = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
     devices.as_ref().is_some_and(|d| d.values().any(|d| d.ids == (vendor, product) && d.count.mute))

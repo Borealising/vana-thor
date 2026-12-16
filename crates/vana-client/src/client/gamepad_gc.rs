@@ -246,9 +246,10 @@ impl Haptics {
     }
 }
 
-/// Both motors of the pad that plays at `level` (XInputSetState's scale, 0 off). A controller without haptics is
-/// logged once and left alone; an engine that fails later (the system stops one when its controller goes) is made
-/// again at the next level.
+/// Both motors at `level` (XInputSetState's scale, 0 off), on the framework's pad that plays (`controllers`: the
+/// one last used). With two pads connected that can be another than gilrs's chosen one (padguid): a GCController
+/// shows no USB ids, so the two lists cannot be paired. A controller without haptics is logged once and left alone;
+/// an engine that fails later (the system stops one when its controller goes) is made again at the next level.
 pub fn rumble(level: u16) {
     HAPTICS.with_borrow_mut(|h| {
         if level == h.as_ref().map_or(0, |h| h.level) {
