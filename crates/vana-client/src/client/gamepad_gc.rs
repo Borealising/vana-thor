@@ -56,7 +56,7 @@ const RETRY: Duration = Duration::from_secs(10);
 /// the player plays at (0: stopped).
 struct Haptics {
     controller: Obj,
-    /// Held for the player: the engine stops when it is released.
+    /// Held while its player is in use.
     _engine: Obj,
     player: Obj,
     level: u16,
@@ -224,6 +224,21 @@ fn open(controller: &AnyObject) -> Result<(Obj, Obj), String> {
         let pattern = pattern.ok_or_else(|| error(err))?;
         let player: Option<Obj> = msg_send![&*engine, createPlayerWithPattern: &*pattern, error: &mut err];
         Ok((engine, player.ok_or_else(|| error(err))?))
+    }
+}
+
+/// The event lasts until its player is stopped, so a Haptics let go (another pad plays now, or a call failed after
+/// the player started) stops it first: else that pad could go on buzzing with nothing left to stop it.
+impl Drop for Haptics {
+    fn drop(&mut self) {
+        // Always, as `level` is not yet set when a call fails after the start. A stopped player's error is logged.
+        let mut err: *mut AnyObject = std::ptr::null_mut();
+        // SAFETY: CHHapticPatternPlayer's stopAtTime:error:, as `set` calls it; a failure (the controller gone) is
+        // only logged.
+        let ok: bool = unsafe { msg_send![&*self.player, stopAtTime: 0.0f64, error: &mut err] };
+        if !ok {
+            log::debug!("gamepad (GameController) rumble stop: {}", error(err));
+        }
     }
 }
 
