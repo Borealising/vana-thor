@@ -199,6 +199,8 @@ pub struct Row {
 pub struct Page {
     pub job_label: String,
     pub rows: Vec<Row>,
+    /// False when the armour and weapon files were not read. That page's key is not kept.
+    pub list_ready: bool,
 }
 
 /// Names the page may print. An empty string means the client's lists have no name for that id.
@@ -258,13 +260,23 @@ fn npc_short(place: &str) -> &str {
     place.split(',').next().unwrap_or(place).trim()
 }
 
-fn currency_material(names: &Names, held: &[Stack], currency: &str, amount: u32) -> Option<Material> {
+fn left_of(held: &[Stack], id: u32, spent: &HashMap<u32, u32>) -> u32 {
+    have_of(held, id).saturating_sub(spent.get(&id).copied().unwrap_or(0))
+}
+
+fn currency_material(
+    names: &Names,
+    held: &[Stack],
+    currency: &str,
+    amount: u32,
+    spent: &HashMap<u32, u32>,
+) -> Option<Material> {
     if currency.is_empty() || currency == "none" || amount == 0 {
         return None;
     }
     if let Some(rest) = currency.strip_prefix("item:") {
         let Ok(id) = rest.parse::<u32>() else { return None };
-        let have = have_of(held, id);
+        let have = left_of(held, id, spent);
         return Some(Material {
             name: item_name(names, id),
             need: amount,
@@ -276,19 +288,37 @@ fn currency_material(names: &Names, held: &[Stack], currency: &str, amount: u32)
     Some(Material { name: currency.replace('_', " "), need: amount, have: 0, complete: false, counted: false })
 }
 
-fn trade_materials(names: &Names, held: &[Stack], up: &Upgrade) -> Vec<Material> {
+fn trade_materials(names: &Names, held: &[Stack], up: &Upgrade, spent: &HashMap<u32, u32>) -> Vec<Material> {
     let mut out = Vec::new();
     for &(id, need) in &up.items {
         if need == 0 {
             continue;
         }
-        let have = have_of(held, id);
+        let have = left_of(held, id, spent);
         out.push(Material { name: item_name(names, id), need, have, complete: have >= need, counted: true });
     }
-    if let Some(c) = currency_material(names, held, &up.currency, up.amount) {
+    if let Some(c) = currency_material(names, held, &up.currency, up.amount, spent) {
         out.push(c);
     }
     out
+}
+
+/// This step's items are gone for the steps after it. Lines on the same step share one remainder.
+fn note_spent(spent: &mut HashMap<u32, u32>, up: &Upgrade) {
+    for &(id, need) in &up.items {
+        if need == 0 {
+            continue;
+        }
+        let slot = spent.entry(id).or_insert(0);
+        *slot = slot.saturating_add(need);
+    }
+    if let Some(rest) = up.currency.strip_prefix("item:")
+        && let Ok(id) = rest.parse::<u32>()
+        && up.amount > 0
+    {
+        let slot = spent.entry(id).or_insert(0);
+        *slot = slot.saturating_add(up.amount);
+    }
 }
 
 fn fact_named<'a>(catalog: &'a [Fact], id: u32, names: &Names) -> String {
@@ -367,10 +397,12 @@ fn next_mark(place: &str, item_n: usize, currency: Option<&str>) -> String {
 fn walk_path(start: u32, book: &Book, catalog: &[Fact], held: &[Stack], names: &Names) -> (Vec<Step>, Vec<ShopLine>) {
     let mut steps = Vec::new();
     let mut seen = HashSet::new();
+    let mut spent: HashMap<u32, u32> = HashMap::new();
     let mut cur = start;
     while steps.len() < PATH_CAP && seen.insert(cur) {
         let Some(up) = book.upgrade_from(cur).first() else { break };
-        let materials = trade_materials(names, held, up);
+        let materials = trade_materials(names, held, up, &spent);
+        note_spent(&mut spent, up);
         steps.push(Step {
             from_name: fact_named(catalog, cur, names),
             to_name: fact_named(catalog, up.to, names),
@@ -578,7 +610,7 @@ pub fn build(q: &Query) -> Page {
         let lines = card_lines(&card);
         rows.push(Row { slot, slot_name, name, bag, mark, short_mark, tone, card, lines });
     }
-    Page { job_label, rows }
+    Page { job_label, rows, list_ready: true }
 }
 
 /// The two chips and the label on the Gear name row. The grid under them is unchanged.
@@ -656,6 +688,8 @@ pub struct Wake {
     pub slots: u64,
     pub job: u16,
     pub data: u64,
+    /// 0 until item names are loaded. The list is rebuilt when they arrive.
+    pub names: u64,
 }
 
 pub fn wake_hash(open: bool, w: &Wake) -> u64 {
@@ -666,12 +700,39 @@ pub fn wake_hash(open: bool, w: &Wake) -> u64 {
     let mut h = 0x7570_6772u64;
     h = mix(h, w.slots);
     h = mix(h, w.job as u64);
-    mix(h, w.data)
+    h = mix(h, w.data);
+    mix(h, w.names)
 }
 
 pub fn wake_of(w: &World) -> Wake {
     let (job, level) = w.stats.as_ref().map(|s| (s.main.0, s.main.1)).unwrap_or((0, 0));
-    Wake { slots: w.inv.slots_gen, job: (job as u16) << 8 | level as u16, data: jobdata::stamp() }
+    Wake {
+        slots: w.inv.slots_gen,
+        job: (job as u16) << 8 | level as u16,
+        data: jobdata::stamp(),
+        names: u64::from(w.names.is_some()),
+    }
+}
+
+/// The key a paint may keep. An empty equipment list keeps nothing, so the next paint reads again.
+pub fn kept_key(wake_key: u64, list_ready: bool) -> u64 {
+    if list_ready { wake_key } else { 0 }
+}
+
+/// Rebuild when the stamp moved, or the cached page was built before the equipment list was read.
+pub fn needs_rebuild(cached_ready: Option<bool>, stored_key: u64, wake_key: u64) -> bool {
+    cached_ready != Some(true) || stored_key != wake_key
+}
+
+/// Width of one path-card line. A line in the close square's band ends before that square.
+pub fn line_room(clip_x: f32, clip_w: f32, close: [f32; 4], y: f32, step: f32) -> f32 {
+    let full = clip_w.max(1.0);
+    let overlaps = y < close[1] + close[3] && y + step > close[1];
+    if !overlaps {
+        return full;
+    }
+    let room = close[0] - 4.0 - clip_x;
+    if room < 1.0 { full } else { room.min(full).max(1.0) }
 }
 
 fn fact_of(it: &crate::dat::items::Item) -> Fact {
@@ -712,12 +773,13 @@ fn equip_catalog(items: &crate::dat::items::Items) -> Arc<Vec<Fact>> {
     }
 }
 
-/// The page for this character. The caller keeps it until the bags, the job, or the file change.
+/// The page for this character. The caller keeps it until the bags, the job, the names, or the file change.
 pub fn open_page(w: &World) -> Page {
     let (job, level) = w.stats.as_ref().map(|s| (s.main.0, s.main.1)).unwrap_or((0, 0));
     let job_name = super::items::JOBS.get(job as usize).copied().unwrap_or("");
     let book = jobdata::book();
     let base = w.names.as_ref().map(|n| equip_catalog(&n.items)).unwrap_or_else(|| Arc::new(Vec::new()));
+    let list_ready = !base.is_empty();
     let worn_of: HashMap<(u8, u8), u8> =
         w.inv.equip.iter().enumerate().filter_map(|(slot, cell)| cell.map(|key| (key, slot as u8))).collect();
     let mut held = Vec::new();
@@ -775,7 +837,10 @@ pub fn open_page(w: &World) -> Page {
             .unwrap_or_default()
     };
     let names = Names { item: &item_name, zone: &zone_name, npc: &npc_name };
-    build(&Query { job, job_level: level, job_name, catalog: &catalog, held: &held, book: book.as_deref(), names })
+    let mut page =
+        build(&Query { job, job_level: level, job_name, catalog: &catalog, held: &held, book: book.as_deref(), names });
+    page.list_ready = list_ready;
+    page
 }
 
 #[cfg(test)]
@@ -1002,6 +1067,14 @@ mod tests {
         );
         let bead = head.card.shopping.iter().find(|s| s.name == "Bead").unwrap();
         assert_eq!((bead.need, bead.have), (5, 4), "the two steps' beads are one line");
+        let second_bead = head.card.steps[1].materials.iter().find(|m| m.name == "Bead").unwrap();
+        assert_eq!(
+            (second_bead.have, second_bead.need, second_bead.complete),
+            (2, 3, false),
+            "the second step is coloured from what is left after the first"
+        );
+        let second_line = head.lines.iter().find(|l| l.text.starts_with("Bead  2/3")).unwrap();
+        assert!(!second_line.complete, "the card line uses that colour");
         assert!(head.card.shopping.iter().any(|s| s.name == "Ore" && s.need == 1));
         assert!(head.card.shopping.iter().any(|s| s.name == "Silk" && s.need == 1));
         assert!(head.card.shopping.iter().all(|s| s.have < s.need));
@@ -1042,7 +1115,7 @@ mod tests {
 
     #[test]
     fn an_idle_stamp_holds_and_the_three_panels_clear_the_target_strip() {
-        let wake = Wake { slots: 4, job: (1 << 8) | 75, data: 9 };
+        let wake = Wake { slots: 4, job: (1 << 8) | 75, data: 9, names: 0 };
         assert_eq!(wake_hash(true, &wake), wake_hash(true, &wake));
         assert_eq!(wake_hash(false, &wake), 0, "the equipped chip does not take the upgrade stamp");
         let mut moved = wake;
@@ -1085,5 +1158,45 @@ mod tests {
             assert!(chips[0][1] + chips[0][3] <= area[1] + 0.6, "chips sit on the name row {px:?}");
             assert!((chips[0][1] - chips[1][1]).abs() < 0.1, "the two chips share a row");
         }
+    }
+
+    #[test]
+    fn names_arriving_changes_the_stamp_and_an_empty_list_is_not_kept() {
+        let wake = Wake { slots: 4, job: (1 << 8) | 75, data: 9, names: 0 };
+        let key = wake_hash(true, &wake);
+        let ready = Wake { names: 1, ..wake };
+        assert_ne!(key, wake_hash(true, &ready), "item names arriving rebuilds the list");
+        assert_ne!(key, 0, "an open stamp is not the empty-list sentinel");
+        assert_eq!(kept_key(key, true), key);
+        assert_eq!(kept_key(key, false), 0, "an empty equipment list does not keep the stamp");
+        assert!(needs_rebuild(Some(false), key, key), "a page built before the files arrived is rebuilt");
+        assert!(needs_rebuild(None, 0, key));
+        assert!(!needs_rebuild(Some(true), key, key));
+        assert!(needs_rebuild(Some(true), key, wake_hash(true, &ready)));
+    }
+
+    #[test]
+    fn the_path_card_starts_under_the_close_and_a_line_in_that_band_stops_short() {
+        let px = [1240u32, 1080];
+        let screen = super::super::thor_logic::screen_for(px, 2.5, super::super::thor_logic::Shown::all());
+        let bar = super::super::thor_logic::nav_geom(&screen, &super::super::thor_logic::DEFAULT_NAV_PINS, 5, false, 1);
+        let page = super::super::thor_logic::page_for(&screen, 1, bar.occlude);
+        let help = super::super::thor_logic::help_page(&page, bar.occlude);
+        let step = super::super::thor_blue::card_step(help.target);
+        let rows = super::super::thor_blue::plate_rows(4, step).saturating_add(1);
+        let plate = super::super::thor_bestiary::card_plate(help.body, help.target, rows);
+        let close = super::super::thor_bestiary::close_at(plate, help.target);
+        let body = super::super::thor_blue::card_text_top(plate, close);
+        assert!(
+            body + 0.01 >= close[1] + close[3],
+            "the first line starts under the close square, body {body} close {close:?}"
+        );
+        let clip_x = plate[0] + 8.0;
+        let clip_w = (plate[2] - 16.0).max(1.0);
+        let under = line_room(clip_x, clip_w, close, plate[1] + 8.0, step);
+        assert!(under < clip_w, "a line in the close band is shorter than the row");
+        assert!(clip_x + under <= close[0] + 0.01, "that line ends before the square");
+        let clear = line_room(clip_x, clip_w, close, body, step);
+        assert!((clear - clip_w).abs() < 0.01, "a line under the square keeps the full width");
     }
 }

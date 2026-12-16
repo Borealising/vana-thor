@@ -7533,7 +7533,8 @@ impl Model {
         let keep = w.is_some();
         let page = match w {
             Some(world) => {
-                let key = super::thor_blue::page_stamp(world, self.blue_chip, self.blue_family, layout.size, gu.draws_ttf());
+                let key =
+                    super::thor_blue::page_stamp(world, self.blue_chip, self.blue_family, layout.size, gu.draws_ttf());
                 if self.blue_key != key || self.blue_cached.is_none() {
                     // The header is fitted with the face this skin draws. Retail is the DAT font.
                     let mut measure = |s: &str| gu.text_width(s);
@@ -11227,15 +11228,23 @@ impl Model {
         self.gear_view_tapped = true;
         self.close_upgrade();
         self.upgrade_list = 0.0;
+        // A tab change drops the item card. The chip does the same: a leftover description sits on
+        // the list, and its close is the same control as the path card's.
+        self.help = None;
+        self.gear = None;
+        self.help_page = 0;
         self.hits_stale = true;
     }
 
     fn sync_upgrades(&mut self, world: &super::World) {
         let wake = super::thor_upgrades::wake_of(world);
         let key = super::thor_upgrades::wake_hash(true, &wake);
-        if self.upgrade_key != key || self.upgrade_cached.is_none() {
-            self.upgrade_cached = Some(super::thor_upgrades::open_page(world));
-            self.upgrade_key = key;
+        let ready = self.upgrade_cached.as_ref().map(|p| p.list_ready);
+        if super::thor_upgrades::needs_rebuild(ready, self.upgrade_key, key) {
+            let page = super::thor_upgrades::open_page(world);
+            // An empty equipment list is not finished. The next paint tries the files again.
+            self.upgrade_key = super::thor_upgrades::kept_key(key, page.list_ready);
+            self.upgrade_cached = Some(page);
         }
         if let Some(slot) = self.upgrade_card
             && self.upgrade_cached.as_ref().and_then(|p| p.rows.get(slot as usize)).is_none()
@@ -11264,7 +11273,7 @@ impl Model {
         }
     }
 
-    /// One row per slot. Built when the bags, the job, or the data file change. Sends nothing.
+    /// One row per slot. Built when the bags, the job, the names, or the data file change. Sends nothing.
     fn paint_upgrades(
         &mut self,
         gu: &mut GameUi,
@@ -11343,7 +11352,8 @@ impl Model {
         let bar = self.current_nav(layout);
         let help = thor_logic::help_page(layout, bar.occlude);
         let step = super::thor_blue::card_step(help.target);
-        self.upgrade_lines = super::thor_blue::plate_rows(lines.len().max(1), step);
+        // One extra row keeps the close control's band, so the text can start under the X.
+        self.upgrade_lines = super::thor_blue::plate_rows(lines.len().max(1), step).saturating_add(1);
         let plate = super::thor_bestiary::card_plate(help.body, help.target, self.upgrade_lines);
         let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
         draw_popup_scrim(gu, lw, lh);
@@ -11351,17 +11361,20 @@ impl Model {
         self.hits.push((plate, Kind::List));
         draw_ffxi_window(gu, plate);
         let close = super::thor_bestiary::close_at(plate, help.target);
-        let inner_top = plate[1] + 8.0;
-        let inner_h = (plate[3] - 16.0).max(step);
-        self.upgrade_max = (lines.len() as f32 * step - inner_h).max(0.0);
+        let body_top = super::thor_blue::card_text_top(plate, close);
+        let clip_top = plate[1] + 8.0;
+        let clip_h = (plate[1] + plate[3] - 8.0 - clip_top).max(step);
+        let visible = (plate[1] + plate[3] - 8.0 - body_top).max(step);
+        self.upgrade_max = (lines.len() as f32 * step - visible).max(0.0);
         self.upgrade_scroll = self.upgrade_scroll.clamp(0.0, self.upgrade_max);
-        let clip = [plate[0] + 8.0, inner_top, (plate[2] - 16.0).max(1.0), inner_h];
+        let clip = [plate[0] + 8.0, clip_top, (plate[2] - 16.0).max(1.0), clip_h];
         gu.parts().0.set_clip(Some(clip));
-        let mut y = inner_top - self.upgrade_scroll;
+        let mut y = body_top - self.upgrade_scroll;
         for line in lines {
             if y + step > clip[1] && y < clip[1] + clip[3] && !line.text.is_empty() {
                 let ink = if line.complete { [0x40, 0x80, 0x40, 0x80] } else { WHITE };
-                gu.companion_text(&fit_label(gu, &line.text, clip[2]), clip[0], y, 0, ink);
+                let room = super::thor_upgrades::line_room(clip[0], clip[2], close, y, step);
+                gu.companion_text(&fit_label(gu, &line.text, room), clip[0], y, 0, ink);
             }
             y += step;
         }
@@ -19590,7 +19603,7 @@ mod tests {
         m.tab = 1;
         m.gear_view = super::super::thor_upgrades::VIEW_UPGRADES;
         assert_ne!(m.stamp(), idle, "the chip is part of the frame");
-        m.upgrade_cached = Some(Page { job_label: "WAR75".into(), rows: (0..16).map(row).collect() });
+        m.upgrade_cached = Some(Page { job_label: "WAR75".into(), rows: (0..16).map(row).collect(), list_ready: true });
         m.focus = Some(Wid::JobRow(4));
         let screen = [1240u32, 1080];
         let layout = thor_logic::screen_layout(screen, 2.5);
@@ -19625,6 +19638,21 @@ mod tests {
         assert!(matches!(m.fresh_hit(outside, screen, None), Some(Kind::Close)), "a tap beside the card closes it");
         let mid = [at[0] + at[2] * 0.5, at[1] + at[3] * 0.5];
         assert!(matches!(m.fresh_hit(mid, screen, None), Some(Kind::Close)));
+    }
+
+    #[test]
+    fn switching_to_upgrades_closes_the_item_card() {
+        let mut m = Model::new();
+        m.tab = 1;
+        m.gear = Some(4);
+        m.help = Some((100, 0, 1, true));
+        m.help_page = 2;
+        m.gear_chip_tap(super::super::thor_upgrades::VIEW_UPGRADES);
+        assert_eq!(m.gear_view, super::super::thor_upgrades::VIEW_UPGRADES);
+        assert!(m.gear.is_none(), "the equipped slot card does not stay over the list");
+        assert!(m.help.is_none(), "the description does not stay over the list");
+        assert_eq!(m.help_page, 0, "the next card does not open on the old page");
+        assert!(!m.focus_in().help, "focus is the upgrade list, not the leftover card");
     }
 
     fn the_bestiary_close_is_the_item_card_square() {
