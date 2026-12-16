@@ -637,15 +637,6 @@ impl Rumble {
     }
 }
 
-/// macOS (not retail): the framework's rumble is one endless event (gamepad_gc.rs), so the client closing in the
-/// middle of one stops it here, as `App` (and its Gamepad) is dropped when the event loop returns.
-#[cfg(target_os = "macos")]
-impl Drop for Gamepad {
-    fn drop(&mut self) {
-        super::gamepad_gc::rumble(0);
-    }
-}
-
 impl Gamepad {
     /// Reads the pads. `focused`: the window has the focus (a pad in the background does nothing, as padmode's
     /// foreground default, unless config gamepad_background). `mods` sees the buttons held (VIRTUAL's numbers), the
@@ -953,15 +944,12 @@ impl Gamepad {
             let named = g.gamepads().find(|(_, p)| !set.padguid.is_empty() && uuid_text(p.uuid()) == set.padguid);
             self.active = named.or_else(|| g.gamepads().next()).map(|p| p.0);
             // macOS (not retail): gilrs has the pad but cannot read what it sends now, so the GameController
-            // framework's plays (the last one used). With none of its own the pad reads as released: gilrs's state
-            // is the last it read before the pad went mute, and nothing would let it go.
+            // framework's plays (the last one used). With none of its own, gilrs's still stands in, as before.
             #[cfg(target_os = "macos")]
-            if self.active.and_then(|id| g.connected_gamepad(id)).is_some_and(|p| mute(&p)) {
-                return Some(super::gamepad_gc::state().unwrap_or(Pad {
-                    buttons: Vec::new(),
-                    axes: [0.0; 6],
-                    di: None,
-                }));
+            if self.active.and_then(|id| g.connected_gamepad(id)).is_some_and(|p| mute(&p))
+                && let Some(p) = super::gamepad_gc::state()
+            {
+                return Some(p);
             }
             if let Some(p) = self.active.and_then(|id| g.connected_gamepad(id)).map(|p| gilrs_pad(&p)) {
                 #[cfg(windows)]

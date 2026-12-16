@@ -34,11 +34,13 @@ Nothing here is retail's: retail has no macOS client. It is about the device lay
   the review of 2026-12-16 a failed start after a stop refused the controller for the session.) Not seen in game:
   the DualSense's engine has not failed.
 - The event lasts until its player is stopped, so a player let go (another pad plays now, or a call failed after
-  its start) is stopped first, and the client closing stops the rumble when its pad state is dropped (on macOS the
-  event loop returns). Not covered: a crash in the middle of a rumble (whether the system stops the event when the
-  process ends was not checked). Not seen in game: none of these cases has been met.
-- A mute pad when the framework lists no pad with the extended profile reads as released (before, and before this
-  change on every mute pad, gilrs's last state stayed held with nothing to let it go). Not seen in game.
+  its start) is stopped first, and the client closing mid-rumble stops it in `App::exiting`, which winit calls
+  both when the window closes and on AppKit's terminate (Cmd+Q, the Dock's Quit, logout; the process then exits
+  without dropping `App`). Not covered: a crash in the middle of a rumble (whether the system stops the event when
+  the process ends was not checked). Not seen in game: none of these cases has been met.
+- A mute pad when the framework lists no pad with the extended profile still reads gilrs's state, as before: the
+  last input gilrs read stays held. Releasing it there would also let go of a held stick on a pad that sends its
+  standard report only on a change while it streams a vendor report (review, 2026-12-16).
 - Not covered: two pads at once. The rumble goes to the framework's pad that plays (the one last used), which can
   be another than gilrs's chosen one (padguid); a GCController shows no USB ids to pair the two by. The mute test
   is keyed by USB ids, so a second pad of the same model counts as mute while one of them is. Not checked: whether
