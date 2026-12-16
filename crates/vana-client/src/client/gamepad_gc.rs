@@ -102,8 +102,8 @@ struct Haptics {
     pattern: Obj,
     player: Option<Obj>,
     level: u16,
-    /// A level above 0 has been asked of this engine (applied or still waiting for the start): a system stop of it
-    /// is a loss, not the idle engine's pause.
+    /// A level above 0 is held on this engine or waiting for its start (asked since the last level 0): a system
+    /// stop of it is a loss, not the idle engine's pause.
     wanted: bool,
 }
 
@@ -373,6 +373,12 @@ pub fn rumble(level: u16) {
     HAPTICS.with_borrow_mut(|h| {
         let now = Instant::now();
         settle(h, now);
+        if level == 0
+            && let Some(s) = h.as_mut()
+        {
+            // Nothing is held or waiting from here: a system stop of this engine is the idle one's again.
+            s.wanted = false;
+        }
         if level == 0 && h.as_ref().is_none_or(|h| h.level == 0) {
             return;
         }
