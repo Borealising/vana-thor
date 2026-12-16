@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// One mob that can teach a blue spell. Family and pool are ids from the checkout.
+/// `name` is the monster as the server spells it. Matching uses [`kind_key`], not `pool`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Teacher {
     pub spell: u32,
@@ -22,6 +23,12 @@ pub struct Teacher {
     pub zone: u16,
     pub lo: u16,
     pub hi: u16,
+    pub name: String,
+}
+
+/// Zone-list key the Blue tab shares with a DAT name: lower case, underscores as spaces.
+pub fn kind_key(name: &str) -> String {
+    name.trim().chars().map(|c| if c == '_' { ' ' } else { c }).collect::<String>().to_ascii_lowercase()
 }
 
 /// The numbers the server's "can learn" check uses. Spell level stays in the DAT; this is the cap column.
@@ -30,17 +37,23 @@ pub struct LearnRule {
     pub window: i32,
     pub rank: u16,
     caps: [i32; 100],
+    /// Which levels the file actually listed. A hole is unknown, not a cap of 0.
+    have: [bool; 100],
 }
 
 impl LearnRule {
-    /// Skill cap for a blue spell of this level. Level 0 and anything past 99 use the ends of the table.
-    pub fn cap_at(&self, level: u16) -> i32 {
-        self.caps[(level as usize).min(99)]
+    /// Skill cap for a blue spell of this level. None when that level has no CAP row.
+    /// Level 0 and anything past 99 use the ends of the table when those rows exist.
+    pub fn cap_at(&self, level: u16) -> Option<i32> {
+        let i = (level as usize).min(99);
+        self.have[i].then_some(self.caps[i])
     }
 
-    /// True when the player's blue magic skill meets the server's window under the cap.
-    pub fn can_learn(&self, level: u16, skill: i32) -> bool {
-        skill >= self.cap_at(level) - self.window
+    /// Whether the player's blue magic skill meets the server's window under the cap.
+    /// None when the cap row is missing or the subtraction does not fit in `i32`.
+    pub fn can_learn(&self, level: u16, skill: i32) -> Option<bool> {
+        let need = self.cap_at(level)?.checked_sub(self.window)?;
+        Some(skill >= need)
     }
 }
 
@@ -97,6 +110,8 @@ pub struct Upgrade {
 #[derive(Clone, Debug, Default)]
 pub struct Book {
     teachers: HashMap<u32, Vec<Teacher>>,
+    /// `(zone, kind key)` built once when the file is parsed.
+    by_kind: HashMap<(u16, String), Vec<Teacher>>,
     rule: Option<LearnRule>,
     fish: HashMap<u32, Vec<Catch>>,
     attach: HashMap<u32, Vec<Attach>>,
@@ -107,6 +122,15 @@ pub struct Book {
 impl Book {
     pub fn blue_teachers(&self, spell: u32) -> &[Teacher] {
         self.teachers.get(&spell).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Teachers of this kind in this zone. The key ignores case and treats underscores as spaces.
+    pub fn blue_at(&self, zone: u16, name: &str) -> &[Teacher] {
+        let key = kind_key(name);
+        if key.is_empty() {
+            return &[];
+        }
+        self.by_kind.get(&(zone, key)).map(Vec::as_slice).unwrap_or(&[])
     }
 
     pub fn blue_learn_rule(&self) -> Option<&LearnRule> {
@@ -338,6 +362,7 @@ pub fn parse(text: &str) -> Result<Book, String> {
     let mut saw_version = false;
     let mut sec = Sec::None;
     let mut caps = [0i32; 100];
+    let mut have = [false; 100];
     let mut saw_cap = false;
     for raw in text.lines() {
         // `lines` already dropped the `\n` or `\r\n`. Do not trim: a trailing tab is an empty column.
@@ -360,7 +385,7 @@ pub fn parse(text: &str) -> Result<Book, String> {
             Sec::None | Sec::Skip => true,
             Sec::Blue => parse_blue(&mut book, line),
             Sec::Rule => parse_rule(&mut book, line),
-            Sec::Cap => parse_cap(&mut caps, &mut saw_cap, line),
+            Sec::Cap => parse_cap(&mut caps, &mut have, &mut saw_cap, line),
             Sec::Fish => parse_fish(&mut book, line),
             Sec::Attach => parse_attach(&mut book, line),
             Sec::Upgrade => parse_upgrade(&mut book, line),
@@ -374,12 +399,35 @@ pub fn parse(text: &str) -> Result<Book, String> {
     }
     if saw_cap && let Some(rule) = book.rule.as_mut() {
         rule.caps = caps;
+        rule.have = have;
     }
+    index_blue(&mut book);
     Ok(book)
 }
 
+fn index_blue(book: &mut Book) {
+    book.by_kind.clear();
+    for list in book.teachers.values() {
+        for t in list {
+            let key = kind_key(&t.name);
+            if key.is_empty() {
+                continue;
+            }
+            book.by_kind.entry((t.zone, key)).or_default().push(t.clone());
+        }
+    }
+}
+
 fn parse_blue(book: &mut Book, line: &str) -> bool {
-    let Some(c) = take_cols(line, 7) else { return false };
+    let mut c = if let Some(c) = take_cols(line, 8) {
+        c
+    } else if let Some(mut c) = take_cols(line, 7) {
+        c.push("");
+        c
+    } else {
+        return false;
+    };
+    let name = c.pop().unwrap_or("").trim().to_string();
     let Some(spell) = u32_col(c[0]) else { return false };
     let Some(skill) = u32_col(c[1]) else { return false };
     let Some(family) = u32_col(c[2]) else { return false };
@@ -387,7 +435,7 @@ fn parse_blue(book: &mut Book, line: &str) -> bool {
     let Ok(zone) = c[4].parse::<u16>() else { return false };
     let Ok(lo) = c[5].parse::<u16>() else { return false };
     let Ok(hi) = c[6].parse::<u16>() else { return false };
-    book.teachers.entry(spell).or_default().push(Teacher { spell, skill, family, pool, zone, lo, hi });
+    book.teachers.entry(spell).or_default().push(Teacher { spell, skill, family, pool, zone, lo, hi, name });
     true
 }
 
@@ -396,11 +444,12 @@ fn parse_rule(book: &mut Book, line: &str) -> bool {
     let Some(window) = i32_col(c[0]) else { return false };
     let Ok(rank) = c[1].parse::<u16>() else { return false };
     let caps = book.rule.as_ref().map(|r| r.caps).unwrap_or([0; 100]);
-    book.rule = Some(LearnRule { window, rank, caps });
+    let have = book.rule.as_ref().map(|r| r.have).unwrap_or([false; 100]);
+    book.rule = Some(LearnRule { window, rank, caps, have });
     true
 }
 
-fn parse_cap(caps: &mut [i32; 100], saw: &mut bool, line: &str) -> bool {
+fn parse_cap(caps: &mut [i32; 100], have: &mut [bool; 100], saw: &mut bool, line: &str) -> bool {
     let Some(c) = take_cols(line, 2) else { return false };
     let Ok(level) = c[0].parse::<usize>() else { return false };
     let Some(cap) = i32_col(c[1]) else { return false };
@@ -408,6 +457,7 @@ fn parse_cap(caps: &mut [i32; 100], saw: &mut bool, line: &str) -> bool {
         return false;
     }
     caps[level] = cap;
+    have[level] = true;
     *saw = true;
     true
 }
@@ -555,7 +605,14 @@ fn classify(paths: &[PathBuf]) -> Class {
     Class::Missing
 }
 
+#[cfg(test)]
+thread_local! {
+    static READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn read_text(path: &Path) -> Result<String, String> {
+    #[cfg(test)]
+    READS.with(|c| c.set(c.get().saturating_add(1)));
     let file = std::fs::File::open(path).map_err(|e| format!("could not read ({e})"))?;
     let mut buf = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut buf).map_err(|e| format!("could not read ({e})"))?;
@@ -641,7 +698,9 @@ fn store(cache: &mut Cache, source: Source, parsed: Result<Book, String>) -> Opt
         }
         Err(why) => {
             warn_once(cache, &why);
-            cache.source = None;
+            // Keep the stat. The next look stays on this result until mtime or size changes,
+            // instead of opening the same refused file again every minute.
+            cache.source = Some(source);
             cache.book = None;
             None
         }
@@ -741,10 +800,20 @@ not a row and not counted
         let rule = book.blue_learn_rule().unwrap();
         assert_eq!(rule.window, 29);
         assert_eq!(rule.rank, 1);
-        assert_eq!(rule.cap_at(1), 6);
-        assert_eq!(rule.cap_at(99), 400);
-        assert!(rule.can_learn(1, 6 - 29));
-        assert!(!rule.can_learn(1, 6 - 30));
+        assert_eq!(rule.cap_at(1), Some(6));
+        assert_eq!(rule.cap_at(99), Some(400));
+        assert_eq!(rule.cap_at(2), None, "a level with no CAP row is unknown");
+        assert_eq!(rule.can_learn(1, 6 - 29), Some(true));
+        assert_eq!(rule.can_learn(1, 6 - 30), Some(false));
+        assert_eq!(rule.can_learn(2, 0), None, "no cap row, so the check is not a free pass");
+        let named = parse("V1\nBLUE\n9001\t4242\t12\t50\t100\t2\t9\tInvented_Hare\n").unwrap();
+        assert_eq!(named.blue_teachers(9001)[0].name, "Invented_Hare");
+        assert_eq!(named.blue_teachers(9001)[0].pool, 50);
+        assert_eq!(named.blue_at(100, "invented hare").len(), 1);
+        assert!(named.blue_at(100, "50").is_empty(), "the pool id is not a name");
+        assert!(book.blue_at(100, "anything").is_empty(), "a seven-column row has no name to match");
+        let overflow = parse("V1\nRULE\n-2147483648\t1\nCAP\n1\t1\n").unwrap();
+        assert_eq!(overflow.blue_learn_rule().unwrap().can_learn(1, 0), None, "the window subtraction must not wrap");
         let fish = book.fish(7001);
         assert_eq!(fish.len(), 1);
         assert_eq!(fish[0].rods, vec![8101, 8102]);
@@ -944,12 +1013,16 @@ UPGRADE\r
 
         std::fs::write(&bad, "V2\n").unwrap();
         let slot = Mutex::new(None);
+        let before = READS.with(|c| c.get());
         assert!(load_cached(&slot, now, &[bad.clone(), good.clone()]).is_none());
+        let once = READS.with(|c| c.get());
+        assert!(once > before, "the refused file is opened");
         let why = noted(&slot).unwrap();
         assert!(why.contains("expected V1"), "{why}");
         assert!(why.contains("first.txt"), "{why}");
         let again = noted(&slot);
         assert!(load_cached(&slot, now + RECHECK, &[bad.clone(), good.clone()]).is_none());
+        assert_eq!(READS.with(|c| c.get()), once, "an unchanged refused file is not opened again");
         assert_eq!(noted(&slot), again, "the same refusal is one log line");
 
         let missing = dir.join("absent.txt");

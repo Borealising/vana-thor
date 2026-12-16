@@ -360,6 +360,12 @@ def clean_cell(text: str) -> str:
     return " ".join(text.replace("\t", " ").replace("\r", " ").replace("\n", " ").split())
 
 
+def server_name(packet: str, internal: str) -> str:
+    """The monster as the server spells it. Underscores in the script name are spaces."""
+    raw = packet.strip() or internal.strip()
+    return clean_cell(raw.replace("_", " "))
+
+
 # --- sections -----------------------------------------------------------------
 
 
@@ -485,6 +491,7 @@ def section_blue_yaml(root: Path, spell_path: Path, list_path: Path) -> tuple[li
     scripts = zone_script_lists(root)
     spans: dict[tuple[int, int, int], tuple[int, int] | None] = {}
     lists_at: dict[tuple[int, int, int], set[int]] = {}
+    labels: dict[tuple[int, int, int], str] = {}
     for path in sorted((root / "data" / "zones").glob("*/mobs.yaml")):
         zone = zones.get(path.parent.name.lower())
         if zone is None:
@@ -506,6 +513,7 @@ def section_blue_yaml(root: Path, spell_path: Path, list_path: Path) -> tuple[li
             if base:
                 used.add(base)
             lists_at.setdefault(key, set()).update(used)
+            labels.setdefault(key, server_name("", name))
             span = (int(spawn["lo"]), int(spawn["hi"])) if "lo" in spawn and "hi" in spawn else None
             holder = {key: spans[key]} if key in spans else {}
             spans[key] = merge_span(holder, key, span)[key]
@@ -523,7 +531,8 @@ def section_blue_yaml(root: Path, spell_path: Path, list_path: Path) -> tuple[li
             for family, pool, zone in sorted(seen):
                 span = seen[(family, pool, zone)]
                 lo, hi = (0, 0) if span is None else span
-                lines.append(f"{spell}\t{skill}\t{family}\t{pool}\t{zone}\t{lo}\t{hi}")
+                label = labels.get((family, pool, zone), "")
+                lines.append(f"{spell}\t{skill}\t{family}\t{pool}\t{zone}\t{lo}\t{hi}\t{label}")
     sources = [str(spell_path.relative_to(root)), str(list_path.relative_to(root)), "data/zones/*/mobs.yaml"]
     if zone_path.is_file():
         sources.append(str(zone_path.relative_to(root)))
@@ -590,6 +599,7 @@ def section_blue_sql(root: Path, spell_path: Path, list_path: Path) -> tuple[lis
         lists_for.setdefault(skill, set()).add(list_id)
     pools: list[tuple[int, int, int]] = []
     pool_family: dict[int, int] = {}
+    pool_label: dict[int, str] = {}
     for row in pool_rows:
         pool = num(col(row, pool_cols, "poolid"))
         family = num(col(row, pool_cols, "speciesid"))
@@ -597,6 +607,9 @@ def section_blue_sql(root: Path, spell_path: Path, list_path: Path) -> tuple[lis
         if pool is None:
             continue
         pool_family[pool] = 0 if family is None else family
+        packet = col(row, pool_cols, "packet_name") or ""
+        internal = col(row, pool_cols, "name") or ""
+        pool_label[pool] = server_name(packet, internal)
         if list_id:
             pools.append((pool, pool_family[pool], list_id))
     groups: dict[tuple[int, int], set[int]] = {}
@@ -677,7 +690,8 @@ def section_blue_sql(root: Path, spell_path: Path, list_path: Path) -> tuple[lis
             for (family, pool, zone) in sorted(families):
                 span = families[(family, pool, zone)]
                 lo, hi = (0, 0) if span is None else span
-                lines.append(f"{spell}\t{skill}\t{family}\t{pool}\t{zone}\t{lo}\t{hi}")
+                label = pool_label.get(pool, "")
+                lines.append(f"{spell}\t{skill}\t{family}\t{pool}\t{zone}\t{lo}\t{hi}\t{label}")
     sources = [str(p.relative_to(root)) for p in paths]
     if extra:
         sources.append("scripts/zones/*/mobs/*.lua")
@@ -1173,7 +1187,7 @@ def render(root: Path) -> str:
     if blue:
         lines, sources = blue
         chunks.append("BLUE")
-        chunks.append("# spell\tskill\tfamily\tpool\tzone\tlo\thi")
+        chunks.append("# spell\tskill\tfamily\tpool\tzone\tlo\thi\tname")
         chunks.extend(lines)
         print(f"BLUE {len(lines)} rows from {', '.join(sources)}", file=sys.stderr)
     rule = section_rule(root)
@@ -1373,7 +1387,7 @@ def self_check() -> None:
         assert "warning:" not in text
     # The missing fishing_mob drops FISH. The other sections stay.
     assert text.startswith("# vana-thor job-data 1\nV1\n")
-    assert "BLUE\n# spell\tskill\tfamily\tpool\tzone\tlo\thi\n9001\t4242\t12\t50\t100\t2\t9\n" in text
+    assert "BLUE\n# spell\tskill\tfamily\tpool\tzone\tlo\thi\tname\n9001\t4242\t12\t50\t100\t2\t9\tInvented Hare\n" in text
     assert "9002" not in text
     assert "RULE\n# window\trank\n29\t1\n" in text
     assert "CAP\n# level\tcap\n1\t6\n2\t9\n" in text
@@ -1506,7 +1520,7 @@ def _yaml_gap(sql_complete: bool) -> None:
         assert "ecosystems.yaml" in err, err
         if sql_complete:
             assert "BLUE uses the SQL path" in err, err
-            assert "9001\t4242\t12\t50\t100\t2\t9\n" in text
+            assert "9001\t4242\t12\t50\t100\t2\t9\tInvented Hare\n" in text
         else:
             assert "BLUE dropped" in err, err
             assert "\nBLUE\n" not in text
@@ -1526,7 +1540,7 @@ def _species_gap() -> None:
         text, err = _render_captured(root)
         assert "ecosystems.yaml" in err and "BLUE uses the SQL path" in err, err
         assert "missing" in err and "enums/zone.yaml" not in err, err
-        assert "9001\t4242\t12\t50\t100\t2\t9\n" in text
+        assert "9001\t4242\t12\t50\t100\t2\t9\tInvented Hare\n" in text
 
 
 def main() -> None:

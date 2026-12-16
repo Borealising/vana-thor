@@ -245,16 +245,18 @@ fn load_first(paths: &[PathBuf]) -> Option<(Source, Catalog)> {
 }
 
 struct Cache {
-    checked: Instant,
+    /// None means a check is due. Do not compute `now - RECHECK`: subtracting a Duration from an
+    /// Instant panics when the clock cannot go back that far.
+    checked: Option<Instant>,
     source: Option<Source>,
     catalog: Option<Arc<Catalog>>,
 }
 
 fn refresh(cache: &mut Cache, now: Instant, paths: &[PathBuf]) -> Option<Arc<Catalog>> {
-    if now.saturating_duration_since(cache.checked) < RECHECK {
+    if cache.checked.is_some_and(|t| now.saturating_duration_since(t) < RECHECK) {
         return cache.catalog.clone();
     }
-    cache.checked = now;
+    cache.checked = Some(now);
     match load_first(paths) {
         Some((source, _)) if cache.source.as_ref().is_some_and(|prev| same_source(prev, &source)) => {
             cache.catalog.clone()
@@ -281,7 +283,7 @@ pub fn catalog() -> Option<Arc<Catalog>> {
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     if guard.is_none() {
-        let mut cache = Cache { checked: now - RECHECK, source: None, catalog: None };
+        let mut cache = Cache { checked: None, source: None, catalog: None };
         let cat = refresh(&mut cache, now, &data_paths());
         *guard = Some(cache);
         return cat;
@@ -369,7 +371,7 @@ M\t101\t1\t8\t10\t20\tFungus Beetle
         assert!(read_bounded(&dir, 16).is_none(), "a directory");
 
         let paths = vec![path.clone()];
-        let mut cache = Cache { checked: Instant::now() - RECHECK, source: None, catalog: None };
+        let mut cache = Cache { checked: None, source: None, catalog: None };
         let now = Instant::now();
         let first = refresh(&mut cache, now, &paths).expect("the file loads");
         assert!(first.zones_matching("").is_empty());

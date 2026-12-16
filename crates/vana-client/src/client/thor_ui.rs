@@ -1014,6 +1014,9 @@ pub struct Model {
     blue_row_n: usize,
     /// Lines in the open spell card. Sizes the plate the same way focus does.
     blue_lines: usize,
+    /// The last list rebuild. Scrolling does not change it.
+    blue_key: u64,
+    blue_cached: Option<super::thor_blue::Page>,
     /// Fishing is registered. The page is not drawn yet, so this stays false.
     fishing_on: bool,
     /// Config `thor_pets_tap`. On by default. Off, a row is view only.
@@ -1598,6 +1601,8 @@ impl Model {
             blue_fams: Vec::new(),
             blue_row_n: 0,
             blue_lines: 1,
+            blue_key: 0,
+            blue_cached: None,
             fishing_on: false,
             pets_tap: true,
             pets_chip: 0,
@@ -2965,6 +2970,7 @@ impl Model {
                 super::thor_focus::Cmd::Move(d) if self.tab == super::thor_logic::CHAT_TAB => {
                     self.chat_move(d, &ws, layout);
                 }
+                super::thor_focus::Cmd::Move(d) if self.nudge_blue(d, layout) => {}
                 super::thor_focus::Cmd::Move(d) => {
                     let i = self.focus.and_then(|id| ws.iter().position(|w| w.id == id)).unwrap_or(0);
                     if let Some(n) = super::thor_focus::step(&ws, i, d) {
@@ -3082,6 +3088,11 @@ impl Model {
         }
         if self.beast_card.is_some() {
             self.close_beast_card();
+            self.hits_stale = true;
+            return false;
+        }
+        if self.tab == super::thor_logic::BLUE_TAB && self.blue_card.is_some() {
+            self.blue_card = None;
             self.hits_stale = true;
             return false;
         }
@@ -3515,6 +3526,13 @@ impl Model {
             super::thor_logic::BESTIARY_TAB => {
                 if self.beast_card.is_some() {
                     self.beast_scroll = (self.beast_scroll + dy).clamp(0.0, self.beast_max);
+                } else {
+                    self.scroll = (self.scroll + dy).clamp(0.0, self.page_max);
+                }
+            }
+            super::thor_logic::BLUE_TAB => {
+                if self.blue_card.is_some() {
+                    self.blue_scroll = (self.blue_scroll + dy).clamp(0.0, self.blue_max);
                 } else {
                     self.scroll = (self.scroll + dy).clamp(0.0, self.page_max);
                 }
@@ -6128,7 +6146,7 @@ impl Model {
 
     fn target_covered(&self, w: Option<&super::World>) -> bool {
         super::thor_logic::TargetCover {
-            beast: self.beast_card.is_some(),
+            beast: self.beast_card.is_some() || (self.tab == super::thor_logic::BLUE_TAB && self.blue_card.is_some()),
             help: self.help.is_some(),
             gear: self.gear.is_some(),
             map_tools: self.map_tools,
@@ -6275,7 +6293,7 @@ impl Model {
             map_tools: self.map_tools,
             sheet: self.nav_sheet || self.pins_open,
             rules: self.rules_open,
-            item_card: self.help.is_some() || self.gear.is_some() || self.beast_card.is_some(),
+            item_card: self.help.is_some() || self.gear.is_some() || self.beast_card.is_some() || self.blue_card.is_some(),
             chip: self.chip_action.is_some(),
             collapsed: self.menu_open,
             popup: self.popup.is_some(),
@@ -7404,7 +7422,19 @@ impl Model {
     fn blue_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         let names = blue_family_names(gu);
         let page = match w {
-            Some(world) => super::thor_blue::open_page(world, &names, self.blue_chip, self.blue_family),
+            Some(world) => {
+                let key = super::thor_blue::page_stamp(world, self.blue_chip, self.blue_family, layout.size);
+                if self.blue_key == key
+                    && let Some(cached) = self.blue_cached.clone()
+                {
+                    cached
+                } else {
+                    let built = super::thor_blue::open_page(world, &names, self.blue_chip, self.blue_family, layout.size);
+                    self.blue_key = key;
+                    self.blue_cached = Some(built.clone());
+                    built
+                }
+            }
             None => super::thor_blue::Page::empty(),
         };
         self.blue_ids = page.rows.iter().map(|r| r.id).collect();
@@ -7431,13 +7461,13 @@ impl Model {
             self.scroll = scroll;
             geom
         };
-        gu.companion_text(
-            &fit_label(gu, &page.header, geom.header[2] - 8.0),
-            geom.header[0] + 4.0,
-            geom.header[1],
-            0,
-            WHITE,
-        );
+        for (i, line) in page.header.split('\n').enumerate() {
+            let y = geom.header[1] + i as f32 * 16.0;
+            if y + 16.0 > geom.header[1] + geom.header[3] + 1.0 {
+                break;
+            }
+            gu.companion_text(&fit_label(gu, line, geom.header[2] - 8.0), geom.header[0] + 4.0, y, 0, WHITE);
+        }
         for (i, r) in geom.chips.iter().enumerate().take(geom.chip_n as usize) {
             let label = blue_chip_label(i, self.blue_family, &names, r[2]);
             let on = i as u8 == self.blue_chip || (i == super::thor_blue::CHIP_FAMILY as usize && self.blue_family != 0);
@@ -7476,28 +7506,81 @@ impl Model {
     fn paint_blue_card(&mut self, gu: &mut GameUi, layout: &thor_logic::ScreenLayout, lines: &[String]) {
         let bar = self.current_nav(layout);
         let help = thor_logic::help_page(layout, bar.occlude);
-        self.blue_lines = lines.len().max(1);
+        let probe = super::thor_bestiary::card_plate(help.body, help.target, 1);
+        let text_w = (probe[2] - 16.0).max(1.0);
+        let mut measure = |s: &str| gu.text_width(s);
+        let wrapped = super::thor_blue::wrap_lines(lines, text_w, &mut measure);
+        let step = super::thor_blue::card_step(help.target);
+        self.blue_lines = super::thor_blue::plate_rows(wrapped.len(), step);
         let plate = super::thor_bestiary::card_plate(help.body, help.target, self.blue_lines);
+        let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
+        draw_popup_scrim(gu, lw, lh);
+        // Body close, then the plate, then the X. A tap on the text is the plate, not a row under it.
+        self.hits.push((layout.body, Kind::Close));
+        self.hits.push((plate, Kind::List));
         draw_ffxi_window(gu, plate);
         let close = super::thor_bestiary::close_at(plate, help.target);
-        self.hits.push((close, Kind::Close));
-        gu.companion_text("x", close[0] + 6.0, close[1] + 2.0, 0, WHITE);
-        let step = 16.0_f32.max(help.target * 0.55);
         let inner_top = plate[1] + 8.0;
-        let inner_h = (plate[3] - 16.0 - close[3]).max(step);
-        let content = lines.len() as f32 * step;
+        let inner_h = (plate[3] - 16.0).max(step);
+        let content = wrapped.len() as f32 * step;
         self.blue_max = (content - inner_h).max(0.0);
         self.blue_scroll = self.blue_scroll.clamp(0.0, self.blue_max);
         let clip = [plate[0] + 8.0, inner_top, (plate[2] - 16.0).max(1.0), inner_h];
         gu.parts().0.set_clip(Some(clip));
         let mut y = inner_top - self.blue_scroll;
-        for line in lines {
+        for line in &wrapped {
             if y + step > clip[1] && y < clip[1] + clip[3] {
                 gu.companion_text(&fit_label(gu, line, clip[2]), clip[0], y, 0, WHITE);
             }
             y += step;
         }
         gu.parts().0.set_clip(None);
+        self.paint_close_x(gu, plate, close, Kind::Close);
+    }
+
+    /// Down and up walk every spell row. The list scrolls so the focused row stays on the page.
+    /// At either end the normal step takes over, so the hand can leave the list.
+    fn nudge_blue(&mut self, d: super::thor_focus::Dir, layout: &thor_logic::ScreenLayout) -> bool {
+        if self.tab != super::thor_logic::BLUE_TAB || self.blue_card.is_some() || self.blue_row_n == 0 {
+            return false;
+        }
+        let Some(super::thor_focus::Wid::JobRow(cur)) = self.focus else { return false };
+        let vertical = matches!(d, super::thor_focus::Dir::Up | super::thor_focus::Dir::Down);
+        if !vertical {
+            return false;
+        }
+        let next = if matches!(d, super::thor_focus::Dir::Down) {
+            let i = cur as usize + 1;
+            if i >= self.blue_row_n {
+                return false;
+            }
+            i
+        } else if cur == 0 {
+            return false;
+        } else {
+            cur as usize - 1
+        };
+        self.reveal_blue_row(next, layout);
+        self.focus = Some(super::thor_focus::Wid::JobRow(next as u16));
+        true
+    }
+
+    fn reveal_blue_row(&mut self, index: usize, layout: &thor_logic::ScreenLayout) {
+        let row_h = super::thor_blue::row_height(layout.size, layout.target, layout.gap);
+        let gap = layout.gap.max(0.0);
+        let step = row_h + gap;
+        let top = super::thor_blue::list_top(layout.body, layout.target, layout.gap, layout.size);
+        let room = (layout.body[1] + layout.body[3] - top).max(1.0);
+        let list_h = (room - self.nav_clear.max(0.0)).clamp(1.0, room);
+        let y = index as f32 * step;
+        let row_bot = y + row_h;
+        if y < self.scroll {
+            self.scroll = y;
+        } else if row_bot > self.scroll + list_h {
+            self.scroll = (row_bot - list_h).max(0.0);
+        }
+        self.scroll = self.scroll.clamp(0.0, self.page_max);
+        self.hits_stale = true;
     }
 
     fn blue_chip_tap(&mut self, i: u8) {
@@ -14684,14 +14767,16 @@ fn blue_family_names(gu: &GameUi) -> Vec<String> {
 fn blue_chip_label(i: usize, family: u8, names: &[String], width: f32) -> String {
     match i {
         0 => "All".to_string(),
-        1 => "Missing".to_string(),
+        1 => {
+            if width < 72.0 { "Miss".to_string() } else { "Missing".to_string() }
+        }
         2 => "Set".to_string(),
         3 => {
             if width < 96.0 { "Seen".to_string() } else { "Seen teacher".to_string() }
         }
         _ => {
             if family == 0 {
-                "Family".to_string()
+                if width < 72.0 { "Fam".to_string() } else { "Family".to_string() }
             } else {
                 names
                     .get(family as usize)
@@ -14865,6 +14950,46 @@ mod tests {
                 assert!(!rects_overlap(placed.rect, g.card), "a row hit overlaps the strip {screen:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_blue_pad_walks_the_whole_list_and_back_closes_the_card() {
+        use super::super::thor_focus::Wid;
+        let mut m = Model::new();
+        m.tab = thor_logic::BLUE_TAB;
+        m.blue_on = true;
+        m.blue_row_n = 40;
+        m.page_max = 100_000.0;
+        m.focus = Some(Wid::JobRow(0));
+        let layout = thor_logic::screen_for([800, 480], 2.0, m.shown());
+        let mut span = 1.0;
+        for _ in 0..39 {
+            m.apply_pad(&[7], [0.0; 6], false, 0.016, None, &layout, &mut span);
+            m.apply_pad(&[], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        }
+        assert_eq!(m.focus, Some(Wid::JobRow(39)));
+        assert!(m.scroll > 0.0, "the page followed the focus");
+        m.blue_card = Some(520);
+        assert!(!m.pad_back());
+        assert!(m.blue_card.is_none());
+    }
+
+    #[test]
+    fn a_blue_card_covers_rows_and_the_strip() {
+        let mut m = Model::new();
+        m.tab = thor_logic::BLUE_TAB;
+        m.blue_card = Some(520);
+        m.hits.push(([10.0, 40.0, 80.0, 30.0], Kind::JobRow(0)));
+        m.hits.push(([0.0, 0.0, 400.0, 300.0], Kind::Close));
+        m.hits.push(([20.0, 20.0, 200.0, 160.0], Kind::List));
+        m.hits.push(([180.0, 24.0, 28.0, 28.0], Kind::Close));
+        assert!(matches!(m.hit([40.0, 50.0]), Some(Kind::List)), "the plate swallows the row");
+        assert!(matches!(m.hit([190.0, 30.0]), Some(Kind::Close)));
+        assert!(matches!(m.hit([4.0, 4.0]), Some(Kind::Close)));
+        assert!(m.target_covered(None));
+        assert!(m.loot_gate(None).item_card);
+        assert_eq!(super::blue_chip_label(1, 0, &[], 50.0), "Miss");
+        assert_eq!(super::blue_chip_label(4, 0, &[], 50.0), "Fam");
     }
 
     #[test]

@@ -2,12 +2,14 @@
 //!
 //! A teacher is recorded when a monster readies or uses a move whose DAT name equals a blue spell's
 //! DAT name, and confirmed when that spell's learned bit appears within a few seconds of that
-//! monster falling. The file stores ids, not names. `job-data.txt`, when the player has built one,
-//! adds teachers this character has not seen and the server's learn check. Without that file the
-//! page compares the spell's level with the Blue Mage level and says so.
+//! monster falling. A teacher is a kind of monster in a zone: the file stores the zone and the DAT
+//! name, the same key the Bestiary uses, not one spawn's entity id. `job-data.txt`, when the player
+//! has built one, adds teachers this character has not seen and the server's learn check. Without
+//! that file, or without a RULE section, the page compares the spell's level with the Blue Mage
+//! level and says so.
 
 use super::World;
-use super::jobdata::{self, LearnRule, Teacher};
+use super::jobdata::{self, LearnRule, Teacher, kind_key};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -24,8 +26,9 @@ pub const CHIP_N: u8 = 5;
 /// How long after a monster falls a new learned bit still counts as that monster teaching it.
 const CONFIRM_WINDOW: Duration = Duration::from_secs(20);
 const TEACH_CAP: usize = 2048;
-/// `T`, tabs, five numbers and a flag. A longer line is not this format.
-const LINE_CAP: usize = 64;
+/// `K` or `T`, the numbers, and a name of [`NAME_CAP`] characters.
+const NAME_CAP: usize = 48;
+const LINE_CAP: usize = 96;
 const FILE_CAP: u64 = 32 + (TEACH_CAP * LINE_CAP) as u64;
 const SAVE_GAP: Duration = Duration::from_secs(1);
 
@@ -64,12 +67,26 @@ pub fn next_family(current: u8, present: &[u8]) -> u8 {
 }
 
 /// Blue magic skill still needed before the server's window. Zero when the character can learn it.
-pub fn short_by(rule: &LearnRule, level: u16, skill: i32) -> i32 {
-    if rule.can_learn(level, skill) {
-        return 0;
+/// None when that spell's cap row is missing or the subtraction does not fit.
+pub fn short_by(rule: &LearnRule, level: u16, skill: i32) -> Option<i32> {
+    let can = rule.can_learn(level, skill)?;
+    if can {
+        return Some(0);
     }
-    let need = rule.cap_at(level).saturating_sub(rule.window);
-    need.saturating_sub(skill).max(0)
+    let need = rule.cap_at(level)?.checked_sub(rule.window)?;
+    Some(need.saturating_sub(skill).max(0))
+}
+
+/// The data file listed skill ids for this spell, and this move is not one of them.
+/// An empty list means the file did not name a skill, so the DAT-name join still counts.
+pub fn skill_ok(listed: &[u32], skill: u16) -> bool {
+    listed.is_empty() || listed.contains(&(skill as u32))
+}
+
+/// Another player's pet, a trust, a fellow, or a charmed monster is not a teacher.
+/// The flags are the map's: trust, charm, a master, and this character's fellow.
+pub fn skip_teacher(mob: bool, own_pet: bool, fellow: bool, trust: bool, charm: bool, mastered: bool) -> bool {
+    !mob || own_pet || fellow || trust || charm || mastered
 }
 
 /// Category 7 readies a skill when the argument is "ca". Category 11 is the mob skill itself.
@@ -153,18 +170,34 @@ pub struct Query<'a> {
     pub skill: i32,
     pub slots: usize,
     pub point_cap: u32,
-    pub has_file: bool,
     pub rule: Option<&'a LearnRule>,
     pub book: &'a Book,
-    pub data: &'a [Teacher],
+    pub data: Option<&'a jobdata::Book>,
     pub zone_name: &'a dyn Fn(u16) -> String,
-    pub mob_name: &'a dyn Fn(u32, u16) -> String,
     pub here: u16,
     pub chip: u8,
     pub family: u8,
+    /// Header budget in layout pixels, and the short-panel form.
+    pub header_w: f32,
+    pub compact: bool,
 }
 
-pub fn header_line(
+fn first_fit(cands: &[String], width: f32, measure: &mut dyn FnMut(&str) -> f32) -> String {
+    let mut shortest = cands.first().cloned().unwrap_or_default();
+    for cand in cands {
+        if measure(cand) < measure(&shortest) {
+            shortest = cand.clone();
+        }
+        if measure(cand) <= width {
+            return cand.clone();
+        }
+    }
+    shortest
+}
+
+/// Header text that fits `width` layout pixels. A short panel is one line. A taller panel is two
+/// when the full sentence does not fit. `levels_only` is the note for a missing RULE section.
+pub fn header_lines(
     learned: usize,
     total: usize,
     set_n: usize,
@@ -172,27 +205,70 @@ pub fn header_line(
     used: u32,
     cap: u32,
     skill: i32,
-    has_file: bool,
-) -> String {
-    let mut s = format!("Learned {learned}/{total}   Set {set_n}/{slots} slots, {used}/{cap} points   Skill {skill}");
-    if !has_file {
-        s.push_str("   ");
-        s.push_str(LEVELS_ONLY);
+    levels_only: bool,
+    width: f32,
+    compact: bool,
+    measure: &mut dyn FnMut(&str) -> f32,
+) -> Vec<String> {
+    let full = format!("Learned {learned}/{total}   Set {set_n}/{slots} slots, {used}/{cap} points   Skill {skill}");
+    let with_note = if levels_only { format!("{full}   {LEVELS_ONLY}") } else { full.clone() };
+    if compact {
+        let lv = if levels_only { "  lv" } else { "" };
+        let one = [
+            with_note,
+            format!("Learned {learned}/{total}  Set {set_n}/{slots}  {used}/{cap}  Skill {skill}{lv}"),
+            format!("L {learned}/{total}  S {set_n}/{slots}  {used}/{cap}  Sk {skill}{lv}"),
+        ];
+        return vec![first_fit(&one, width, measure)];
     }
-    s
+    if measure(&with_note) <= width {
+        return vec![with_note];
+    }
+    let top = [
+        format!("Learned {learned}/{total}   Set {set_n}/{slots} slots"),
+        format!("Learned {learned}/{total}  Set {set_n}/{slots}"),
+        format!("L {learned}/{total}  S {set_n}/{slots}"),
+    ];
+    let note = if levels_only { format!("   {LEVELS_ONLY}") } else { String::new() };
+    let short_note = if levels_only { "  levels only" } else { "" };
+    let tiny = if levels_only { "  lv" } else { "" };
+    let bot = [
+        format!("{used}/{cap} points   Skill {skill}{note}"),
+        format!("{used}/{cap} pts  Skill {skill}{short_note}"),
+        format!("{used}/{cap}  Sk {skill}{tiny}"),
+    ];
+    vec![first_fit(&top, width, measure), first_fit(&bot, width, measure)]
 }
 
-fn teacher_line(who: &str, id: u32, zone: &str, lo: u16, hi: u16, from_data: bool) -> String {
-    let name = if who.is_empty() { id.to_string() } else { who.to_string() };
-    let lv = if lo == 0 && hi == 0 {
+fn text_px(s: &str) -> f32 {
+    crate::render::mtext::width(s, crate::render::mtext::Face::Regular, crate::render::mtext::TEXT_EM)
+}
+
+fn level_span(lo: u16, hi: u16) -> String {
+    if lo == 0 && hi == 0 {
         String::new()
     } else if lo == hi {
         format!(", Lv {lo}")
     } else {
         format!(", Lv {lo}-{hi}")
+    }
+}
+
+/// A teacher line. A missing name is the family and the level range, never a bare id.
+fn teacher_line(who: &str, family: &str, zone: &str, lo: u16, hi: u16, from_data: bool) -> String {
+    let name = if !who.is_empty() {
+        who.to_string()
+    } else if !family.is_empty() {
+        family.to_string()
+    } else {
+        "Unknown".to_string()
     };
     let mark = if from_data { " (from data)" } else { "" };
-    format!("{name}, {zone}{lv}{mark}")
+    format!("{name}, {zone}{}{mark}", level_span(lo, hi))
+}
+
+fn family_label(id: u32) -> String {
+    if id == 0 { String::new() } else { format!("Family {id}") }
 }
 
 struct ShownTeach {
@@ -203,23 +279,24 @@ struct ShownTeach {
 fn teaches_for(q: &Query, spell: u16) -> Vec<ShownTeach> {
     let mut out = Vec::new();
     for row in q.book.rows_of(spell) {
-        let who = (q.mob_name)(row.mob, row.zone);
         let zone = (q.zone_name)(row.zone);
         let src = if row.confirmed { 0 } else { 1 };
         let place = if row.zone == q.here { 0 } else { 1 };
         out.push(ShownTeach {
             rank: (src, place, row.lo),
-            line: teacher_line(&who, row.mob, &zone, row.lo, row.hi, false),
+            line: teacher_line(&row.name, "", &zone, row.lo, row.hi, false),
         });
     }
-    for t in q.data.iter().filter(|t| t.spell == spell as u32) {
-        let who = (q.mob_name)(t.pool, t.zone);
-        let zone = (q.zone_name)(t.zone);
-        let place = if t.zone == q.here { 0 } else { 1 };
-        out.push(ShownTeach {
-            rank: (2, place, t.lo),
-            line: teacher_line(&who, t.pool, &zone, t.lo, t.hi, true),
-        });
+    if let Some(data) = q.data {
+        for t in data.blue_teachers(spell as u32) {
+            let zone = (q.zone_name)(t.zone);
+            let place = if t.zone == q.here { 0 } else { 1 };
+            let family = if t.name.is_empty() { family_label(t.family) } else { String::new() };
+            out.push(ShownTeach {
+                rank: (2, place, t.lo),
+                line: teacher_line(&t.name, &family, &zone, t.lo, t.hi, true),
+            });
+        }
     }
     out.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.line.cmp(&b.line)));
     out
@@ -231,9 +308,10 @@ fn advice_of(q: &Query, spell: &SpellFact, best: Option<&str>) -> String {
     }
     if !spell.learned {
         if let Some(rule) = q.rule {
-            let short = short_by(rule, spell.level as u16, q.skill);
-            if short > 0 {
-                return format!("short {short} skill");
+            match short_by(rule, spell.level as u16, q.skill) {
+                Some(short) if short > 0 => return format!("short {short} skill"),
+                None if spell.level > q.blu_level => return format!("needs BLU {}", spell.level),
+                _ => {}
             }
         } else if spell.level > q.blu_level {
             return format!("needs BLU {}", spell.level);
@@ -276,7 +354,21 @@ pub fn build(q: &Query) -> Page {
     let learned_n = q.spells.iter().filter(|s| s.learned).count();
     let set_n = q.spells.iter().filter(|s| s.set).count();
     let used: u32 = q.spells.iter().filter(|s| s.set).map(|s| s.points as u32).sum();
-    let header = header_line(learned_n, q.spells.len(), set_n, q.slots, used, q.point_cap, q.skill, q.has_file);
+    let mut measure = text_px;
+    let header = header_lines(
+        learned_n,
+        q.spells.len(),
+        set_n,
+        q.slots,
+        used,
+        q.point_cap,
+        q.skill,
+        q.rule.is_none(),
+        q.header_w,
+        q.compact,
+        &mut measure,
+    )
+    .join("\n");
     let chip = chip_id(q.chip);
     let mut rows = Vec::new();
     for spell in q.spells {
@@ -304,10 +396,9 @@ pub fn build(q: &Query) -> Page {
             "missing"
         };
         let title = format!("{}   Lv {}   {}   {state}", spell.name, spell.level, spell.family_name);
-        // The card still lists teachers when the row's advice is the skill gap. A sub job's card
-        // has the description, the points and the family, and no teacher.
-        let card_teachers = if teach { teaches_for(q, spell.id) } else { Vec::new() };
-        rows.push(Row { id: spell.id, title, advice, card: card_lines(spell, &card_teachers, teach) });
+        // The card reuses the row's teacher list. A sub job's card has the description, the
+        // points and the family, and no teacher.
+        rows.push(Row { id: spell.id, title, advice, card: card_lines(spell, &teachers, teach) });
     }
     let mode_note = if rows.is_empty() { "No spells".into() } else { String::new() };
     Page { header, rows, families, mode_note }
@@ -318,13 +409,13 @@ pub fn build(q: &Query) -> Page {
 pub fn notice_for(
     main: bool,
     notice_on: bool,
-    mob: u32,
+    target_name: &str,
     zone: u16,
     spells: &[(u16, &str, bool)],
     book: &Book,
     data: &[Teacher],
 ) -> Option<String> {
-    if !main || !notice_on || mob == 0 {
+    if !main || !notice_on || kind_key(target_name).is_empty() {
         return None;
     }
     let mut best: Option<(u16, &str)> = None;
@@ -332,8 +423,10 @@ pub fn notice_for(
         if !missing || name.is_empty() {
             continue;
         }
-        let recorded = book.rows_of(id).iter().any(|r| r.mob == mob && r.zone == zone);
-        let from_file = data.iter().any(|t| t.spell == id as u32 && t.pool == mob && t.zone == zone);
+        let recorded = book.teaches(id, zone, target_name);
+        let from_file = data.iter().any(|t| {
+            t.spell == id as u32 && t.zone == zone && !t.name.is_empty() && kind_key(&t.name) == kind_key(target_name)
+        });
         if (recorded || from_file) && best.is_none_or(|(have, _)| id < have) {
             best = Some((id, name));
         }
@@ -387,16 +480,45 @@ struct Chrome {
     list_y: f32,
 }
 
+/// The drawn step of one card line. The plate is sized from this, not from a fixed 16.
+pub fn card_step(target: f32) -> f32 {
+    16.0_f32.max(target.max(0.0) * 0.55)
+}
+
+/// How many 16-px plate rows cover `n` lines at [`card_step`].
+pub fn plate_rows(n: usize, step: f32) -> usize {
+    if n == 0 {
+        return 1;
+    }
+    ((step * n as f32) / 16.0).ceil().max(1.0) as usize
+}
+
+/// Wrapped card lines. A line that is already short stays one row.
+pub fn wrap_lines(lines: &[String], width: f32, measure: &mut dyn FnMut(&str) -> f32) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in lines {
+        let rows = super::thor_chat::wrap_text(line, width.max(1.0), measure);
+        if rows.is_empty() {
+            out.push(String::new());
+        } else {
+            out.extend(rows);
+        }
+    }
+    out
+}
+
 fn chrome(body: [f32; 4], target: f32, gap: f32, size: [u32; 2]) -> Chrome {
     let row_h = target.max(1.0);
     let gap = gap.max(0.0);
     let x = body[0];
     let y = body[1];
     let w = body[2].max(1.0);
-    let header = [x, y, w, row_h];
-    let mut cy = y + row_h + gap;
+    // The header is text, not a button. A short panel keeps one line so two spell rows still fit.
+    let header_h = if page_mode(size) == PageMode::Line { 16.0 } else { 16.0 * 2.0 + gap };
+    let header = [x, y, w, header_h];
+    let mut cy = y + header_h + gap;
     let mut chips = [[0.0; 4]; 5];
-    let two = page_mode(size) == PageMode::Line || w < 480.0;
+    let two = page_mode(size) != PageMode::Line && w < 480.0;
     if two {
         let cw = ((w - gap * 3.0) / 4.0).max(1.0);
         for i in 0..4 {
@@ -457,11 +579,11 @@ pub fn layout(
     BlueGeom { header: top.header, chips: top.chips, chip_n: top.chip_n, list, rows, content_h, mode }
 }
 
-/// One recorded teacher. Ids only: a language change does not rewrite the file.
+/// One recorded teacher. A kind is a name in a zone, not one spawn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Obs {
-    pub mob: u32,
     pub zone: u16,
+    pub name: String,
     pub lo: u16,
     pub hi: u16,
     pub confirmed: bool,
@@ -469,9 +591,11 @@ pub struct Obs {
 
 #[derive(Clone, Debug)]
 struct Fall {
-    mob: u32,
     zone: u16,
+    name: String,
     at: Instant,
+    /// Spells this fall has already confirmed. One learn confirms one fall.
+    used: Vec<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -483,6 +607,18 @@ struct Learn {
 #[derive(Clone, Debug)]
 struct Rec {
     spell: u16,
+    zone: u16,
+    name: String,
+    lo: u16,
+    hi: u16,
+    confirmed: bool,
+}
+
+/// An older file stored a spawn id. It is not shown. The next time that spawn is seen, it
+/// becomes a kind row. A spawn that is never seen again is left out of the page.
+#[derive(Clone, Debug)]
+struct Legacy {
+    spell: u16,
     mob: u32,
     zone: u16,
     lo: u16,
@@ -493,8 +629,7 @@ struct Rec {
 #[derive(Clone, Debug, Default)]
 pub struct Book {
     rows: Vec<Rec>,
-    /// Display names for this session. The file does not keep them.
-    names: HashMap<(u32, u16), String>,
+    legacy: Vec<Legacy>,
     falls: Vec<Fall>,
     learns: Vec<Learn>,
     joined: HashMap<String, u16>,
@@ -522,12 +657,19 @@ impl Book {
         self.rows
             .iter()
             .filter(|r| r.spell == spell)
-            .map(|r| Obs { mob: r.mob, zone: r.zone, lo: r.lo, hi: r.hi, confirmed: r.confirmed })
+            .map(|r| Obs { zone: r.zone, name: r.name.clone(), lo: r.lo, hi: r.hi, confirmed: r.confirmed })
             .collect()
     }
 
-    pub fn is_confirmed(&self, spell: u16, mob: u32, zone: u16) -> bool {
-        self.rows.iter().any(|r| r.spell == spell && r.mob == mob && r.zone == zone && r.confirmed)
+    pub fn teaches(&self, spell: u16, zone: u16, name: &str) -> bool {
+        let key = kind_key(name);
+        !key.is_empty() && self.rows.iter().any(|r| r.spell == spell && r.zone == zone && kind_key(&r.name) == key)
+    }
+
+    pub fn is_confirmed(&self, spell: u16, zone: u16, name: &str) -> bool {
+        let key = kind_key(name);
+        !key.is_empty()
+            && self.rows.iter().any(|r| r.spell == spell && r.zone == zone && kind_key(&r.name) == key && r.confirmed)
     }
 
     fn touch(&mut self) {
@@ -535,88 +677,197 @@ impl Book {
         self.seq = self.seq.wrapping_add(1).max(1);
     }
 
+    fn row_at(&self, spell: u16, zone: u16, name: &str) -> Option<usize> {
+        let key = kind_key(name);
+        self.rows.iter().position(|r| r.spell == spell && r.zone == zone && kind_key(&r.name) == key)
+    }
+
+    /// Widen the level range. Returns whether the stored row changed.
+    fn widen(row: &mut Rec, level: u16) -> bool {
+        if level == 0 {
+            return false;
+        }
+        let (lo, hi) = if row.lo == 0 && row.hi == 0 {
+            (level, level)
+        } else {
+            (row.lo.min(level), row.hi.max(level))
+        };
+        if lo == row.lo && hi == row.hi {
+            return false;
+        }
+        row.lo = lo;
+        row.hi = hi;
+        true
+    }
+
     /// A monster readied or used this spell. `level` 0 leaves the range alone.
-    pub fn see(&mut self, spell: u16, mob: u32, zone: u16, level: u16, name: &str) {
-        if spell == 0 || mob == 0 || zone == 0 || self.hold {
+    /// `entity` migrates an older id-only row for that spawn into this kind.
+    pub fn see(&mut self, spell: u16, zone: u16, level: u16, name: &str, entity: u32) {
+        if spell == 0 || zone == 0 || self.hold {
             return;
         }
-        if !name.is_empty() {
-            self.names.insert((mob, zone), name.to_string());
+        let name = name.trim();
+        if kind_key(name).is_empty() {
+            return;
         }
-        if let Some(at) = self.rows.iter().position(|r| r.spell == spell && r.mob == mob && r.zone == zone) {
-            if level > 0 {
-                let row = &self.rows[at];
-                let (lo, hi) = if row.lo == 0 && row.hi == 0 {
-                    (level, level)
-                } else {
-                    (row.lo.min(level), row.hi.max(level))
-                };
-                if lo != self.rows[at].lo || hi != self.rows[at].hi {
-                    self.rows[at].lo = lo;
-                    self.rows[at].hi = hi;
-                    self.touch();
+        let mut changed = self.migrate(entity, zone, name);
+        changed |= self.upsert(spell, zone, name, level, false);
+        if changed {
+            self.touch();
+        }
+    }
+
+    /// Move id-only rows for this spawn onto the kind. They were not shown before this.
+    fn migrate(&mut self, entity: u32, zone: u16, name: &str) -> bool {
+        if entity == 0 {
+            return false;
+        }
+        let mut taken = Vec::new();
+        self.legacy.retain(|old| {
+            if old.mob == entity && old.zone == zone {
+                taken.push(old.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if taken.is_empty() {
+            return false;
+        }
+        for old in taken {
+            let _ = self.upsert(old.spell, zone, name, 0, old.confirmed);
+            if let Some(at) = self.row_at(old.spell, zone, name) {
+                let row = &mut self.rows[at];
+                if old.lo > 0 || old.hi > 0 {
+                    let lo = if row.lo == 0 { old.lo } else { row.lo.min(old.lo) };
+                    let hi = row.hi.max(old.hi);
+                    row.lo = lo;
+                    row.hi = hi;
+                }
+                if old.confirmed {
+                    row.confirmed = true;
                 }
             }
-            return;
+        }
+        true
+    }
+
+    /// Insert or widen one kind row. `fresh_confirm` sets the bit when the row is new.
+    fn upsert(&mut self, spell: u16, zone: u16, name: &str, level: u16, fresh_confirm: bool) -> bool {
+        if let Some(at) = self.row_at(spell, zone, name) {
+            let mut changed = false;
+            if self.rows[at].name != name && kind_key(&self.rows[at].name) == kind_key(name) && self.rows[at].name.is_empty()
+            {
+                self.rows[at].name = name.to_string();
+                changed = true;
+            }
+            changed |= Self::widen(&mut self.rows[at], level);
+            if fresh_confirm && !self.rows[at].confirmed {
+                self.rows[at].confirmed = true;
+                changed = true;
+            }
+            return changed;
         }
         if self.rows.len() >= TEACH_CAP {
-            return;
+            return false;
         }
         let (lo, hi) = if level > 0 { (level, level) } else { (0, 0) };
-        self.rows.push(Rec { spell, mob, zone, lo, hi, confirmed: false });
-        self.touch();
+        self.rows.push(Rec { spell, zone, name: name.to_string(), lo, hi, confirmed: fresh_confirm });
+        true
     }
 
-    fn confirm(&mut self, spell: u16, mob: u32, zone: u16) {
-        let Some(row) = self.rows.iter_mut().find(|r| r.spell == spell && r.mob == mob && r.zone == zone) else {
-            return;
-        };
-        if row.confirmed {
+    fn confirm(&mut self, spell: u16, zone: u16, name: &str) {
+        let Some(at) = self.row_at(spell, zone, name) else { return };
+        if self.rows[at].confirmed {
             return;
         }
-        row.confirmed = true;
+        self.rows[at].confirmed = true;
         self.touch();
     }
 
-    /// The learned bit appeared. Confirms a teacher that fell a moment earlier.
-    pub fn learned(&mut self, spell: u16, at: Instant) {
+    fn prune(&mut self, at: Instant) {
         self.learns.retain(|l| at.saturating_duration_since(l.at) <= CONFIRM_WINDOW);
+        self.falls.retain(|f| at.saturating_duration_since(f.at) <= CONFIRM_WINDOW);
+    }
+
+    fn within(a: Instant, b: Instant) -> bool {
+        if a >= b { a.saturating_duration_since(b) <= CONFIRM_WINDOW } else { b.saturating_duration_since(a) <= CONFIRM_WINDOW }
+    }
+
+    /// The nearest fall of this spell that this learn has not already used.
+    fn nearest_fall(&self, spell: u16, at: Instant) -> Option<usize> {
+        let mut best_i: Option<usize> = None;
+        let mut best_dt = Duration::ZERO;
+        let mut best_at = at;
+        for (i, fall) in self.falls.iter().enumerate() {
+            if fall.used.contains(&spell) || !Self::within(at, fall.at) {
+                continue;
+            }
+            if !self.teaches(spell, fall.zone, &fall.name) {
+                continue;
+            }
+            let dt = if at >= fall.at { at.saturating_duration_since(fall.at) } else { fall.at.saturating_duration_since(at) };
+            let better = best_i.is_none_or(|_| dt < best_dt || (dt == best_dt && fall.at > best_at));
+            if better {
+                best_i = Some(i);
+                best_dt = dt;
+                best_at = fall.at;
+            }
+        }
+        best_i
+    }
+
+    /// Pair this learn with one fall and use the learn up. False when nothing is in the window.
+    fn pair(&mut self, spell: u16, at: Instant) -> bool {
+        let Some(i) = self.nearest_fall(spell, at) else { return false };
+        let zone = self.falls[i].zone;
+        let name = self.falls[i].name.clone();
+        self.falls[i].used.push(spell);
+        self.confirm(spell, zone, &name);
+        true
+    }
+
+    /// The learned bit appeared. One bit confirms the nearest fall in the window, then is used up.
+    pub fn learned(&mut self, spell: u16, at: Instant) {
+        self.prune(at);
+        if self.pair(spell, at) {
+            return;
+        }
         if self.learns.len() >= 32 {
             self.learns.remove(0);
         }
         self.learns.push(Learn { spell, at });
-        let hits: Vec<(u32, u16)> = self
-            .falls
-            .iter()
-            .filter(|f| at >= f.at && at.saturating_duration_since(f.at) <= CONFIRM_WINDOW)
-            .map(|f| (f.mob, f.zone))
-            .collect();
-        for (mob, zone) in hits {
-            self.confirm(spell, mob, zone);
-        }
     }
 
-    /// This monster fell. A bit that arrived a moment earlier is confirmed too.
-    pub fn fell(&mut self, mob: u32, zone: u16, at: Instant) {
-        if mob == 0 || zone == 0 {
+    /// This monster fell. A bit that arrived a moment earlier confirms only this pairing.
+    pub fn fell(&mut self, zone: u16, name: &str, at: Instant) {
+        if zone == 0 || kind_key(name).is_empty() {
             return;
         }
-        self.falls.retain(|f| at.saturating_duration_since(f.at) <= CONFIRM_WINDOW);
+        self.prune(at);
         if self.falls.len() >= 16 {
             self.falls.remove(0);
         }
-        self.falls.push(Fall { mob, zone, at });
-        let spells: Vec<u16> = self.rows.iter().filter(|r| r.mob == mob && r.zone == zone).map(|r| r.spell).collect();
-        for spell in spells {
-            let recent = self.learns.iter().any(|l| l.spell == spell && at.saturating_duration_since(l.at) <= CONFIRM_WINDOW);
-            if recent {
-                self.confirm(spell, mob, zone);
+        self.falls.push(Fall { zone, name: name.trim().to_string(), at, used: Vec::new() });
+        let spells: Vec<u16> = self
+            .rows
+            .iter()
+            .filter(|r| r.zone == zone && kind_key(&r.name) == kind_key(name))
+            .map(|r| r.spell)
+            .collect();
+        let pending: Vec<(u16, Instant)> = self
+            .learns
+            .iter()
+            .filter(|l| spells.contains(&l.spell))
+            .map(|l| (l.spell, l.at))
+            .collect();
+        for (spell, when) in pending {
+            if self.pair(spell, when) {
+                if let Some(i) = self.learns.iter().position(|l| l.spell == spell && l.at == when) {
+                    self.learns.remove(i);
+                }
             }
         }
-    }
-
-    pub fn known_name(&self, mob: u32, zone: u16) -> Option<String> {
-        self.names.get(&(mob, zone)).cloned()
     }
 }
 
@@ -688,23 +939,68 @@ pub fn parse(text: &str) -> Book {
             header = true;
             continue;
         }
-        let mut cols = line.split('\t');
-        if cols.next() != Some("T") {
-            continue;
-        }
+        let mut cols = line.splitn(7, '\t');
+        let tag = cols.next();
         let Ok(spell) = cols.next().unwrap_or("").parse::<u16>() else { continue };
-        let Ok(mob) = cols.next().unwrap_or("").parse::<u32>() else { continue };
-        let Ok(zone) = cols.next().unwrap_or("").parse::<u16>() else { continue };
-        let Ok(lo) = cols.next().unwrap_or("").parse::<u16>() else { continue };
-        let Ok(hi) = cols.next().unwrap_or("").parse::<u16>() else { continue };
-        let Ok(flag) = cols.next().unwrap_or("").parse::<u8>() else { continue };
-        if cols.next().is_some() || spell == 0 || mob == 0 || zone == 0 || book.rows.len() >= TEACH_CAP {
+        if spell == 0 || book.rows.len() + book.legacy.len() >= TEACH_CAP {
             continue;
         }
-        book.rows.push(Rec { spell, mob, zone, lo, hi, confirmed: flag == 1 });
+        match tag {
+            Some("K") => {
+                let Ok(zone) = cols.next().unwrap_or("").parse::<u16>() else { continue };
+                let Ok(lo) = cols.next().unwrap_or("").parse::<u16>() else { continue };
+                let Ok(hi) = cols.next().unwrap_or("").parse::<u16>() else { continue };
+                let Ok(flag) = cols.next().unwrap_or("").parse::<u8>() else { continue };
+                let name = cols.next().unwrap_or("").trim();
+                if zone == 0 || lo > hi || kind_key(name).is_empty() {
+                    continue;
+                }
+                if book.rows.iter().any(|r| r.spell == spell && r.zone == zone && kind_key(&r.name) == kind_key(name)) {
+                    continue;
+                }
+                book.rows.push(Rec {
+                    spell,
+                    zone,
+                    name: name.to_string(),
+                    lo,
+                    hi,
+                    confirmed: flag == 1,
+                });
+            }
+            Some("T") => {
+                let Ok(mob) = cols.next().unwrap_or("").parse::<u32>() else { continue };
+                let Ok(zone) = cols.next().unwrap_or("").parse::<u16>() else { continue };
+                let Ok(lo) = cols.next().unwrap_or("").parse::<u16>() else { continue };
+                let Ok(hi) = cols.next().unwrap_or("").parse::<u16>() else { continue };
+                let Ok(flag) = cols.next().unwrap_or("").parse::<u8>() else { continue };
+                if cols.next().is_some() || mob == 0 || zone == 0 || lo > hi {
+                    continue;
+                }
+                if book.legacy.iter().any(|r| r.spell == spell && r.mob == mob && r.zone == zone) {
+                    continue;
+                }
+                book.legacy.push(Legacy { spell, mob, zone, lo, hi, confirmed: flag == 1 });
+            }
+            _ => {}
+        }
     }
-    book.seq = if book.rows.is_empty() { 0 } else { 1 };
+    book.seq = if book.rows.is_empty() && book.legacy.is_empty() { 0 } else { 1 };
     book
+}
+
+fn stored_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c == '\t' || c == '\n' || c == '\r' {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+        if out.chars().count() >= NAME_CAP {
+            break;
+        }
+    }
+    out.trim().to_string()
 }
 
 pub fn save_at(path: &Path, book: &Book) -> bool {
@@ -718,7 +1014,18 @@ pub fn save_at(path: &Path, book: &Book) -> bool {
     let mut text = String::from("V1\n");
     for row in &book.rows {
         let flag = u8::from(row.confirmed);
-        text.push_str(&format!("T\t{}\t{}\t{}\t{}\t{}\t{flag}\n", row.spell, row.mob, row.zone, row.lo, row.hi));
+        text.push_str(&format!(
+            "K\t{}\t{}\t{}\t{}\t{flag}\t{}\n",
+            row.spell,
+            row.zone,
+            row.lo,
+            row.hi,
+            stored_name(&row.name)
+        ));
+    }
+    for old in &book.legacy {
+        let flag = u8::from(old.confirmed);
+        text.push_str(&format!("T\t{}\t{}\t{}\t{}\t{}\t{flag}\n", old.spell, old.mob, old.zone, old.lo, old.hi));
     }
     let mut tmp_name = path.as_os_str().to_owned();
     tmp_name.push(".tmp");
@@ -750,10 +1057,12 @@ fn flush(book: &mut Book, path: &Path, now: Instant, force: bool) {
     if !force && book.saved_at.is_some_and(|t| now.saturating_duration_since(t) < SAVE_GAP) {
         return;
     }
-    if save_at(path, book) {
+    let wrote = save_at(path, book);
+    if wrote {
         book.dirty = false;
-        book.saved_at = Some(now);
     }
+    // A failure waits out the same gap. The next frame must not try again immediately.
+    book.saved_at = Some(now);
 }
 
 fn who_now(world: &str, name: &str) -> String {
@@ -827,10 +1136,10 @@ fn ensure_join(w: &mut World) {
         if spell.kind != 6 {
             continue;
         }
-        let Some(name) = crate::dat::names::NameSource::spell(&*names, id as u32).filter(|s| !s.is_empty()) else {
+        let Some(name) = crate::dat::names::NameSource::spell(&*names, id as u32).filter(|s| !s.trim().is_empty()) else {
             continue;
         };
-        map.entry(name).or_insert(id);
+        map.entry(name.trim().to_string()).or_insert(id);
     }
     if map.is_empty() {
         return;
@@ -857,17 +1166,45 @@ pub fn on_action(w: &mut World, a: &crate::net::action::Action) {
     else {
         return;
     };
-    let Some((index, name, mob)) = w.entities.get(&a.actor).map(|e| (e.index, e.name.clone(), e.mob)) else {
-        return;
+    let (index, mut name, skip) = {
+        let Some(e) = w.entities.get(&a.actor) else { return };
+        let index = e.index;
+        let name = e.name.clone();
+        let skip = skip_teacher(
+            e.mob,
+            w.my_pet != 0 && index == w.my_pet,
+            w.my_fellow != 0 && index == w.my_fellow,
+            e.marks.trust,
+            e.marks.charm,
+            e.master != 0,
+        );
+        (index, name, skip)
     };
-    if !mob || (w.my_pet != 0 && index == w.my_pet) {
+    if name.trim().is_empty() {
+        let idx = index;
+        if let Some(found) = w.npc_names.iter().find(|(nid, _)| (*nid & 0x3ff) as u16 == idx & 0x3ff) {
+            name = found.1.clone();
+        }
+    }
+    if skip {
         return;
     }
     ensure_join(w);
     let Some(spell) = spell_of_move(w, skill) else { return };
+    if !skill_ok(&listed_skills(spell), skill) {
+        return;
+    }
     let level = w.bestiary.check_of(a.actor, index).map(|(lv, _)| lv as u16).unwrap_or(0);
     let zone = w.pos_zone;
-    w.blue.see(spell, a.actor, zone, level, &name);
+    w.blue.see(spell, zone, level, &name, a.actor);
+}
+
+fn listed_skills(spell: u16) -> Vec<u32> {
+    let Some(book) = jobdata::book() else { return Vec::new() };
+    let mut ids: Vec<u32> = book.blue_teachers(spell as u32).iter().map(|t| t.skill).filter(|s| *s != 0).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 /// A new learned bit. Only bits that were off are passed in.
@@ -887,19 +1224,38 @@ pub fn on_fell(w: &mut World, actor: u32, actor_index: u16, target: u32, message
     if !w.blue.armed || !matches!(message, 6 | 20) || w.pos_zone == 0 {
         return;
     }
-    let Some(ent) = w.entities.get(&target) else { return };
-    if !ent.mob {
-        return;
+    let (mut name, actor_ours, claim_ours) = {
+        let Some(ent) = w.entities.get(&target) else { return };
+        if skip_teacher(
+            ent.mob,
+            w.my_pet != 0 && ent.index == w.my_pet,
+            w.my_fellow != 0 && ent.index == w.my_fellow,
+            ent.marks.trust,
+            ent.marks.charm,
+            ent.master != 0,
+        ) {
+            return;
+        }
+        let name = ent.name.clone();
+        let actor_ours = actor == w.my_id
+            || (w.my_pet != 0 && actor_index == w.my_pet)
+            || w.party.party().any(|m| m.id == actor);
+        let claim_ours = ent.claim != 0 && (ent.claim == w.my_id || w.party.party().any(|m| m.id == ent.claim));
+        (name, actor_ours, claim_ours)
+    };
+    if name.trim().is_empty() {
+        if let Some(ent) = w.entities.get(&target) {
+            let idx = ent.index;
+            if let Some(found) = w.npc_names.iter().find(|(nid, _)| (*nid & 0x3ff) as u16 == idx & 0x3ff) {
+                name = found.1.clone();
+            }
+        }
     }
-    let actor_ours = actor == w.my_id
-        || (w.my_pet != 0 && actor_index == w.my_pet)
-        || w.party.party().any(|m| m.id == actor);
-    let claim_ours = ent.claim != 0 && (ent.claim == w.my_id || w.party.party().any(|m| m.id == ent.claim));
     if !super::thor_bestiary::counts_defeat(message, actor_ours, true, actor == target, claim_ours) {
         return;
     }
     let zone = w.pos_zone;
-    w.blue.fell(target, zone, Instant::now());
+    w.blue.fell(zone, &name, Instant::now());
 }
 
 fn blue_skill(w: &World) -> i32 {
@@ -919,8 +1275,12 @@ fn blu_side(w: &World) -> (bool, bool, u8) {
     }
 }
 
+fn merit_points(w: &World) -> u32 {
+    w.merits.map_or(0, |m| (m.1 as u32 >> 7) & 0x3f)
+}
+
 fn point_cap(w: &World, level: u8) -> u32 {
-    crate::dat::blumagic::points(level) + w.merits.map_or(0, |m| (m.1 as u32 >> 7) & 0x3f)
+    crate::dat::blumagic::points(level) + merit_points(w)
 }
 
 fn zone_label(w: &World, zone: u16) -> String {
@@ -938,29 +1298,13 @@ fn zone_label(w: &World, zone: u16) -> String {
 }
 
 /// The page for this character. `families[id]` is the DAT family name when the menu string is loaded.
-pub fn open_page(w: &World, families: &[String], chip: u8, family: u8) -> Page {
+pub fn open_page(w: &World, families: &[String], chip: u8, family: u8, size: [u32; 2]) -> Page {
     let spells = catalog(w, families);
     let data_book = jobdata::book();
     let rule = data_book.as_ref().and_then(|b| b.blue_learn_rule());
-    let has_file = data_book.is_some();
     let (main, sub, level) = blu_side(w);
     let here = w.pos_zone;
-    let data: Vec<Teacher> = if let Some(book) = data_book.as_ref() {
-        spells.iter().flat_map(|s| book.blue_teachers(s.id as u32).iter().cloned()).collect()
-    } else {
-        Vec::new()
-    };
     let zone_name = |z: u16| zone_label(w, z);
-    let mob_name = |id: u32, zone: u16| {
-        if let Some(n) = w.blue.known_name(id, zone) {
-            return n;
-        }
-        if zone == here {
-            w.entities.get(&id).map(|e| e.name.clone()).filter(|n| !n.is_empty()).unwrap_or_default()
-        } else {
-            String::new()
-        }
-    };
     build(&Query {
         spells: &spells,
         main,
@@ -969,15 +1313,15 @@ pub fn open_page(w: &World, families: &[String], chip: u8, family: u8) -> Page {
         skill: blue_skill(w),
         slots: crate::dat::blumagic::slots(level),
         point_cap: point_cap(w, level),
-        has_file,
         rule,
         book: &w.blue,
-        data: &data,
+        data: data_book.as_deref(),
         zone_name: &zone_name,
-        mob_name: &mob_name,
         here,
         chip,
         family,
+        header_w: (size[0] as f32 - 8.0).max(1.0),
+        compact: page_mode(size) == PageMode::Line,
     })
 }
 
@@ -1027,22 +1371,54 @@ fn spell_name(w: &World, id: u16) -> Option<String> {
 
 /// The target card's line, or nothing. Sub Blue Mage, a learned spell, and a monster that teaches
 /// nothing missing all stay quiet.
+fn live_name(w: &World, id: u32) -> String {
+    let Some(e) = w.entities.get(&id) else { return String::new() };
+    if !e.name.trim().is_empty() {
+        return e.name.clone();
+    }
+    let idx = e.index;
+    w.npc_names
+        .iter()
+        .find(|(nid, _)| (*nid & 0x3ff) as u16 == idx & 0x3ff)
+        .map(|(_, n)| n.clone())
+        .unwrap_or_default()
+}
+
 pub fn notice_line(w: &World, notice_on: bool) -> Option<String> {
     let (main, _, _) = blu_side(w);
-    let id = w.target?;
-    let ent = w.entities.get(&id)?;
-    if !ent.mob {
+    if !main || !notice_on {
         return None;
     }
+    let id = w.target?;
+    let skip = {
+        let ent = w.entities.get(&id)?;
+        skip_teacher(
+            ent.mob,
+            w.my_pet != 0 && ent.index == w.my_pet,
+            w.my_fellow != 0 && ent.index == w.my_fellow,
+            ent.marks.trust,
+            ent.marks.charm,
+            ent.master != 0,
+        )
+    };
+    if skip {
+        return None;
+    }
+    let target_name = live_name(w, id);
+    if kind_key(&target_name).is_empty() {
+        return None;
+    }
+    let zone = w.pos_zone;
     let data_book = jobdata::book();
-    let data: Vec<Teacher> = if let Some(book) = data_book.as_ref() {
-        (0x200u32..0x300).flat_map(|s| book.blue_teachers(s).iter().cloned()).collect()
-    } else {
-        Vec::new()
+    let here: &[Teacher] = match &data_book {
+        Some(book) => book.blue_at(zone, &target_name),
+        None => &[],
     };
     let mut spells = Vec::new();
     for sid in 0x200u16..0x300 {
-        if !w.blue.has_spell(sid) && !data.iter().any(|t| t.spell == sid as u32 && t.pool == id && t.zone == w.pos_zone) {
+        let recorded = w.blue.teaches(sid, zone, &target_name);
+        let from_file = here.iter().any(|t| t.spell == sid as u32);
+        if !recorded && !from_file {
             continue;
         }
         let Some(name) = spell_name(w, sid) else { continue };
@@ -1050,16 +1426,62 @@ pub fn notice_line(w: &World, notice_on: bool) -> Option<String> {
         spells.push((sid, name, missing));
     }
     let borrowed: Vec<(u16, &str, bool)> = spells.iter().map(|(id, name, missing)| (*id, name.as_str(), *missing)).collect();
-    notice_for(main, notice_on, id, w.pos_zone, &borrowed, &w.blue, &data)
+    notice_for(main, notice_on, &target_name, zone, &borrowed, &w.blue, here)
 }
 
-pub fn notice_key(w: &World, notice_on: bool) -> u64 {
-    let Some(line) = notice_line(w, notice_on) else { return 0 };
+fn line_hash(line: &str) -> u64 {
     let mut h = 0u64;
     for b in line.bytes() {
         h = h.wrapping_mul(131).wrapping_add(b as u64);
     }
     h
+}
+
+struct NoticeSlot {
+    target: u32,
+    record: u64,
+    data: u64,
+    known: u64,
+    zone: u16,
+    name: u64,
+    out: u64,
+}
+
+fn notice_cache() -> &'static std::sync::Mutex<Option<NoticeSlot>> {
+    static CACHE: std::sync::Mutex<Option<NoticeSlot>> = std::sync::Mutex::new(None);
+    &CACHE
+}
+
+pub fn notice_key(w: &World, notice_on: bool) -> u64 {
+    let (main, _, _) = blu_side(w);
+    if !main || !notice_on {
+        return 0;
+    }
+    let target = w.target.unwrap_or(0);
+    if target == 0 {
+        return 0;
+    }
+    let record = w.blue.generation();
+    let data = jobdata::stamp();
+    let known = super::thor_lists::fold(&w.spells_known);
+    let zone = w.pos_zone;
+    let name = line_hash(&kind_key(&live_name(w, target)));
+    if let Ok(guard) = notice_cache().lock()
+        && let Some(slot) = guard.as_ref()
+        && slot.target == target
+        && slot.record == record
+        && slot.data == data
+        && slot.known == known
+        && slot.zone == zone
+        && slot.name == name
+    {
+        return slot.out;
+    }
+    let out = notice_line(w, notice_on).map(|line| line_hash(&line)).unwrap_or(0);
+    if let Ok(mut guard) = notice_cache().lock() {
+        *guard = Some(NoticeSlot { target, record, data, known, zone, name, out });
+    }
+    out
 }
 
 /// Known spells, the blue set block, skill 43, the record and the target. Other tabs pass
@@ -1071,6 +1493,9 @@ pub struct Wake {
     pub skill: u32,
     pub generation: u64,
     pub target: u32,
+    pub level: u8,
+    pub merits: u32,
+    pub zone: u16,
 }
 
 fn mix(h: u64, v: u64) -> u64 {
@@ -1085,7 +1510,10 @@ pub fn wake_hash(open: bool, w: &Wake) -> u64 {
     h = mix(h, w.ext);
     h = mix(h, w.skill as u64);
     h = mix(h, w.generation);
-    mix(h, w.target as u64)
+    h = mix(h, w.target as u64);
+    h = mix(h, w.level as u64);
+    h = mix(h, w.merits as u64);
+    mix(h, w.zone as u64)
 }
 
 pub fn wake_of(w: &World) -> Wake {
@@ -1093,13 +1521,27 @@ pub fn wake_of(w: &World) -> Wake {
     for block in &w.ext_job {
         ext.extend_from_slice(block);
     }
+    let (_, _, level) = blu_side(w);
     Wake {
         known: super::thor_lists::fold(&w.spells_known),
         ext: super::thor_lists::fold(&ext),
         skill: blue_skill(w) as u32,
         generation: w.blue.generation(),
         target: w.target.unwrap_or(0),
+        level,
+        merits: merit_points(w),
+        zone: w.pos_zone,
     }
+}
+
+/// What a rebuild of the list depends on. Scrolling is not one of them.
+pub fn page_stamp(w: &World, chip: u8, family: u8, size: [u32; 2]) -> u64 {
+    let mut h = wake_hash(true, &wake_of(w));
+    h = mix(h, jobdata::stamp());
+    h = mix(h, chip as u64);
+    h = mix(h, family as u64);
+    h = mix(h, size[0] as u64);
+    mix(h, size[1] as u64)
 }
 
 #[cfg(test)]
@@ -1132,14 +1574,6 @@ mod tests {
         if z == 100 { "West Ronfaure".into() } else { format!("zone {z}") }
     }
 
-    fn mob_of(id: u32, _zone: u16) -> String {
-        match id {
-            7 => "Sapling".into(),
-            42 => "Sapling".into(),
-            _ => String::new(),
-        }
-    }
-
     #[test]
     fn the_dat_name_join_matches_a_move_to_its_spell() {
         let spells = [("Sprout Smack", 520u16), ("Cocoon", 547u16)];
@@ -1159,57 +1593,95 @@ mod tests {
     fn a_seen_teacher_is_confirmed_after_the_fall() {
         let t = Instant::now();
         let mut book = Book::default();
-        book.see(520, 42, 100, 4, "Sapling");
+        book.see(520, 100, 4, "Sapling", 7);
         assert!(book.has_spell(520));
-        assert!(!book.is_confirmed(520, 42, 100));
+        assert!(!book.is_confirmed(520, 100, "Sapling"));
         let stamp = book.generation();
-        book.see(520, 42, 100, 4, "Sapling");
+        book.see(520, 100, 4, "Sapling", 7);
         assert_eq!(book.generation(), stamp, "the same sight does not move the stamp");
-        book.fell(42, 100, t);
+        book.fell(100, "Sapling", t);
         book.learned(520, t + Duration::from_secs(2));
-        assert!(book.is_confirmed(520, 42, 100));
+        assert!(book.is_confirmed(520, 100, "Sapling"));
 
         let mut late = Book::default();
-        late.see(520, 42, 100, 4, "");
-        late.fell(42, 100, t);
+        late.see(520, 100, 4, "Sapling", 7);
+        late.fell(100, "Sapling", t);
         late.learned(520, t + Duration::from_secs(60));
-        assert!(!late.is_confirmed(520, 42, 100), "a bit a minute later is not this kill");
+        assert!(!late.is_confirmed(520, 100, "Sapling"), "a bit a minute later is not this kill");
 
         let mut first = Book::default();
-        first.see(520, 42, 100, 4, "");
+        first.see(520, 100, 4, "Sapling", 7);
         first.learned(520, t);
-        first.fell(42, 100, t + Duration::from_secs(1));
-        assert!(first.is_confirmed(520, 42, 100), "the bit can arrive before the defeat line");
+        first.fell(100, "Sapling", t + Duration::from_secs(1));
+        assert!(first.is_confirmed(520, 100, "Sapling"), "the bit can arrive before the defeat line");
 
         let mut none = Book::default();
-        none.see(520, 42, 100, 0, "");
+        none.see(520, 100, 0, "Sapling", 7);
         none.learned(520, t);
-        assert!(!none.is_confirmed(520, 42, 100), "a bit with no fall stays seen");
+        assert!(!none.is_confirmed(520, 100, "Sapling"), "a bit with no fall stays seen");
+    }
+
+    #[test]
+    fn one_learn_confirms_the_nearest_fall_and_is_used_up() {
+        let t = Instant::now();
+        let mut book = Book::default();
+        book.see(520, 100, 4, "Sapling", 7);
+        book.see(520, 100, 4, "Hare", 8);
+        book.fell(100, "Sapling", t);
+        book.fell(100, "Hare", t + Duration::from_secs(5));
+        book.learned(520, t + Duration::from_secs(6));
+        assert!(book.is_confirmed(520, 100, "Hare"), "the nearer corpse");
+        assert!(!book.is_confirmed(520, 100, "Sapling"), "the earlier corpse stays open");
+    }
+
+    #[test]
+    fn a_name_match_ignores_case_and_underscores_and_never_prints_a_pool_id() {
+        let mut book = Book::default();
+        book.see(520, 100, 4, "Invented_Hare", 7);
+        assert!(book.teaches(520, 100, "invented hare"));
+        assert!(!book.teaches(520, 100, "50"));
+        let data = jobdata::parse("V1\nBLUE\n520\t1\t10\t50\t100\t1\t5\tInvented_Hare\n").unwrap();
+        let list = [(520u16, "Sprout Smack", true)];
+        assert_eq!(
+            notice_for(true, true, "Invented Hare", 100, &list, &Book::default(), data.blue_teachers(520)).as_deref(),
+            Some("Teaches: Sprout Smack")
+        );
+        assert!(notice_for(true, true, "50", 100, &list, &Book::default(), data.blue_teachers(520)).is_none());
+        assert!(skip_teacher(false, false, false, false, false, false));
+        assert!(skip_teacher(true, true, false, false, false, false));
+        assert!(skip_teacher(true, false, true, false, false, false));
+        assert!(skip_teacher(true, false, false, true, false, false));
+        assert!(skip_teacher(true, false, false, false, true, false));
+        assert!(skip_teacher(true, false, false, false, false, true));
+        assert!(!skip_teacher(true, false, false, false, false, false));
+        assert!(skill_ok(&[], 300));
+        assert!(skill_ok(&[300], 300));
+        assert!(!skill_ok(&[301], 300));
     }
 
     #[test]
     fn filters_counts_and_the_learn_rule() {
         let book_rule = rule();
         let rule = book_rule.blue_learn_rule().unwrap();
-        assert_eq!(short_by(rule, 10, 9), 12, "cap 50 minus the window 29 is 21, and 9 is 12 short");
-        assert_eq!(short_by(rule, 10, 21), 0);
+        assert_eq!(short_by(rule, 10, 9), Some(12), "cap 50 minus the window 29 is 21, and 9 is 12 short");
+        assert_eq!(short_by(rule, 10, 21), Some(0));
         let mut seen = Book::default();
-        seen.see(520, 7, 100, 3, "Sapling");
+        seen.see(520, 100, 3, "Sapling", 7);
         let spells = vec![
             spell(547, "Cocoon", 8, 5, "Vermin", 1, true, true),
             spell(519, "Foot Kick", 1, 9, "Beast", 2, true, false),
             spell(520, "Sprout Smack", 10, 10, "Plantoid", 3, false, false),
         ];
-        let data = jobdata::parse("V1\nBLUE\n520\t1\t10\t42\t100\t1\t5\n").unwrap();
-        let teachers = data.blue_teachers(520);
+        let data = jobdata::parse(
+            "V1\nBLUE\n520\t1\t10\t50\t100\t1\t5\tSapling\n520\t9\t10\t50\t101\t6\t8\n",
+        )
+        .unwrap();
         let zone: &dyn Fn(u16) -> String = &zone_of;
-        let mob: &dyn Fn(u32, u16) -> String = &mob_of;
         fn page_of<'a>(
             spells: &'a [SpellFact],
             book: &'a Book,
-            teachers: &'a [Teacher],
+            data: Option<&'a jobdata::Book>,
             zone: &'a dyn Fn(u16) -> String,
-            mob: &'a dyn Fn(u32, u16) -> String,
             chip: u8,
             has_file: bool,
             rule: Option<&'a LearnRule>,
@@ -1223,52 +1695,56 @@ mod tests {
                 skill,
                 slots: 6,
                 point_cap: 10,
-                has_file,
                 rule,
                 book,
-                data: if has_file { teachers } else { &[] },
+                data: if has_file { data } else { None },
                 zone_name: zone,
-                mob_name: mob,
                 here: 100,
                 chip,
                 family: 0,
+                header_w: 1600.0,
+                compact: false,
             }
         }
-        let all = build(&page_of(&spells, &seen, teachers, zone, mob, CHIP_ALL, false, None, 40));
+        let all = build(&page_of(&spells, &seen, Some(&data), zone, CHIP_ALL, false, None, 40));
         assert_eq!(all.rows.len(), 3);
         assert!(all.header.contains("Learned 2/3"));
         assert!(all.header.contains("Set 1/6 slots, 1/10 points"));
         assert!(all.header.contains("Skill 40"));
         assert!(all.header.contains(LEVELS_ONLY));
-        assert_eq!(build(&page_of(&spells, &seen, teachers, zone, mob, CHIP_MISSING, false, None, 40)).rows.len(), 1);
-        assert_eq!(build(&page_of(&spells, &seen, teachers, zone, mob, CHIP_SET, false, None, 40)).rows.len(), 1);
-        assert_eq!(build(&page_of(&spells, &seen, teachers, zone, mob, CHIP_SEEN, false, None, 40)).rows.len(), 1);
-        let missing = build(&page_of(&spells, &seen, teachers, zone, mob, CHIP_MISSING, false, None, 40));
+        assert_eq!(build(&page_of(&spells, &seen, Some(&data), zone, CHIP_MISSING, false, None, 40)).rows.len(), 1);
+        assert_eq!(build(&page_of(&spells, &seen, Some(&data), zone, CHIP_SET, false, None, 40)).rows.len(), 1);
+        assert_eq!(build(&page_of(&spells, &seen, Some(&data), zone, CHIP_SEEN, false, None, 40)).rows.len(), 1);
+        let missing = build(&page_of(&spells, &seen, Some(&data), zone, CHIP_MISSING, false, None, 40));
         assert_eq!(missing.rows[0].advice, "needs BLU 10");
         let at_level = {
             let mut low = spells.clone();
             low[2].level = 4;
-            build(&page_of(&low, &seen, teachers, zone, mob, CHIP_MISSING, false, None, 40))
+            build(&page_of(&low, &seen, Some(&data), zone, CHIP_MISSING, false, None, 40))
         };
         assert!(at_level.rows[0].advice.contains("Sapling"));
         assert!(!at_level.rows[0].advice.contains("from data"));
-        let with = build(&page_of(&spells, &seen, teachers, zone, mob, CHIP_MISSING, true, Some(rule), 9));
+        let with = build(&page_of(&spells, &seen, Some(&data), zone, CHIP_MISSING, true, Some(rule), 9));
         assert!(!with.header.contains(LEVELS_ONLY));
         assert_eq!(with.rows[0].advice, "short 12 skill");
         assert!(with.rows[0].card.iter().any(|l| l.contains("Sapling") && !l.contains("from data")));
         assert!(with.rows[0].card.iter().any(|l| l.contains("(from data)")));
-        let ready = build(&page_of(&spells, &seen, teachers, zone, mob, CHIP_MISSING, true, Some(rule), 21));
+        assert!(with.rows[0].card.iter().any(|l| l.contains("Family 10")));
+        assert!(with.rows[0].card.iter().all(|l| !l.split_whitespace().any(|w| w == "50")));
+        let ready = build(&page_of(&spells, &seen, Some(&data), zone, CHIP_MISSING, true, Some(rule), 21));
         assert!(ready.rows[0].advice.contains("Sapling, West Ronfaure"));
         assert!(!ready.rows[0].advice.contains("from data"), "an observed teacher is preferred");
+        let bare = jobdata::parse("V1\nBLUE\n520\t1\t10\t50\t100\t1\t5\tSapling\n").unwrap();
+        let levels = build(&page_of(&spells, &seen, Some(&bare), zone, CHIP_ALL, true, bare.blue_learn_rule(), 40));
+        assert!(levels.header.contains(LEVELS_ONLY), "a file with no RULE is levels only");
     }
 
     #[test]
     fn a_sub_blue_mage_has_no_teaching_advice_and_the_target_line_follows_the_main_job() {
         let mut seen = Book::default();
-        seen.see(520, 7, 100, 3, "");
+        seen.see(520, 100, 3, "Sapling", 7);
         let spells = vec![spell(520, "Sprout Smack", 4, 10, "Plantoid", 2, false, false)];
         let zone = zone_of;
-        let mob = mob_of;
         let page = build(&Query {
             spells: &spells,
             main: false,
@@ -1277,33 +1753,37 @@ mod tests {
             skill: 40,
             slots: 8,
             point_cap: 15,
-            has_file: false,
             rule: None,
             book: &seen,
-            data: &[],
+            data: None,
             zone_name: &zone,
-            mob_name: &mob,
             here: 100,
             chip: CHIP_ALL,
             family: 0,
+            header_w: 900.0,
+            compact: false,
         });
         assert!(page.rows[0].advice.is_empty());
         assert!(page.rows[0].card.iter().all(|l| !l.contains("Sapling") && !l.contains("not seen yet")));
         assert!(page.rows[0].card.iter().any(|l| l.contains("set points")));
         let list = [(520u16, "Sprout Smack", true)];
         assert_eq!(
-            notice_for(true, true, 7, 100, &list, &seen, &[]).as_deref(),
+            notice_for(true, true, "Sapling", 100, &list, &seen, &[]).as_deref(),
             Some("Teaches: Sprout Smack")
         );
-        assert!(notice_for(false, true, 7, 100, &list, &seen, &[]).is_none(), "sub");
-        assert!(notice_for(true, false, 7, 100, &list, &seen, &[]).is_none(), "the notice setting");
+        assert!(notice_for(false, true, "Sapling", 100, &list, &seen, &[]).is_none(), "sub");
+        assert!(notice_for(true, false, "Sapling", 100, &list, &seen, &[]).is_none(), "the notice setting");
         let known = [(520u16, "Sprout Smack", false)];
-        assert!(notice_for(true, true, 7, 100, &known, &seen, &[]).is_none(), "already learned");
-        assert!(notice_for(true, true, 9, 100, &list, &seen, &[]).is_none(), "another monster");
-        let file = jobdata::parse("V1\nBLUE\n520\t1\t10\t42\t100\t1\t5\n").unwrap();
+        assert!(notice_for(true, true, "Sapling", 100, &known, &seen, &[]).is_none(), "already learned");
+        assert!(notice_for(true, true, "Hare", 100, &list, &seen, &[]).is_none(), "another monster");
+        let file = jobdata::parse("V1\nBLUE\n520\t1\t10\t50\t100\t1\t5\tSapling\n").unwrap();
         assert_eq!(
-            notice_for(true, true, 42, 100, &list, &Book::default(), file.blue_teachers(520)).as_deref(),
+            notice_for(true, true, "Sapling", 100, &list, &Book::default(), file.blue_teachers(520)).as_deref(),
             Some("Teaches: Sprout Smack")
+        );
+        assert!(
+            notice_for(true, true, "50", 100, &list, &Book::default(), file.blue_teachers(520)).is_none(),
+            "a pool number is not the teacher"
         );
         assert_eq!(marked_name("Sapling"), "● Sapling");
     }
@@ -1320,13 +1800,13 @@ mod tests {
         let path = dir.join("A-B.txt");
         let mut book = Book::default();
         let t = Instant::now();
-        book.see(520, 42, 100, 4, "Sapling");
-        book.fell(42, 100, t);
+        book.see(520, 100, 4, "Sapling", 7);
+        book.fell(100, "Sapling", t);
         book.learned(520, t + Duration::from_secs(1));
         assert!(book.dirty);
         flush(&mut book, &path, t, false);
         assert!(!book.dirty);
-        book.see(547, 8, 101, 2, "");
+        book.see(547, 101, 2, "Hare", 8);
         assert!(book.dirty);
         flush(&mut book, &path, t, false);
         assert!(book.dirty, "a second write in the same second waits");
@@ -1334,9 +1814,11 @@ mod tests {
         assert!(!book.dirty);
         let loaded = load_at(&path);
         assert!(!loaded.bad);
-        assert!(loaded.is_confirmed(520, 42, 100));
+        assert!(loaded.is_confirmed(520, 100, "Sapling"));
         assert!(loaded.has_spell(547));
-        assert!(loaded.known_name(42, 100).is_none(), "the file keeps the id, not the name");
+        let stored = std::fs::read_to_string(&path).unwrap();
+        assert!(stored.contains("Sapling"), "the file keeps the kind name");
+        assert!(stored.contains('\n') && stored.lines().any(|l| l.starts_with("K\t")));
         let bad_path = dir.join("bad.txt");
         std::fs::write(&bad_path, "not a record\n").unwrap();
         let bad = load_at(&bad_path);
@@ -1374,7 +1856,7 @@ mod tests {
             0.0,
         );
         assert!(wrapped.rows.iter().all(|r| r.advice_y > r.text_y));
-        let wake = Wake { known: 1, ext: 2, skill: 187, generation: 3, target: 9 };
+        let wake = Wake { known: 1, ext: 2, skill: 187, generation: 3, target: 9, level: 40, merits: 2, zone: 100 };
         assert_eq!(wake_hash(true, &wake), wake_hash(true, &wake));
         assert_eq!(wake_hash(false, &wake), 0);
         let mut moved = wake;
@@ -1384,5 +1866,97 @@ mod tests {
         moved.skill = 187;
         moved.known = 4;
         assert_ne!(wake_hash(true, &wake), wake_hash(true, &moved));
+        moved.known = 1;
+        moved.level = 41;
+        assert_ne!(wake_hash(true, &wake), wake_hash(true, &moved), "a level-up restamps");
+        moved.level = 40;
+        moved.merits = 3;
+        assert_ne!(wake_hash(true, &wake), wake_hash(true, &moved), "a merit restamps");
+        moved.merits = 2;
+        moved.zone = 101;
+        assert_ne!(wake_hash(true, &wake), wake_hash(true, &moved), "a zone change restamps");
+        let body = [0.0, 0.0, phone.size[0] as f32, phone.size[1] as f32];
+        let phone_rows = layout(body, phone.target, phone.gap, phone.size, 40, 0.0, phone.target);
+        let row_h = row_height(phone.size, phone.target, phone.gap);
+        let full = phone_rows.rows.iter().filter(|r| r.rect[3] + 0.5 >= row_h).count();
+        assert!(full >= 2, "800x480 keeps two spell rows, list {} row {}", phone_rows.list[3], row_h);
+        assert!((phone_rows.header[3] - 16.0).abs() < 0.5, "the short header is one text line");
+        assert_eq!(phone_rows.chips[0][1], phone_rows.chips[4][1], "chips share one row");
+    }
+
+    #[test]
+    fn headers_fit_the_three_panel_widths_and_a_missing_cap_uses_levels() {
+        for width in [386.0_f32, 278.0, 310.0, 900.0] {
+            let mut measure = text_px;
+            let lines = header_lines(2, 3, 1, 6, 1, 10, 40, true, width, false, &mut measure);
+            assert!(!lines.is_empty());
+            for line in &lines {
+                assert!(text_px(line) <= width + 0.5, "{line:?} is wider than {width}");
+            }
+        }
+        let huge = jobdata::parse("V1\nRULE\n-2147483648\t1\nCAP\n10\t1\n").unwrap();
+        let rule = huge.blue_learn_rule().unwrap();
+        assert_eq!(short_by(rule, 10, 0), None, "an overflowing window is unknown");
+        assert_eq!(short_by(rule, 2, 0), None, "a missing cap row is unknown");
+        let spells = vec![spell(520, "Sprout Smack", 12, 10, "Plantoid", 3, false, false)];
+        let zone = zone_of;
+        let page = build(&Query {
+            spells: &spells,
+            main: true,
+            sub: false,
+            blu_level: 8,
+            skill: 0,
+            slots: 6,
+            point_cap: 10,
+            rule: Some(rule),
+            book: &Book::default(),
+            data: None,
+            zone_name: &zone,
+            here: 100,
+            chip: CHIP_ALL,
+            family: 0,
+            header_w: 900.0,
+            compact: false,
+        });
+        assert_eq!(page.rows[0].advice, "needs BLU 12");
+    }
+
+    #[test]
+    fn a_failed_save_waits_a_second_and_old_rows_migrate_by_name() {
+        let dir = temp_dir("save");
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let bad = blocker.join("row.txt");
+        let mut book = Book::default();
+        let t = Instant::now();
+        book.see(520, 100, 4, "Sapling", 7);
+        flush(&mut book, &bad, t, false);
+        assert!(book.dirty, "the failed write stays dirty");
+        let good = dir.join("ok.txt");
+        flush(&mut book, &good, t, false);
+        assert!(!good.exists(), "the same second does not try again");
+        flush(&mut book, &good, t + Duration::from_secs(1), false);
+        assert!(good.is_file());
+        assert!(!book.dirty);
+
+        let old = parse("V1\nT\t520\t7\t100\t1\t4\t0\nK\t520\t100\t1\t4\t0\tSapling\nK\t520\t100\t2\t6\t0\tsapling\nK\t547\t100\t9\t1\t0\tHare\n");
+        assert_eq!(old.rows_of(520).len(), 1, "a duplicate kind is dropped");
+        assert_eq!(old.rows_of(520)[0].lo, 1);
+        assert_eq!(old.rows_of(547).len(), 0);
+        assert_eq!(old.legacy.len(), 1);
+        let mut moved = old;
+        let before = moved.generation();
+        moved.see(520, 100, 4, "Sapling", 7);
+        assert!(moved.generation() > before, "naming a legacy row moves the stamp");
+        assert!(moved.teaches(520, 100, "Sapling"));
+        assert!(moved.legacy.is_empty());
+        let step = card_step(35.0);
+        let long = "North ".repeat(30);
+        let wrapped = wrap_lines(&[String::from("short"), long], 48.0, &mut text_px);
+        assert!(wrapped.len() > 2);
+        let rows = plate_rows(wrapped.len(), step);
+        assert!(16.0 * rows as f32 + 0.01 >= step * wrapped.len() as f32);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
