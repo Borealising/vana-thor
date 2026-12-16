@@ -100,6 +100,9 @@ struct Haptics {
     pattern: Obj,
     player: Option<Obj>,
     level: u16,
+    /// A level above 0 has been asked of this engine (applied or still waiting for the start): a system stop of it
+    /// is a loss, not the idle engine's pause.
+    wanted: bool,
 }
 
 /// GCExtendedGamepad's buttons as padsin's virtual numbers (gamepad::VIRTUAL by position: buttonA is the bottom
@@ -287,7 +290,7 @@ fn open(controller: Obj) -> Result<Haptics, String> {
         let alloc: objc2::rc::Allocated<AnyObject> = msg_send![class!(CHHapticPattern), alloc];
         let pattern: Option<Obj> = msg_send![alloc, initWithEvents: &*events, parameters: &*none, error: &mut err];
         let pattern = pattern.ok_or_else(|| error(err))?;
-        Ok(Haptics { controller, engine, state, asked: Instant::now(), pattern, player: None, level: 0 })
+        Ok(Haptics { controller, engine, state, asked: Instant::now(), pattern, player: None, level: 0, wanted: false })
     }
 }
 
@@ -380,6 +383,7 @@ pub fn rumble(level: u16) {
             }
         }
         let Some(s) = h else { return };
+        s.wanted |= level != 0;
         if s.state.load(Ordering::Acquire) != RUNNING {
             // Still starting: the next call applies the level.
             return;
@@ -441,7 +445,7 @@ pub fn warm() {
 }
 
 /// Lets go of an engine the system stopped or reset, or whose start failed or has not completed within START_LIMIT:
-/// each a loss for its controller, but for a stop of an engine that was not playing (the routine one, as the app
+/// each a loss for its controller, but for a stop of an engine no level was asked of (the routine one, as the app
 /// goes into the background), which only waits LOSS_FIRST and does not add to the losses in a row.
 fn settle(h: &mut Option<Haptics>, now: Instant) {
     let why = h.as_ref().and_then(|h| match h.state.load(Ordering::Acquire) {
@@ -454,7 +458,7 @@ fn settle(h: &mut Option<Haptics>, now: Instant) {
         && let Some(old) = h.take()
     {
         // Stopped on drop (a failure there is logged).
-        if old.level == 0 && old.state.load(Ordering::Acquire) == STALE {
+        if !old.wanted && old.state.load(Ordering::Acquire) == STALE {
             pause(&old.controller, why, now);
         } else {
             lose(&old.controller, why, now);
