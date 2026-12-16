@@ -138,6 +138,7 @@ mod gmdata;
 mod helpdesk;
 mod indi;
 mod inspect;
+mod jobdata;
 mod jobpoints;
 mod journal;
 mod keyitems;
