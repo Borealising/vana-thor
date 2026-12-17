@@ -1360,9 +1360,10 @@ pub fn card_layout(
     CardLayout { plate, close, title_n, body_clip, lines: out, drop_lines, drops, rows, content_h, max_scroll }
 }
 
-/// How long the compact card stays after the mob dies. A drop often arrives with the defeat line,
-/// and the treasure pool keeps that drop for the same five minutes. A despawn clears the card sooner.
-const CARD_HOLD: Duration = Duration::from_millis(super::thor_loot::POOL_MS as u64);
+/// How long the compact card stays after the mob dies: the drop window, long enough to see the defeat and its
+/// drop lines. Owner, Dec 17: the old five minutes (the treasure pool's time) kept it up far too long after a kill.
+/// A despawn or a new target clears it sooner.
+const CARD_HOLD: Duration = DROP_WINDOW;
 
 /// The targeted actor, as the compact card needs it. Not a copy of the whole entity.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2408,6 +2409,18 @@ mod tests {
         assert!(watch.follow(t0, 200, None, false, Some(&mob), true).is_none(), "the old zone's mob does not follow");
         let bee = MobSnap { id: 8, index: 1, name: "Bee".into(), ..hare(8, 1, 100) };
         assert_eq!(watch.follow(t0, 200, Some(&bee), true, Some(&mob), true).unwrap().id, 8);
+    }
+
+    #[test]
+    fn the_card_clears_about_ten_seconds_after_the_kill() {
+        // Owner, Dec 17: five minutes after the target died was far too long.
+        assert_eq!(CARD_HOLD, std::time::Duration::from_secs(10));
+        let t0 = std::time::Instant::now();
+        let mut watch = TargetWatch::new();
+        let dead = MobSnap { status: 3, hpp: 0, ..hare(2, 11, 0) };
+        assert!(watch.follow(t0, 100, Some(&dead), true, None, true).is_some());
+        assert!(watch.follow(t0 + std::time::Duration::from_secs(9), 100, Some(&dead), true, None, true).is_some());
+        assert!(watch.follow(t0 + std::time::Duration::from_secs(10), 100, Some(&dead), true, None, true).is_none());
     }
 
     #[test]
