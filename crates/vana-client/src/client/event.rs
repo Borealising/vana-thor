@@ -22,6 +22,12 @@ const TAU: f32 = std::f32::consts::TAU;
 pub const TALK_RANGE: f32 = 6.0;
 /// FUN_100ad2a0: unanswered 0x016 requests go again after 120 ticks.
 const ASK_AGAIN: f32 = 120.0;
+/// Ours (`actors_ready`): the send queue slots an event's actor asks leave to the game's own sends, and the send
+/// timer's datagrams that must have gone since an ask before it is repeated.
+const ASK_SPARE: usize = 6;
+const ASK_ROUNDS: u64 = 3;
+/// Ours (`repeat_asks`): an ask goes again after this many of its 120-tick periods whatever the datagrams say.
+const ASK_CEILING: f32 = 4.0;
 /// FUN_1008b680: an actor is turning while its drawn rotation is more than 16/4096 of a turn off.
 const TURN_GAP: f32 = TAU * 16.0 / 4096.0;
 
@@ -717,13 +723,20 @@ impl Live {
     }
 }
 
+/// One actor ask of an event's wait: the ticks before it may go again, and the first of the send timer's datagrams it
+/// can leave in (NetStats::rounds + 1 when asked).
+struct Asked {
+    ticks: f32,
+    round: u64,
+}
+
 /// An event waiting for its actors (FUN_100ad000 -> FUN_100ad460).
 pub struct Waiting {
     pub start: EventStart,
     blocks: Option<Vec<Block>>,
-    /// DAT_104755d8: indexes already asked for with 0x016, and the re-send timer DAT_10475ce8.
-    asked: HashSet<u16>,
-    timer: f32,
+    /// DAT_104755d8 and the re-send timer DAT_10475ce8: indexes asked for with 0x016, each with its own time
+    /// left and NetStats::rounds when it was asked (ours: retail has one ask out, so one timer).
+    asked: HashMap<u16, Asked>,
     /// Actors that took part already (+0x120 bit 8), exempt from the hide flags.
     pub joined: HashSet<u32>,
     since: Instant,
@@ -2632,8 +2645,7 @@ pub fn queue(w: &mut World, s: EventStart) {
     w.event_pending = Some(Box::new(Waiting {
         start: s,
         blocks: None,
-        asked: HashSet::new(),
-        timer: ASK_AGAIN,
+        asked: HashMap::new(),
         joined: HashSet::new(),
         since: Instant::now(),
         cancel: false,
@@ -2720,32 +2732,73 @@ fn actors_ready(w: &World, wt: &mut Waiting, ticks: f32, queued: &HashSet<u32>) 
     let model = |id: u32| has_model(w, id, queued);
     let blocks = wt.blocks.as_deref().unwrap_or_default();
     let waiting = first_waiting(blocks, ev, (w.my_id, w.my_index), &present, &model, &mut wt.joined);
-    // Not retail, which asks for the first missing actor and waits for it: every missing one is asked for at
-    // once. With LSB answering only the client's 400 ms datagrams, the San d'Oria opening (29 actors across the
-    // city) otherwise froze the player for 12 s before the event began.
-    let mut asked = 0;
+    // Not retail, which asks for the first missing actor and waits for it: as many as the send queue has room for,
+    // in block order (`next_asks`). With LSB answering only the client's 400 ms datagrams, one at a time froze the
+    // player 12 s before the San d'Oria opening (29 actors across the city). All at once, a dozen asks on top of a
+    // zone-in's own packets overflowed the send queue, whose gate refused the rest (FUN_100fc600 in build
+    // 30261204_0; the asks and an 0x01A after them were dropped, zone 258 event 0x161). MODLOG "Event actor asks
+    // and the send queue".
+    let mut missing = Vec::new();
     for b in blocks.iter().filter(|b| bound_block(b, ev)) {
         if let Some((id, index)) = resolve((w.my_id, w.my_index), b.actor)
             && !present(id)
-            && wt.asked.insert(index)
+            && !missing.contains(&index)
         {
-            let _ = w.net.commands.send(NetCommand::CharReq(index));
-            asked += 1;
+            missing.push(index);
         }
     }
-    if asked > 0 {
-        wt.timer = ASK_AGAIN;
-        log::info!("event {ev:#x}: asking for {asked} actors after {:.2} s", wt.since.elapsed().as_secs_f32());
+    // Acquire, then `waiting`: the count read is at least the one published for the round read (NetStats::rounds).
+    let rounds = w.net.stats.rounds.load(std::sync::atomic::Ordering::Acquire);
+    let free = super::net::queue_free(&w.net.stats);
+    let ask = next_asks(&missing, &wt.asked, rounds, free);
+    for &index in &ask {
+        wt.asked.insert(index, Asked { ticks: ASK_AGAIN, round: rounds + 1 });
+        let _ = w.net.commands.send(NetCommand::CharReq(index));
+    }
+    if !ask.is_empty() {
+        let n = ask.len();
+        log::info!("event {ev:#x}: asking for {n} actors after {:.2} s", wt.since.elapsed().as_secs_f32());
     }
     let ready = waiting.is_none();
     if !ready {
-        wt.timer -= ticks;
-        if wt.timer < 0.0 {
-            wt.asked.clear();
-            wt.timer = ASK_AGAIN;
-        }
+        repeat_asks(&mut wt.asked, ticks, rounds);
     }
     ready
+}
+
+/// The missing actors' indexes to ask for now, the first of `missing` (block order) not asked yet: as many as the
+/// send queue's room allows (`free`, the ordinary sends it last had room for, net::queue_free) less ASK_SPARE for
+/// the game's own sends, and less the asks made since the datagram before the last one, which that count may not
+/// hold yet (the net thread publishes it after each pass over its commands and after each datagram; an ask can
+/// miss the next datagram and go in the one after). Counted twice when it does hold them, which only slows the
+/// asks. With none of those and the room short of the spare, one ask still goes while two slots are free, so a
+/// queue that stays nearly full does not stall the event, and the last slot stays the game's.
+fn next_asks(missing: &[u16], asked: &HashMap<u16, Asked>, rounds: u64, free: usize) -> Vec<u16> {
+    let recent = asked.values().filter(|a| rounds <= a.round).count();
+    let mut room = free.saturating_sub(ASK_SPARE + recent);
+    if room == 0 && recent == 0 && free >= 2 {
+        room = 1;
+    }
+    missing.iter().filter(|i| !asked.contains_key(i)).take(room).copied().collect()
+}
+
+/// FUN_100ad2a0's repeat, per ask: an ask is forgotten (and so asked again) once its 120 ticks have passed and,
+/// ours, ASK_ROUNDS of the send timer's datagrams have gone since the first it can leave in. An ask leaves in the
+/// next datagram and its answer comes after the one that follows, so at the 2000 ms interval after a zone-in the
+/// 120 ticks pass first, and the repeat's answer then came after the event had started and put the server's look
+/// back over the event's (zone 258 event 0x161). At the settled 400 ms interval the three datagrams take less than
+/// the 120 ticks, so the period is retail's. Each ask has its own time (retail has one ask out, so one timer): a
+/// shared one, reset by each new ask, put off the repeat of an early ask while the later ones trickled out.
+///
+/// Past ASK_CEILING x 120 ticks an ask is forgotten whatever the datagrams say, so an ask the server ignored is still
+/// asked again while NetStats::rounds stands still (a datagram the size limit keeps leaving packets out of, one the
+/// coder cannot pack, a batch a mod empties).
+fn repeat_asks(asked: &mut HashMap<u16, Asked>, ticks: f32, rounds: u64) {
+    asked.retain(|_, a| {
+        a.ticks -= ticks;
+        let overdue = a.ticks < -(ASK_CEILING - 1.0) * ASK_AGAIN;
+        !overdue && (a.ticks >= 0.0 || rounds < a.round + ASK_ROUNDS)
+    });
 }
 
 /// FUN_1008b460's state byte (+0x1bc) is not 0: engaged or sheathing (states 1..3, 0x11, 6, 5), sitting down to
@@ -5050,6 +5103,59 @@ pub fn source_line(w: &mut World, source: u16, id: u16, num: [u32; 5], mode: u8,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An event asks for as many missing actors as the queue has room for, less ASK_SPARE and its own recent asks,
+    /// in block order; one ask still goes into a nearly full queue, never the last slot.
+    #[test]
+    fn asks_fit_the_queue_room() {
+        let at = |round| Asked { ticks: ASK_AGAIN, round };
+        let missing: Vec<u16> = (1..=12).collect();
+        let mut asked = HashMap::new();
+        // An idle queue (20 free): 14 could go, all 12 do.
+        assert_eq!(next_asks(&missing, &asked, 0, 20), (1..=12).collect::<Vec<_>>());
+        // A zone-in's 11 packets and the position's queued (9 free): three go.
+        let first = next_asks(&missing, &asked, 0, 9);
+        assert_eq!(first, [1, 2, 3]);
+        asked.extend(first.iter().map(|&i| (i, at(1))));
+        // Still in that round and the next, those three are counted, whether the count holds them or not.
+        assert!(next_asks(&missing, &asked, 0, 9).is_empty());
+        assert!(next_asks(&missing, &asked, 1, 9).is_empty());
+        // Two datagrams later the count holds what is still taken: 12 free, six go.
+        assert_eq!(next_asks(&missing, &asked, 2, 12), [4, 5, 6, 7, 8, 9]);
+        // A queue that stays nearly full: one ask with two slots free, none with one.
+        assert_eq!(next_asks(&missing, &asked, 2, 2), [4]);
+        assert!(next_asks(&missing, &asked, 2, 1).is_empty());
+        // Nothing missing.
+        assert!(next_asks(&[], &HashMap::new(), 0, 20).is_empty());
+    }
+
+    /// Each ask repeats on its own: after its 120 ticks and three of the send timer's datagrams, whatever was asked
+    /// later.
+    #[test]
+    fn each_ask_repeats_on_its_own() {
+        let mut asked =
+            HashMap::from([(1, Asked { ticks: ASK_AGAIN, round: 10 }), (2, Asked { ticks: ASK_AGAIN, round: 12 })]);
+        // 120 ticks pass with two datagrams: not yet (a zone-in's slow interval).
+        repeat_asks(&mut asked, 121.0, 12);
+        assert_eq!(asked.len(), 2);
+        // The third datagram: ask 1 goes again; ask 2, made later, waits for its own three.
+        repeat_asks(&mut asked, 1.0, 13);
+        assert_eq!(asked.keys().copied().collect::<Vec<_>>(), [2]);
+        repeat_asks(&mut asked, 1.0, 15);
+        assert!(asked.is_empty());
+        // No datagram counted at all: the ask goes again after four periods (480 ticks), not before.
+        let mut asked = HashMap::from([(4, Asked { ticks: ASK_AGAIN, round: 1 })]);
+        repeat_asks(&mut asked, 479.0, 0);
+        assert_eq!(asked.len(), 1);
+        repeat_asks(&mut asked, 2.0, 0);
+        assert!(asked.is_empty());
+        // Three datagrams within the 120 ticks (the settled interval): the ticks decide.
+        let mut asked = HashMap::from([(3, Asked { ticks: ASK_AGAIN, round: 0 })]);
+        repeat_asks(&mut asked, 60.0, 5);
+        assert_eq!(asked.len(), 1);
+        repeat_asks(&mut asked, 61.0, 6);
+        assert!(asked.is_empty());
+    }
 
     fn said(id: u32) -> Msg {
         let lines = vec![format!("line {id}")];

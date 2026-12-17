@@ -279,6 +279,11 @@ impl MapSession {
         self.unacked.iter().filter(|(_, p)| u16::from_le_bytes([p[0], p[1]]) & 0x1ff != 0x015).count()
     }
 
+    /// Sub-packets no datagram has carried yet (left for a later one by the size limit).
+    pub fn unsent(&self) -> usize {
+        self.unacked.iter().filter(|(sync, _)| *sync == 0).count()
+    }
+
     /// One datagram: the new sub-packets plus every earlier one the server has not acked; a new 0x015 replaces
     /// a queued one (retail rewrites its single 0x015 slot).
     pub fn send(&mut self, packets: &[Vec<u8>]) -> Result<()> {
@@ -575,6 +580,7 @@ mod tests {
         s.send(&slots).unwrap();
         assert!(s.bytes_out as usize <= MAX_DATAGRAM);
         assert_eq!(s.unacked.iter().map(|(sync, _)| *sync).collect::<Vec<_>>(), [1, 1, 1, 1, 1, 1, 0, 0, 0, 0]);
+        assert_eq!(s.unsent(), 4);
         let mut buf = [0u8; 4096];
         assert_eq!(server.recv(&mut buf).unwrap(), s.bytes_out as usize);
         s.send_last(&[build(0x00D, &[0; 4])]).unwrap();

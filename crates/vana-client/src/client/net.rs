@@ -1271,6 +1271,10 @@ pub struct NetStats {
     pub rate_ms: std::sync::atomic::AtomicU32,
     /// Send queue slots taken (sent and unacknowledged, queued, the position's), for `call_gate`'s room test.
     pub waiting: std::sync::atomic::AtomicU32,
+    /// The send timer's datagrams that left no sub-packet for a later one (`round_done`); a mod's injected batch is
+    /// not one, and a batch the mods hold counts when it goes. Bumped with Release after `waiting` is published, so
+    /// an Acquire load orders the `waiting` read after it.
+    pub rounds: std::sync::atomic::AtomicU64,
     /// Config `gm_window`: the zone-in asks a private server for the GM list (c2s 0x1F0).
     pub gm_window: std::sync::atomic::AtomicBool,
     /// The last sub-packet of each id each way (packets.last), kept while HOOK_LAST is set.
@@ -1402,6 +1406,12 @@ fn gate_open(last: Instant, now: Instant) -> bool {
 /// 0x0F2 (the ids FUN_100fa000 registers, FUN_100dddc0) may take the kept ones, up to 29 waiting.
 fn queue_room(id: u16, waiting: usize) -> bool {
     waiting < if matches!(id, 0x00C | 0x0F2) { QUEUE_SLOTS - 1 } else { QUEUE_SLOTS - QUEUE_KEPT + 1 }
+}
+
+/// The sends of an ordinary id `queue_room` would still give a slot, by the slots the net thread last published
+/// (NetStats::waiting, which counts the next packet's own place).
+pub fn queue_free(stats: &NetStats) -> usize {
+    (QUEUE_SLOTS - QUEUE_KEPT + 1).saturating_sub(stats.waiting.load(Relaxed) as usize)
 }
 
 const QUEUE_SLOTS: usize = 30;
@@ -2889,6 +2899,10 @@ impl Session<'_> {
                         self.map.send(&packets)?;
                         self.stats.sent.fetch_add(self.map.bytes_out - self.tx_seen, Relaxed);
                         self.tx_seen = self.map.bytes_out;
+                        // A timer datagram back from the mods (a mod's own batch, session 0, is not a round).
+                        if g == self.sess {
+                            self.round_done();
+                        }
                     }
                 }
                 // c2s 0x0B5 / 0x0B6 (FUN_100e3400 / the tell sender): the text in Shift-JIS, auto-translate blocks
@@ -3038,11 +3052,26 @@ impl Session<'_> {
                 self.stats.sent.fetch_add(self.map.bytes_out - self.tx_seen, Relaxed);
                 self.tx_seen = self.map.bytes_out;
             }
+            let sent_here = !hooked && self.away_out == 0;
             self.queue.clear();
             self.last_send = Instant::now();
-            self.publish_waiting();
+            if sent_here {
+                self.round_done();
+            } else {
+                self.publish_waiting();
+            }
         }
         Ok(())
+    }
+
+    /// After a timer datagram went: `waiting` published, then NetStats::rounds bumped with Release (a reader that
+    /// sees the round with Acquire sees that count or a later one), but only when the datagram left no sub-packet
+    /// for a later one (the size limit, `MapSession::unsent`): an ask is counted from the datagram that carried it.
+    fn round_done(&self) {
+        self.publish_waiting();
+        if self.map.unsent() == 0 {
+            self.stats.rounds.fetch_add(1, Ordering::Release);
+        }
     }
 }
 
