@@ -47,8 +47,10 @@ Nothing here is retail's: retail has no macOS client. It is about the device lay
   before anything has played the framework is not asked at all here, and no other pad gets an engine before it rumbles,
   and a pad's first pulse in the session can be shorter than the start and go unfelt (not covered). (Before the reviews
   of 2026-12-16: the engine started on the frame, blocking it; a failed start after a stop refused the controller for
-  the session; a stopped engine was not found.) Not seen in game: the first rumble since the change, the handlers
-  firing, a failed start.
+  the session; a stopped engine was not found.) Seen in game on the DualSense Edge (2026-12-17): a chat call's rumble
+  since the change, one after Cmd+Tab away and back (gamepad_background off), and one after the pad was turned off
+  and on. Not seen: whether the handlers fired on the way (the pad rumbles either way), a failed start, any of it
+  with gamepad_background on.
 - The rumble holds its level until the next call, as an XInput pad's motors hold what XInputSetState last set
   (retail's FUN_10007ae0 sets them through FUN_10008ed0, the `XInputSetState` that FUN_10008e10 loads): if the
   frames stop (a stall), the pad goes on at that level until they come again. Not checked: what retail's motors
@@ -58,7 +60,9 @@ Nothing here is retail's: retail has no macOS client. It is about the device lay
   both when the window closes and on AppKit's terminate (Cmd+Q, the Dock's Quit, logout; the process then exits
   without dropping `App`). `exiting` also empties the module's thread-locals, so their destructors, which run
   inside `exit()` on that path, make no Core Haptics call. Not covered: a crash in the middle of a rumble (whether
-  the system stops the event when the process ends was not checked). Not seen in game: none of these cases has been met.
+  the system stops the event when the process ends was not checked). Seen in game (2026-12-17): Cmd+Q in the middle of
+  a chat call's rumble, and the pad stopped. Not seen: closing the window, the Dock's Quit or a logout mid-rumble, and
+  a player let go while it plays.
 - A mute pad when the framework lists no pad with the extended profile still reads gilrs's state, as before: the
   last input gilrs read stays held. Releasing it there would also let go of a held stick on a pad that sends its
   standard report only on a change while it streams a vendor report (review, 2026-12-16).
