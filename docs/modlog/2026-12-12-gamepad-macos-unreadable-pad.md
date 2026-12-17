@@ -48,9 +48,9 @@ Nothing here is retail's: retail has no macOS client. It is about the device lay
   and a pad's first pulse in the session can be shorter than the start and go unfelt (not covered). (Before the reviews
   of 2026-12-16: the engine started on the frame, blocking it; a failed start after a stop refused the controller for
   the session; a stopped engine was not found.) Seen in game on the DualSense Edge (2026-12-17): a chat call's rumble
-  since the change, one after Cmd+Tab away and back (gamepad_background off), and one after the pad was turned off
-  and on. Not seen: whether the handlers fired on the way (the pad rumbles either way), a failed start, any of it
-  with gamepad_background on.
+  since the change, one after Cmd+Tab away and back (gamepad_background off), one after the pad was turned off and
+  on, and with gamepad_background on, a rumble while the client was in the background (Cmd+Tab away). Not seen:
+  whether the handlers fired on the way (the pad rumbles either way), a failed start.
 - The rumble holds its level until the next call, as an XInput pad's motors hold what XInputSetState last set
   (retail's FUN_10007ae0 sets them through FUN_10008ed0, the `XInputSetState` that FUN_10008e10 loads): if the
   frames stop (a stall), the pad goes on at that level until they come again. Not checked: what retail's motors
