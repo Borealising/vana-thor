@@ -13008,9 +13008,9 @@ impl App {
                         world.inv_free = Some(items::free_slots(world, items::INVENTORY));
                     }
                 }
-                NetEvent::ItemNum { container, index, count } => {
+                NetEvent::ItemNum { container, index, count, lock } => {
                     world.inv_flags &= !0x800;
-                    world.inv.count(container, index, count)
+                    world.inv.count(container, index, count, lock)
                 }
                 NetEvent::Item { container, index, id, count, ext, lock, price } => {
                     world.inv_flags &= !0x800;
