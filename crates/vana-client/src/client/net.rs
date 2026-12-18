@@ -2,7 +2,7 @@
 //! keeps the session alive with our position. Follows zone changes to the next server.
 
 use crate::lock::Locked;
-use crate::net::lobby::MapLogin;
+use crate::net::lobby::{MapLogin, resolve_redirect};
 use crate::net::map::clock::Clock;
 use crate::net::map::compress::Codec;
 use crate::net::map::session::{MapSession, SubPacket, build};
@@ -2156,6 +2156,9 @@ fn run(
                 let counter = u32::from_le_bytes(login.key[16..20].try_into().unwrap()).wrapping_add(2);
                 login.key[16..20].copy_from_slice(&counter.to_le_bytes());
                 addr = next;
+                if let SocketAddr::V4(v4) = &mut addr {
+                    v4.set_ip(resolve_redirect(*v4.ip(), login.lan_peer));
+                }
                 tx.send(NetEvent::Zoning)?;
             }
             Outcome::Done => return Ok(()),
