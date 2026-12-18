@@ -269,8 +269,42 @@ impl Character {
     }
 }
 
+// A single-host LAN server may advertise its own loopback to remote clients.
+fn lan_peer(server: Ipv4Addr, playonline: bool) -> Option<Ipv4Addr> {
+    (!playonline && server.is_private()).then_some(server)
+}
+
+pub(crate) fn resolve_redirect(ip: Ipv4Addr, peer: Option<Ipv4Addr>) -> Ipv4Addr {
+    peer.filter(|_| ip.is_loopback()).unwrap_or(ip)
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+
+    #[test]
+    fn lan_loopback_uses_lobby_host() {
+        for host in [Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(172, 16, 0, 1), Ipv4Addr::new(192, 168, 1, 1)] {
+            let peer = lan_peer(host, false);
+            assert_eq!(resolve_redirect(Ipv4Addr::LOCALHOST, peer), host);
+            assert_eq!(resolve_redirect(Ipv4Addr::new(127, 0, 0, 2), peer), host);
+            let other = Ipv4Addr::new(10, 1, 2, 3);
+            assert_eq!(resolve_redirect(other, peer), other);
+        }
+    }
+
+    #[test]
+    fn leave_other_sessions_unchanged() {
+        assert_eq!(lan_peer(Ipv4Addr::new(10, 0, 0, 1), true), None);
+        assert_eq!(lan_peer(Ipv4Addr::new(203, 0, 113, 1), false), None);
+        assert_eq!(lan_peer(Ipv4Addr::LOCALHOST, false), None);
+        assert_eq!(resolve_redirect(Ipv4Addr::LOCALHOST, None), Ipv4Addr::LOCALHOST);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MapLogin {
+    pub(crate) lan_peer: Option<Ipv4Addr>,
     pub char_id: u32,
     pub name: String,
     pub map: (Ipv4Addr, u16),
@@ -1138,7 +1172,8 @@ impl Lobby {
         }
 
         let pkt = self.read_view(0x0B, 0x48)?;
-        let ip = |o| Ipv4Addr::from(rd_u32(&pkt, o).to_le_bytes());
+        let lan_peer = lan_peer(self.server_ip, self.playonline());
+        let ip = |o| resolve_redirect(Ipv4Addr::from(rd_u32(&pkt, o).to_le_bytes()), lan_peer);
         // FUN_10115ea0 case 5: the 0x0B is taken, then data +0x144 == 0 fails the wait with the link's code 0x68.
         if !listed {
             return Err(Failed(NO_LIST_CODE).into());
@@ -1167,6 +1202,7 @@ impl Lobby {
         let mut old_key = [0u8; 20];
         old_key[16..].copy_from_slice(&key20[16..]);
         Ok(MapLogin {
+            lan_peer,
             // The record's (FUN_100ef1a0): +0xB << 16 | u16 +4.
             char_id: (rec[0xB] as u32) << 16 | rd_u16(&rec, 4) as u32,
             name: rd_name(&rec[12..28]),
