@@ -56,11 +56,13 @@
   with many missing actors, worst right after a login, while the send interval comes down from 2000 ms (the San
   d'Oria opening's 29 actors, 3.6 s all at once, estimated 9 to 11 s). The queue-room asks above hold back only when
   the queue is busy, which is when the overflow happened.
-- Seen in game with the first form of the asks above (e411ed52: one batch a datagram, the list cleared for all at
-  once, 2026-12-17): the zone-in to Mog Garden (zone 280 event 0x3e8, more missing actors than one batch) starts its
-  event; on LandSandBoat (mod-dev-utils' `//cs play 258 353`), zone 258 event 0x161 played with its actors in
-  costume, with the 12 asks at once, none refused, the event at 0.62 s and no second 0x00E to its actors. That
-  replay starts the event 8 s after the zone-in with the queue idle, so it does not recreate the full queue of the
-  case above. The form above: not seen in game yet. Not answerable from the client's code: whether the retail client
-  meets the packet order above (it asks for one actor at a time); a capture of the same scene on the retail client
-  would show it.
+- Seen in game with the form above (c1833631, 2026-12-18): the zone-in to Mog Garden (zone 280 event 0x3e8, 91
+  actors bound, more missing than one batch) starts and plays its event, ready after 12.3 s with eight batches (3,
+  then 14 a batch about every 0.8 s as slots came free, then 9) (the first form, e411ed52, took 13.8 s; upstream
+  does not start it); on LandSandBoat (mod-dev-utils' `//cs play 258 353`), zone 258 event 0x161 played with its
+  actors in costume, with the 12 asks at once, none refused, the event at 0.63 s and one 0x00E to each of its
+  actors. That replay starts the event 8 s after the zone-in with the queue idle, so it does not recreate the full
+  queue of the case above. Not seen in game: a login straight into an event with many missing actors (the San d'Oria
+  opening), where the send interval is still coming down from 2000 ms. Not answerable from the client's code:
+  whether the retail client meets the packet order above (it asks for one actor at a time); a capture of the same
+  scene on the retail client would show it.
