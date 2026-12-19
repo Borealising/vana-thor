@@ -1,7 +1,8 @@
 -- Exit Markers: Outline draws the footprint and posts only; Curtain draws a still sheet along the box's long middle,
 -- set on the floor under each column once per zone line (it stays put as we move; the road, not a wall's ledge, a post
--- on it or a roof over it), clear at the ground line, the top and both ends, its rows rising for every height; a zone
--- line shown stays shown 10 yalms past the range; without draw.quad it draws the outline.
+-- on it or a roof over it; never during an event; a line without a floor asked again), clear at the ground line, the
+-- top and both ends, its rows rising for every height; a zone line shown stays shown 10 yalms past the range; without
+-- draw.quad it draws the outline.
 
 E, tick, lines, quads, asks, ramp, wall, shape = {}, nil, {}, {}, 0, false, false, nil
 S = { on = true, style = "Outline", height = 3, range = 60 }
@@ -29,8 +30,10 @@ local function surfaces(x)
   if x > 14 then return { -3 } end
   return { 0.25 * x / 16 }
 end
+EV = nil
 game = {
   player = function() return { pos = me } end,
+  event = function() return EV end,
   -- One box 12 long (x) by 2 deep (z), its floor at y 0 (y down: it reaches 4 up from 2 below).
   zone_lines = function()
     return { {
@@ -218,6 +221,28 @@ shape = function(x)
 end
 on("a ramp under a roof", function(x) return math.max(-3.9, -0.5 * (x - 4)) end)
 shape = nil
+
+-- During an event (another area's collision may be loaded) no floor is worked out; after it, the zone's.
+EV = {}
+E.zone_change()
+local held = asks
+assert(count(quads) == 0, "a curtain drawn from floors found during an event")
+tick()
+assert(asks == held, "the floor was asked during an event")
+EV = nil
+tick()
+assert(count(quads) > 0 and asks > held, "no curtain once the event ended")
+
+-- No floor under the line: nothing drawn, and asked again, so a floor found later still gets its curtain.
+shape = function() return {} end
+E.zone_change()
+assert(count(quads) == 0, "a curtain over the void")
+held = asks
+tick()
+assert(asks > held, "a line without a floor was not asked again")
+shape = nil
+tick()
+assert(count(quads) > 0, "no curtain once its floor was found")
 
 -- A client without draw.quad (1.0.16 and older): Curtain and Both draw the outline and never call it.
 local quad = draw.quad

@@ -1,13 +1,13 @@
 ## Exit Markers: zone line curtains (ours, 2026-12-04)
 
-- Exit Markers 1.1.0 adds Marker Style (Outline, the old look and still the default; Curtain; Both) and Curtain Height
+- Exit Markers 1.1.1 adds Marker Style (Outline, the old look and still the default; Curtain; Both) and Curtain Height
   (1..8 yalms, 3). A curtain is one sheet standing along each zone line box's long middle: columns at most 1 yalm apart,
   each set on the floor under it once per zone line and zone (so it never moves as we walk), rows from the floor (clear)
   to the bright row (half the colour's alpha, 0.2 x the height up, kept between 0.4 and 0.6, so a bump between columns
   cuts the sheet where it is still faint) to 0.45 x the height (at least 0.1 over the bright row; 0.4 of its alpha) to
   the height (clear), and 3 yalms of fade at both ends. No texture and no animation. The idea is VanaCore's
   zonelines=fill; nothing of its code was used.
-- Clients without `draw.quad` (1.0.16 and older) show Curtain and Both as Outline, so the catalogue's 1.1.0 never
+- Clients without `draw.quad` (1.0.16 and older) show Curtain and Both as Outline, so the catalogue's 1.1.1 never
   calls it there.
 - The floor: the first surface below a yalm above the box's middle. `game.floor(x, z, y)` searches down from 2 above y
   (as feet settle), so it is asked from 2 below that point; else a roof up to 2 yalms above the point (a passage's)
@@ -23,7 +23,9 @@
   flattened to one side, and a flat ledge longer than the road would win over it; neither was seen at the gates
   checked. Neither lookup knows which way a face points, so under a closed solid (a ramp built as a block, its bottom
   face on the road) the sheet would stand on the bottom face, inside the block. A box with no floor under any column
-  (over the void) gets no curtain in that zone.
+  (over the void) gets no curtain and is asked again at the next refresh. No floor is worked out while an event runs:
+  ops 0x34 / 0x35 put the event area's collision in the ground `game.floor` and `game.raycast` read, with no zone
+  change to clear the cache (the zone lines stay the zone's).
 - A curtain once drawn stays drawn until 10 yalms past Marker Range, so one at the edge never pops on and off. Outline
   keeps 1.0.0's plain range (its output is unchanged).
 - New host call `draw.quad` (client/lua/draw.rs): four corners with a colour each, two triangles in the mods'
