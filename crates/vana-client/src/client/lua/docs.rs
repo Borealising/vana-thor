@@ -622,8 +622,29 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "audio",
         name: "play",
-        doc: "Plays a sound file from the mod's folder (16-bit PCM WAV, mono or stereo, any rate; or a game SeWave file) at the effects volume.",
+        doc: "Plays a sound file from the mod's folder (16-bit PCM WAV, mono or stereo, any rate; or a game SeWave file) at the effects volume, and returns the sound's handle.",
         params: &[("path", "string", ""), ("volume?", "number", "0..1, default 1")],
+        ret: "integer",
+    },
+    Func {
+        ns: "audio",
+        name: "playing",
+        doc: "Whether a sound this mod started with audio.play still plays (true from the call that started it).",
+        params: &[("handle", "integer", "what audio.play returned")],
+        ret: "boolean",
+    },
+    Func {
+        ns: "audio",
+        name: "stop",
+        doc: "Stops a sound this mod started with audio.play, at once.",
+        params: &[("handle", "integer", "what audio.play returned")],
+        ret: "",
+    },
+    Func {
+        ns: "audio",
+        name: "volume",
+        doc: "Changes the volume of a sound this mod started with audio.play, while it plays.",
+        params: &[("handle", "integer", "what audio.play returned"), ("volume", "number", "0..1")],
         ret: "",
     },
     Func {
@@ -2286,6 +2307,11 @@ pub const EVENTS: &[Event] = &[
         name: "settings_changed",
         doc: "The user changed one of the mod's settings (its Extras page, or /lua set).",
         args: &[("key", "string"), ("value", "any")],
+    },
+    Event {
+        name: "sound_end",
+        doc: "A sound started with audio.play has ended. how: finished (it ran out), stopped (audio.stop), taken (the mixer ended it to keep the mods' sounds to their share: a newer sound of a mod's took its place, or the limit on sounds at once dropped) or failed (it was not played). Every mod gets it for every mod's sounds: ignore a handle that is not yours.",
+        args: &[("handle", "integer"), ("how", "string")],
     },
     Event {
         name: "focus_change",

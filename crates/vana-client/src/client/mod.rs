@@ -9969,6 +9969,8 @@ impl App {
             if mods.started() {
                 mods.stop(w);
             }
+            // The mods' sounds go with the world too.
+            lua::audio::logout(&mut mods, self.audio.as_mut());
             self.lobby_mods = mods;
             self.line_hist = std::mem::take(&mut w.line_hist);
             // The modern chat's history for the next login (not retail).
@@ -10104,7 +10106,13 @@ impl App {
             }
             self.music_scene = MusicScene::None;
         }
-        let Some(a) = self.audio.as_mut() else { return };
+        let Some(a) = self.audio.as_mut() else {
+            // The Lua mods' sounds, with nothing to play them.
+            if let Phase::World(w) = &mut self.phase {
+                lua::audio::frame(&mut w.lua, None);
+            }
+            return;
+        };
         let scene = match &self.phase {
             _ if self.opening.is_some() => MusicScene::Opening,
             Phase::Login { .. } => MusicScene::Title,
@@ -10149,6 +10157,12 @@ impl App {
         // The zone's ambient loop, only in the world (world+0x20 is 0 elsewhere).
         let (se, scene) = if let Phase::World(w) = &self.phase { (w.ambient, w.scene) } else { (None, None) };
         a.ambient(se, scene);
+        // Ours, not retail's: outside the world nobody reads the mods' stolen handles (lua::audio::frame does, in
+        // it), and the mixer holds its alive list back until they fit. Steals left over from the last frames before
+        // a logout (every mod sound has been stopped by then) are dropped here instead.
+        if !matches!(self.phase, Phase::World(_)) {
+            a.stolen();
+        }
         if let Phase::World(w) = &mut self.phase {
             for (mask, level, ticks) in w.audio_cmds.drain(..) {
                 a.event_volume(mask, level, ticks);
@@ -10174,13 +10188,7 @@ impl App {
             }
             w.call_heard = a.call_heard();
             // The Lua mods' sounds.
-            for s in w.lua.sounds.drain(..) {
-                match s {
-                    lua::audio::Sound::File(bytes, level) => a.play_bytes(bytes, level),
-                    lua::audio::Sound::Se(id, level) => a.play_se(id, level),
-                    lua::audio::Sound::Ui(id) => a.play_ui_se(id),
-                }
-            }
+            lua::audio::frame(&mut w.lua, Some(a));
             let hour = w
                 .clock
                 .map(|(t, at)| crate::dat::weather::vana_minute(t, at.elapsed().as_secs_f32()) as u32 / 60)

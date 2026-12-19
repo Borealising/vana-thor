@@ -82,6 +82,14 @@ struct Task {
 const AMBIENT: u32 = 0xffff_ff00;
 /// The chat call's voice (FUN_100380f0's task keeps its handle at +0x38).
 const CALL: u32 = 0xffff_ff02;
+/// Handles of the Lua mods' own sounds (audio.play): ours, clear of the game's (entity and scheduler handles, and
+/// the fixed ones above).
+pub const MOD_HANDLES: std::ops::Range<u32> = 0x4d4f_0000..0x4d50_0000;
+/// The mixer priority of a Lua mod's sound. Ours, not retail's: the game's effects play at 0 and its ambient loops
+/// at 20000 (kept from stealing), so a mod's sound is above the first and below the second. An effect at 0 cannot
+/// take a mod sound's voice, so the mixer holds the mods' sounds together to half of the effects limit
+/// (`Cmd::PlaySe`). A sound of the game's at 20000 can, when no voice below a mod's is left to take.
+pub const MOD_PRIORITY: i32 = 10000;
 
 /// FUN_1024a1b0: a replaced flag-0x20 loop fades out over 0x96 sound steps (~2.5 s), in 60 Hz ticks for SeStop.
 const AMBIENT_FADE: i32 = 0x96 * 0x3c / 0x32;
@@ -90,7 +98,8 @@ pub struct Audio {
     /// Requests to the loader thread, which reads files and feeds the mixer in order.
     tx: Sender<Req>,
     pub status: Arc<Status>,
-    _out: output::Output,
+    /// The output stream, kept open. None only for a test's Audio.
+    _out: Option<output::Output>,
     /// Track wanted (DAT_10451008) and started (DAT_10451004).
     wanted: u32,
     playing: u32,
@@ -124,6 +133,8 @@ pub struct Audio {
     cur_vol: i32,
     /// Config-tool 0029: effects at once; a new one is dropped while that many play (FUN_10037510).
     pub max_se: u32,
+    /// The limit the mixer last had for the mods' share (`Cmd::ModShare`, ours): sent again when max_se changes.
+    mod_limit: u32,
     /// Voices asked for and not yet taken by the mixer: they count as playing.
     pending: std::cell::RefCell<std::collections::HashSet<u32>>,
     /// The last op 0x5c 0xb1 restart sent: another waits until the mixer has the track or 2 s pass (the loader reads
@@ -132,6 +143,48 @@ pub struct Audio {
 }
 
 impl Audio {
+    /// For tests: an Audio with no device, loader or mixer, and the channel its requests go to.
+    #[cfg(test)]
+    fn without_device() -> (Self, std::sync::mpsc::Receiver<Req>) {
+        let (tx, rx) = channel();
+        let a = Self {
+            tx,
+            status: Arc::new(Status::default()),
+            _out: None,
+            wanted: 0,
+            playing: 0,
+            task: None,
+            music: 1.0,
+            effects: 1.0,
+            tick_acc: 0.0,
+            event_se: 1.0,
+            event_stream: 1.0,
+            event_ui: 1.0,
+            call_level: 1.0,
+            event_zone: 1.0,
+            ambient_se: None,
+            ambient_level: 0,
+            ambient_handle: AMBIENT,
+            ambient_scene: None,
+            fades: [None; 4],
+            streams: Default::default(),
+            raw_levels: Default::default(),
+            applied: (1.0, 1.0, 1.0),
+            cur_vol: 0x7f,
+            max_se: 12,
+            mod_limit: 0,
+            pending: Default::default(),
+            restarted: None,
+        };
+        (a, rx)
+    }
+
+    /// The same for the tests of other modules; the channel is kept so that sending does not fail.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, impl Sized) {
+        Self::without_device()
+    }
+
     /// None when there is no output device; the game runs silent.
     pub fn open(ffxi_dir: PathBuf, device: Option<&str>, music: f32, effects: f32) -> Option<Self> {
         let status = Arc::new(Status::default());
@@ -149,7 +202,7 @@ impl Audio {
                 Some(Self {
                     tx,
                     status,
-                    _out: out,
+                    _out: Some(out),
                     wanted: 0,
                     playing: 0,
                     task: None,
@@ -171,6 +224,7 @@ impl Audio {
                     applied: (1.0, 1.0, 1.0),
                     cur_vol: 0x7f,
                     max_se: 12,
+                    mod_limit: 0,
                     pending: Default::default(),
                     restarted: None,
                 })
@@ -312,15 +366,36 @@ impl Audio {
         let _ = self.tx.send(Req::Se { id, level: lv });
     }
 
-    /// A sound file's bytes (WAV or SeWave, a Lua mod's) at a level 0..127 before the effects factor.
-    pub fn play_bytes(&mut self, bytes: Arc<[u8]>, level: i32) {
-        if self.status.voices.load(std::sync::atomic::Ordering::Relaxed) >= self.max_se {
-            return;
-        }
-        let lv = ((level as f32 * self.effects) as i32).clamp(0, 127) as u8;
-        log::debug!("mod sound: {} bytes at level {lv}", bytes.len());
-        let Some(dec) = decoder(bytes, "mod sound", 0) else { return };
-        let _ = self.tx.send(Req::Cmd(Cmd::PlaySe { dec, level: lv, pan: 0x40, priority: 0, handle: 0, limit: 0 }));
+    /// A sound file's bytes (WAV or SeWave, a Lua mod's) at a level 0..127 before the effects factor, under `handle`
+    /// (a MOD_HANDLES one) so the mod can stop it, set its level and ask whether it still plays. Ours, not retail's:
+    /// unlike the game's plain sound call it is not refused at the effects limit but takes a voice as play_voice
+    /// does (a line a mod speaks must not be lost to a busy fight), and it is counted alive from here on. It plays
+    /// at MOD_PRIORITY, above the game's effects (0), so a new effect on a full table takes another effect's voice
+    /// and not this one. The mods' sounds count against the effects limit
+    /// (config 0029) and together hold half of it at most, at least one voice: past that the mixer gives the new
+    /// one the oldest mod sound's voice, and takes back what a falling limit leaves them over it (`update`).
+    /// Its level follows the effects factor while it plays, as the game's voices do, and not the event channels.
+    /// False when the bytes could not be played.
+    pub fn play_bytes(&mut self, handle: u32, bytes: Arc<[u8]>, level: i32) -> bool {
+        let lv = self.voice_level_of(handle, level);
+        self.raw_levels.insert(handle, level);
+        log::debug!("mod sound {handle:#x}: {} bytes at level {lv}", bytes.len());
+        let Some(dec) = decoder(bytes, "mod sound", handle) else { return false };
+        self.pending.borrow_mut().insert(handle);
+        let _ = self.tx.send(Req::Cmd(Cmd::PlaySe {
+            dec,
+            level: lv,
+            pan: 0x40,
+            priority: MOD_PRIORITY,
+            handle,
+            limit: self.max_se as u8,
+        }));
+        true
+    }
+
+    /// A mod sound's level 0..127 before the effects factor (audio.volume).
+    pub fn mod_level(&mut self, handle: u32, level: i32) {
+        self.voice_level(handle, level);
     }
 
     /// A positioned effect voice (FUN_100370d0 -> FUN_10036130 -> cmd 2) under `handle`; level 0..127 before the
@@ -338,9 +413,12 @@ impl Audio {
         true
     }
 
-    /// A voice's level: world effects take the event's effect volume, the stream only mask 8.
+    /// A voice's level: world effects take the event's effect volume, the stream only mask 8. Ours: a Lua mod's
+    /// sound takes the effects factor alone (a line a mod speaks over a cutscene is not muted with the world).
     fn voice_level_of(&self, handle: u32, level: i32) -> u8 {
-        if self.streams.contains(&handle) {
+        if MOD_HANDLES.contains(&handle) {
+            ((level as f32 * self.effects) as i32).clamp(0, 127) as u8
+        } else if self.streams.contains(&handle) {
             ((level as f32 * self.effects * self.event_stream) as i32).clamp(0, 127) as u8
         } else {
             self.se_level(level)
@@ -361,6 +439,13 @@ impl Audio {
     pub fn voice_stop(&mut self, handle: u32, ticks: i32) {
         log::debug!("voice {handle:#x}: stop over {ticks}");
         self.send(Cmd::SeStop { handle, ticks });
+    }
+
+    /// Handles of the mods' sounds the mixer ended itself since the last call (ours, for the mods' `sound_end`),
+    /// each with whether it was never played (`Status::stolen`). Read it after `alive`: a handle that list has
+    /// lost is here by then.
+    pub fn stolen(&self) -> Vec<(u32, bool)> {
+        self.status.take_stolen()
     }
 
     /// Handles of the voices still playing, and those the mixer has not taken yet (a voice on its way counts as
@@ -527,12 +612,22 @@ impl Audio {
             self.restarted = None;
         }
         self.step_fades(dt * 60.0);
-        // Running effect voices follow the effects factor and the event channels.
+        // Ours: the mods' share follows the limit down (an event that raised it to 20 ends, the player lowers Sound
+        // Effect Channels), so their sounds already playing keep to half of the new one.
+        if self.mod_limit != self.max_se {
+            self.mod_limit = self.max_se;
+            self.send(Cmd::ModShare { limit: self.max_se as u8 });
+        }
+        // Running effect voices follow the effects factor and the event channels. The levels kept for voices that
+        // have ended go then, and when they pile up between changes (a mod's handles are not used again soon); the
+        // pile-up alone sends no levels.
         let factors = (self.effects, self.event_se, self.event_stream);
-        if factors != self.applied {
-            self.applied = factors;
+        if factors != self.applied || self.raw_levels.len() > 256 {
             let alive = self.alive();
             self.raw_levels.retain(|h, _| alive.contains(h));
+        }
+        if factors != self.applied {
+            self.applied = factors;
             let levels: Vec<(u32, i32)> = self.raw_levels.iter().map(|(h, l)| (*h, *l)).collect();
             for (handle, level) in levels {
                 let lv = self.voice_level_of(handle, level);
@@ -901,6 +996,96 @@ impl ZoneMusic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An Audio with no device, loader or mixer: its requests are read from the channel.
+    fn audio() -> (Audio, std::sync::mpsc::Receiver<Req>) {
+        Audio::without_device()
+    }
+
+    /// A silent WAV of 480 frames.
+    fn wav() -> Arc<[u8]> {
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36u32 + 960).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        for v in [1u16, 1] {
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+        w.extend_from_slice(&48000u32.to_le_bytes());
+        w.extend_from_slice(&96000u32.to_le_bytes());
+        for v in [2u16, 16] {
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&960u32.to_le_bytes());
+        w.resize(w.len() + 960, 0);
+        Arc::from(w)
+    }
+
+    /// The level commands sent since the last call, by handle.
+    fn levels(rx: &std::sync::mpsc::Receiver<Req>) -> Vec<(u32, u8)> {
+        rx.try_iter()
+            .filter_map(|r| match r {
+                Req::Cmd(Cmd::SeLevel { handle, level }) => Some((handle, level)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A mod's sound that is playing follows the effects slider (audio.volume's level times the factor), and not the
+    /// event's effect channel, which mutes the world's voices in a cutscene.
+    #[test]
+    fn mod_sound_follows_the_effects_factor() {
+        let (mut a, rx) = audio();
+        let (h, game) = (MOD_HANDLES.start, 7);
+        assert!(a.play_bytes(h, wav(), 127));
+        assert!(matches!(rx.try_recv(), Ok(Req::Cmd(Cmd::PlaySe { level: 127, handle, .. })) if handle == h));
+        a.play_voice(game, 1, 127, 0x40, false);
+        a.update(0.0);
+        assert_eq!(levels(&rx), vec![]);
+        a.set_volumes(1.0, 0.5);
+        a.update(0.0);
+        let mut got = levels(&rx);
+        got.sort();
+        assert_eq!(got, vec![(game, 63), (h, 63)]);
+        // audio.volume keeps the factor, and the level it set is the one a later slider change scales.
+        a.mod_level(h, 64);
+        assert_eq!(levels(&rx), vec![(h, 32)]);
+        a.set_volumes(1.0, 0.0);
+        a.update(0.0);
+        assert!(levels(&rx).contains(&(h, 0)));
+        // The event's effect channel at 0: the game's voice goes silent, the mod's keeps its level.
+        a.set_volumes(1.0, 1.0);
+        a.event_volume(1, 0.0, 0.0);
+        a.update(0.0);
+        let mut got = levels(&rx);
+        got.sort();
+        assert_eq!(got, vec![(game, 0), (h, 64)]);
+    }
+
+    /// The mixer is told the limit the mods' share is half of whenever it changes, and not otherwise.
+    #[test]
+    fn mod_share_limit_is_sent_when_it_changes() {
+        let (mut a, rx) = audio();
+        let shares = |rx: &std::sync::mpsc::Receiver<Req>| -> Vec<u8> {
+            rx.try_iter()
+                .filter_map(|r| match r {
+                    Req::Cmd(Cmd::ModShare { limit }) => Some(limit),
+                    _ => None,
+                })
+                .collect()
+        };
+        a.update(0.0);
+        a.update(0.0);
+        assert_eq!(shares(&rx), vec![12]);
+        a.max_se = 20;
+        a.update(0.0);
+        a.max_se = 12;
+        a.update(0.0);
+        a.update(0.0);
+        assert_eq!(shares(&rx), vec![20, 12]);
+    }
 
     /// The effects cache keeps the recently played to its budget; the one just read always stays; misses stay known.
     #[test]
