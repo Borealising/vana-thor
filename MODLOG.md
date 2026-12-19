@@ -993,3 +993,4 @@ dated fragments (`docs/agents/modlog.md`) and are folded into the area file that
 - Spell and ability list icons: the standard and HD sets (2026-11-07)
 - HUD portraits and speech bubbles (2026-11-07)
 - Modern UI on macOS: Hiragino Sans before Hiragino Sans GB (2026-12-01)
+- Modern UI: a JIS symbols face behind Fira (ours, 2026-12-18)

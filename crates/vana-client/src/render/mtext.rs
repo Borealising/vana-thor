@@ -1,8 +1,8 @@
-//! The modern UI's text inside the game UI's pass (while Modern is on): the bundled Fira Sans faces' glyphs, each
-//! rasterized once per size into one atlas uploaded as the UI image "mtext" (again whenever it grows); a string is
+//! The modern UI's text inside the game UI's pass (while Modern is on): the bundled Fira Sans faces' glyphs (the JIS
+//! symbols face's for a character Fira lacks), each rasterized once per size into one atlas uploaded as the UI image "mtext" (again whenever it grows); a string is
 //! its glyphs' quads. Sizes come from the layout-to-screen scale of the last frame, so glyphs are never minified much.
 
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, point};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -13,6 +13,8 @@ pub const TEXT_EM: f32 = 14.0;
 pub const TEXT_DY: f32 = -0.5;
 const REGULAR: &[u8] = include_bytes!("../../assets/fonts/FiraSans-Regular.ttf");
 const BOLD: &[u8] = include_bytes!("../../assets/fonts/FiraSans-SemiBold.ttf");
+/// Fira has none of the game's JIS symbols (U+266A, the menu triangles, ...): Noto Sans CJK JP's, cut to them.
+const SYMBOLS: &[u8] = include_bytes!("../../assets/fonts/NotoSansCJKjp-Symbols.otf");
 /// Raster sizes (em, px): the smallest at or above the size on screen.
 const BUCKETS: [u16; 10] = [10, 12, 14, 16, 20, 24, 28, 34, 42, 56];
 
@@ -51,8 +53,28 @@ fn atlas() -> &'static Mutex<Atlas> {
     })
 }
 
+/// The bundled faces, parsed once: regular, bold, symbols.
+fn fonts() -> &'static [FontRef<'static>; 3] {
+    static F: OnceLock<[FontRef<'static>; 3]> = OnceLock::new();
+    F.get_or_init(|| [REGULAR, BOLD, SYMBOLS].map(|b| FontRef::try_from_slice(b).expect("bundled font")))
+}
+
 fn face(f: Face) -> FontRef<'static> {
-    FontRef::try_from_slice(if f == Face::Bold { BOLD } else { REGULAR }).expect("bundled Inter")
+    fonts()[(f == Face::Bold) as usize].clone()
+}
+
+/// The font that draws `c`: the face, else the symbols face when it has the glyph and the face has none.
+fn pick(f: Face, c: char) -> (FontRef<'static>, GlyphId, bool) {
+    let font = face(f);
+    let id = font.glyph_id(c);
+    if id.0 == 0 {
+        let sym = &fonts()[2];
+        let s = sym.glyph_id(c);
+        if s.0 != 0 {
+            return (sym.clone(), s, true);
+        }
+    }
+    (font, id, false)
 }
 
 /// Screen pixels per layout pixel, from the last frame.
@@ -87,9 +109,8 @@ impl Atlas {
     }
 
     fn raster(&mut self, c: char, f: Face, px: u16) -> Option<Glyph> {
-        let font = face(f);
+        let (font, id, _) = pick(f, c);
         let scale = PxScale::from(px as f32);
-        let id = font.glyph_id(c);
         let adv = font.as_scaled(scale).h_advance(id);
         let Some(o) = font.outline_glyph(id.with_scale_and_position(scale, point(0.0, 0.0))) else {
             return Some(Glyph { at: [0; 4], off: [0.0; 2], adv });
@@ -130,17 +151,20 @@ fn bucket(em: f32) -> (u16, f32) {
 /// A string's width at `em` layout pixels.
 pub fn width(s: &str, f: Face, em: f32) -> f32 {
     let (px, k) = bucket(em);
-    let font = face(f);
-    let sf = font.as_scaled(PxScale::from(px as f32));
+    let scale = PxScale::from(px as f32);
     let mut prev = None;
     let mut w = 0.0;
     for c in s.chars() {
-        let id = sf.glyph_id(c);
-        if let Some(p) = prev {
+        let (font, id, sym) = pick(f, c);
+        let sf = font.as_scaled(scale);
+        // Kerning only between two glyphs of one font.
+        if let Some((p, psym)) = prev
+            && psym == sym
+        {
             w += sf.kern(p, id);
         }
         w += sf.h_advance(id);
-        prev = Some(id);
+        prev = Some((id, sym));
     }
     w * k
 }
@@ -156,11 +180,13 @@ pub fn layout(s: &str, f: Face, em: f32, x: f32, top: f32) -> (Vec<([f32; 4], [f
     let mut pen = 0.0f32;
     let mut prev = None;
     for c in s.chars() {
-        let id = sf.glyph_id(c);
-        if let Some(p) = prev {
-            pen += sf.kern(p, id);
+        let (font, id, sym) = pick(f, c);
+        if let Some((p, psym)) = prev
+            && psym == sym
+        {
+            pen += font.as_scaled(sf.scale).kern(p, id);
         }
-        prev = Some(id);
+        prev = Some((id, sym));
         let Some(g) = a.glyph(c, f, px) else { continue };
         if g.at[2] > 0 {
             let side = a.side as f32;
@@ -171,4 +197,23 @@ pub fn layout(s: &str, f: Face, em: f32, x: f32, top: f32) -> (Vec<([f32; 4], [f
         pen += g.adv;
     }
     (out, x + pen * k)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A character Fira lacks (the game's music note, a menu triangle) is drawn from the symbols face, not Fira's box.
+    #[test]
+    fn symbols_from_the_symbols_face() {
+        for c in ['♪', '▼', '▶'] {
+            assert_eq!(face(Face::Regular).glyph_id(c).0, 0, "Fira has {c} now");
+            let (_, id, sym) = pick(Face::Regular, c);
+            assert!(sym && id.0 != 0, "{c} not from the symbols face");
+        }
+        let (quads, end) = layout("fortunery? ♪", Face::Regular, 14.0, 0.0, 0.0);
+        assert_eq!(quads.len(), "fortunery?♪".chars().count());
+        assert!(end > width("fortunery? ", Face::Regular, 14.0));
+        assert!(!pick(Face::Bold, 'a').2);
+    }
 }
