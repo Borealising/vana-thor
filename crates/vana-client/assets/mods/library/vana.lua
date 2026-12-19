@@ -114,6 +114,8 @@
 ---@field mpp integer? our pet's MP %
 ---@field tp integer? our pet's TP
 ---@field pet_target integer? the server id our pet fights (s2c 0x068), when it has one
+---@field sub_animation_flag boolean? an NPC: the server's quest / status icon flag (0x00E u32 @0x28 bit 26)
+---@field sub_animation integer? an NPC: the wanted sub-animation 0..7 (0x00E @0x2A), when the flag is set or nonzero
 
 --- A party or alliance member (game.party).
 ---@class vana.Member

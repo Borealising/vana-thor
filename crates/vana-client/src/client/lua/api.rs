@@ -2047,6 +2047,12 @@ fn entity_in(
             t.set("pet_target", p.target)?;
         }
     }
+    if kind_name(e) == "npc" {
+        t.set("sub_animation_flag", e.sub_flag)?;
+        if e.sub_flag || e.sub[0] != 0 {
+            t.set("sub_animation", e.sub[0])?;
+        }
+    }
     Ok(t)
 }
 

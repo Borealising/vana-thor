@@ -1,0 +1,62 @@
+name = "Quest Indicator (test)"
+version = "0.1.12"
+description = "Test harness for NPC quest markers: server sub_animation overlays, optional quest-table glyphs, and //questmark debug."
+permissions = []
+
+[settings.overlay]
+type = "bool"
+default = true
+label = "Draw markers"
+help = "Draw quest markers above nearby NPCs (server subs and, later, quest-table lookups)."
+
+[settings.distance]
+type = "int"
+default = 40
+min = 10
+max = 80
+label = "Range (yalms)"
+help = "NPCs farther than this are skipped."
+
+[settings.offers]
+type = "bool"
+default = true
+label = "Show offer (!)"
+help = "When on, NPCs show ! for journal quests you have not started. The client cannot see fame or prerequisites — turn off to only show ? and … for active journal quests."
+
+[settings.mode]
+type = "enum"
+options = ["auto", "retail", "private"]
+default = "auto"
+label = "Server kind"
+help = "auto uses lobby playonline; retail trusts server subs more; private fills gaps from the quest table when present."
+
+[settings.show_sub]
+type = "bool"
+default = false
+label = "Show sub index"
+help = "Append the server's sub_animation number to the glyph (for mapping captures)."
+
+[settings.size]
+type = "number"
+default = 3
+min = 1
+max = 8
+label = "Marker size"
+help = "Scale of the marker text (draw.text size; 1 is small UI text)."
+
+[settings.lift]
+type = "number"
+default = 0.6
+min = 0
+max = 3
+label = "Height above head"
+help = "Extra yalms above the NPC model top to place the marker."
+
+[commands.questmark]
+help = "Quest marker test commands."
+args = ""
+forms = [
+  { args = "debug", help = "List nearby NPCs and server quest sub fields." },
+  { args = "overlay", help = "Toggle drawing markers on or off." },
+  { args = "reset", help = "Clear saved hidden-quest progress (e.g. tutorial) for this character." },
+]

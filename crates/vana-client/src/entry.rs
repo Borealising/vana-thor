@@ -771,6 +771,14 @@ enum Cmd {
         #[arg(long, default_value = "crates/vana-client/assets/mods/skillchain/data/skillchains.txt")]
         out: PathBuf,
     },
+    /// Regenerate the Quest Indicator mod's npc_quest.generated.lua from LandSandBoat quest scripts.
+    QuestmarkGen {
+        /// LandSandBoat checkout (scripts/quests, scripts/zones/*/npcs, scripts/globals/quests.lua).
+        #[arg(long)]
+        lsb: PathBuf,
+        #[arg(long, default_value = "crates/vana-client/assets/mods/quest-indicator/npc_quest/generated.lua")]
+        out: PathBuf,
+    },
     /// Print item records (name, flags, slots, jobs, level, description); --key: key items.
     ItemDump {
         #[arg(long, default_value = "en")]
@@ -1766,6 +1774,7 @@ pub fn entry() -> Result<()> {
             dat::msgshift::generate(&index, &lsb, &out)
         }
         Cmd::SkillchainGen { lsb, out } => dat::skillchains::generate(&lsb, &out),
+        Cmd::QuestmarkGen { lsb, out } => dat::questmark::generate(&lsb, &out),
         Cmd::MsgshiftMap { zone, ids } => {
             let index = dat::DatIndex::open(&config::Config::load().ffxi_dir())?;
             let shift = dat::msgshift::MsgShift::bundled().verified(&index);
