@@ -102,6 +102,9 @@ pub struct EntityUpdate {
     /// 0x00E u32 @0x28 bit 31 -> entity +0x130 bit 18 (FUN_100cd040): the character draws at half alpha, whatever the
     /// near-camera fade says. Cleared on our entity by 0x037.
     pub half_fade: Option<bool>,
+    /// Mask 0x04: entity +0x130 bit 0 = the 0x00E's u32 @0x28 bit 7 (FUN_1009b640, 30261204_0); the 0x00D clears it
+    /// (FUN_10099bd0). With it the actor's draw leaves out the viewport and occlusion test (client `box_shown`).
+    pub no_screen_test: Option<bool>,
     /// The face target's ActIndex, (u32 @0x18 >> 17) & 0x7fff with the position (actor +0x1f8; LSB facetarget).
     pub face: Option<u16>,
     /// Mask 0x04, u8 @0x28 bit 0x04 (LSB PetNewFlag; actor +0x12c bit 23): the model is made with 'spop'.
@@ -695,11 +698,12 @@ pub enum NetEvent {
     PetSync(Option<PetSync>),
     /// 0x01C: container sizes (ItemNum, 1 + size).
     ItemMax([u8; 18], [u16; 18]),
-    /// 0x01E: count of a slot (0 = emptied).
+    /// 0x01E: count of a slot (0 = emptied) and its LockFlg (@0xa).
     ItemNum {
         container: u8,
         index: u8,
         count: u32,
+        lock: u8,
     },
     /// 0x01F / 0x020: item in a slot.
     /// 0x01F / 0x020; 0x020 carries the 24-byte extdata (Attr @0x11).
@@ -1317,6 +1321,10 @@ pub struct NetStats {
     pub rate_ms: std::sync::atomic::AtomicU32,
     /// Send queue slots taken (sent and unacknowledged, queued, the position's), for `call_gate`'s room test.
     pub waiting: std::sync::atomic::AtomicU32,
+    /// The send timer's datagrams that left no sub-packet for a later one (`round_done`); a mod's injected batch is
+    /// not one, and a batch the mods hold counts when it goes. Bumped with Release after `waiting` is published, so
+    /// an Acquire load orders the `waiting` read after it.
+    pub rounds: std::sync::atomic::AtomicU64,
     /// Config `gm_window`: the zone-in asks a private server for the GM list (c2s 0x1F0).
     pub gm_window: std::sync::atomic::AtomicBool,
     /// The last sub-packet of each id each way (packets.last), kept while HOOK_LAST is set.
@@ -1553,6 +1561,12 @@ fn gate_open(last: Instant, now: Instant) -> bool {
 /// 0x0F2 (the ids FUN_100fa000 registers, FUN_100dddc0) may take the kept ones, up to 29 waiting.
 fn queue_room(id: u16, waiting: usize) -> bool {
     waiting < if matches!(id, 0x00C | 0x0F2) { QUEUE_SLOTS - 1 } else { QUEUE_SLOTS - QUEUE_KEPT + 1 }
+}
+
+/// The sends of an ordinary id `queue_room` would still give a slot, by the slots the net thread last published
+/// (NetStats::waiting, which counts the next packet's own place).
+pub fn queue_free(stats: &NetStats) -> usize {
+    (QUEUE_SLOTS - QUEUE_KEPT + 1).saturating_sub(stats.waiting.load(Relaxed) as usize)
 }
 
 const QUEUE_SLOTS: usize = 30;
@@ -1976,6 +1990,8 @@ fn entity(p: &SubPacket, kind: EntityKind) -> EntityUpdate {
         mon_stat: sub_flag.filter(|&f| !f && p.u8(0x20) & 1 == 0).map(|_| p.u8(0x2A) & 3),
         half_fade: (kind == EntityKind::Npc && flags & 0x04 != 0 && p.data.len() >= 0x2C)
             .then(|| p.u32(0x28) >> 31 != 0),
+        no_screen_test: (flags & 0x04 != 0 && p.data.len() >= 0x2C)
+            .then(|| kind == EntityKind::Npc && p.u32(0x28) & 0x80 != 0),
         hp_bits: (kind == EntityKind::Npc && flags & 0x04 != 0 && p.data.len() >= 0x2C)
             .then(|| (p.u8(0x22) & 1 != 0, p.u8(0x22) & 1 == 0 && p.u8(0x2B) & 0x20 != 0)),
         face: (flags & 1 != 0).then(|| ((p.u32(0x18) >> 17) & 0x7fff) as u16),
@@ -2049,6 +2065,7 @@ impl EntityUpdate {
             sub_flag: None,
             mon_stat: None,
             half_fade: None,
+            no_screen_test: None,
             face: None,
             modes: None,
             spawn_fx: None,
@@ -3077,7 +3094,12 @@ impl Session<'_> {
                 std::array::from_fn(|i| p.u8(4 + i)),
                 std::array::from_fn(|i| p.u16(0x24 + 2 * i)),
             ))?,
-            0x01E => self.tx.send(NetEvent::ItemNum { container: p.u8(8), index: p.u8(9), count: p.u32(4) })?,
+            0x01E => self.tx.send(NetEvent::ItemNum {
+                container: p.u8(8),
+                index: p.u8(9),
+                count: p.u32(4),
+                lock: p.u8(0xa),
+            })?,
             0x01F => self.tx.send(NetEvent::Item {
                 container: p.u8(0xa),
                 index: p.u8(0xb),
@@ -3182,6 +3204,10 @@ impl Session<'_> {
                         self.map.send(&packets)?;
                         self.stats.sent.fetch_add(self.map.bytes_out - self.tx_seen, Relaxed);
                         self.tx_seen = self.map.bytes_out;
+                        // A timer datagram back from the mods (a mod's own batch, session 0, is not a round).
+                        if g == self.sess {
+                            self.round_done();
+                        }
                     }
                 }
                 // c2s 0x0B5 / 0x0B6 (FUN_100e3400 / the tell sender): the text in Shift-JIS, auto-translate blocks
@@ -3355,14 +3381,29 @@ impl Session<'_> {
                 self.stats.sent.fetch_add(self.map.bytes_out - self.tx_seen, Relaxed);
                 self.tx_seen = self.map.bytes_out;
             }
+            let sent_here = !hooked && self.away_out == 0;
             self.queue.clear();
             if let Some(parked) = parked {
                 self.queue = parked;
             }
             self.last_send = Instant::now();
-            self.publish_waiting();
+            if sent_here {
+                self.round_done();
+            } else {
+                self.publish_waiting();
+            }
         }
         Ok(())
+    }
+
+    /// After a timer datagram went: `waiting` published, then NetStats::rounds bumped with Release (a reader that
+    /// sees the round with Acquire sees that count or a later one), but only when the datagram left no sub-packet
+    /// for a later one (the size limit, `MapSession::unsent`): an ask is counted from the datagram that carried it.
+    fn round_done(&self) {
+        self.publish_waiting();
+        if self.map.unsent() == 0 {
+            self.stats.rounds.fetch_add(1, Ordering::Release);
+        }
     }
 }
 

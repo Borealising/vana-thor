@@ -1,10 +1,11 @@
 //! The modern top bar: retail's titlewin, helpwind and netstat, run by their rules (client/hudtop.rs steps them and
-//! fills a TopView), each a panel as any other (placed, joined, shown per mode, in the layout editor): side by side
-//! along the screen's top in retail's places until moved, the help line joined to the title and the network to it.
+//! fills a TopView), each a panel as any other (placed, joined, shown per mode, in the layout editor) but taking no
+//! input outside the editor: side by side along the screen's top in retail's places until moved, the help line joined
+//! to the title and the network to it.
 
 use super::super::hudtop::TopView;
 use super::{Modern, Panels, STRONG};
-use egui::{Align2, Color32, Context, FontFamily, FontId, Painter, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, Context, FontFamily, FontId, Order, Painter, Pos2, Rect, Sense, Ui, pos2, vec2};
 
 /// Edge margin, bar height, the side boxes' width and the gaps, in points (retail: 16, 30, 112, 2 px).
 const PAD: f32 = 16.0;
@@ -37,6 +38,12 @@ pub(super) fn draw(p: &mut Panels, v: &TopView) {
     p.retail.insert("titlewin".into(), super::Place { x: PAD / sw, y: PAD / sh, ..Default::default() });
     let alpha = if editing { 1.0 } else { v.alpha };
     let (title_up, net_up) = (v.title_up || editing, v.net_up || editing);
+    // A box not up is not where it stood last frame: what is held to it (the help line) goes by its place at once.
+    for (up, k) in [(title_up, "titlewin"), (net_up, "netstat")] {
+        if !up {
+            m.rects.borrow_mut().remove(k);
+        }
+    }
     let mut drawn = Vec::new();
     // titlewin: the title, clipped to the box; the content is drawn whatever the fade.
     if title_up {
@@ -70,11 +77,17 @@ pub(super) fn draw(p: &mut Panels, v: &TopView) {
                 "Connection {}%: it falls while the server sends nothing.\nS {} / R {}: bytes sent and received a second.",
                 v.pct, v.sent, v.recv
             );
-            m.tip(ui, r, "Network", &body);
+            // Inert outside the editor: no window above it is the hover test there (layer_id_at skips it).
+            let free = |at: Pos2| ctx.layer_id_at(at).is_none_or(|l| l.order == Order::Background);
+            match ctx.input(|i| i.pointer.hover_pos()) {
+                _ if editing => m.tip(ui, r, "Network", &body),
+                Some(at) if r.contains(at) && free(at) => m.tip_at(ctx, at, "Network", &body),
+                _ => {}
+            }
         }));
     }
-    // What the boxes on the screen's top cover, for the windows on the top edge.
-    let span = drawn.into_iter().filter(|r| r.min.y <= screen.min.y + PAD + 1.0).reduce(|a, b| a.union(b));
+    // What the boxes at the screen's top (within a box's height of it) cover, for the windows on the top edge.
+    let span = drawn.into_iter().filter(|r| r.min.y <= screen.min.y + H).reduce(|a, b| a.union(b));
     m.top_bar
         .set(span.filter(|_| alpha > 0.0).map(|r| (Rect::from_min_max(pos2(r.min.x, screen.min.y), r.max), alpha)));
     // The pinned quest sits under the help line. The game already redraws this bar; the text is cached.
@@ -96,7 +109,7 @@ pub(super) fn draw(p: &mut Panels, v: &TopView) {
 
 /// One box `width` wide, H tall: its frame faded by `alpha`, `paint` given the frame's rect.
 fn boxed(p: &mut Panels, id: &str, width: f32, alpha: f32, paint: impl FnOnce(&Ui, Rect)) -> Option<Rect> {
-    let show = super::Show { size: vec2(width, 0.0), alpha, ..Default::default() };
+    let show = super::Show { size: vec2(width, 0.0), alpha, inert: true, ..Default::default() };
     p.show(id, show, |ui, room| {
         let mg = super::MARGIN;
         let (r, _) = ui.allocate_exact_size(vec2(room.x - mg.sum().x, H - mg.sum().y), Sense::hover());

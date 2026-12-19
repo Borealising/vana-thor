@@ -5,6 +5,29 @@ use super::super::game_ui::HudFace;
 use super::World;
 use mlua::{Lua, Table, Value};
 
+/// An image's picture.
+#[derive(Clone)]
+pub(in crate::client) enum Picture {
+    /// A PNG from the mod's folder: its texture key and pixels (w, h, RGBA).
+    Png { key: String, img: std::sync::Arc<(u32, u32, Vec<u8>)> },
+    /// A sprite of the game's interface art, drawn cell by cell (GameUi::hud_sprite).
+    Game { lib: String, index: usize },
+}
+
+/// An image's drawn size, with a game sprite in the current window style: its size on each axis the mod left unset.
+pub(in crate::client) fn image_size(
+    pic: &Picture,
+    w: f32,
+    h: f32,
+    sized: [bool; 2],
+    gu: &super::super::game_ui::GameUi,
+) -> (f32, f32, Option<std::rc::Rc<super::super::game_ui::HudSprite>>) {
+    let Picture::Game { lib, index } = pic else { return (w, h, None) };
+    let s = gu.hud_sprite(lib, *index);
+    let size = s.as_ref().map_or([w, h], |s| s.baked.size);
+    (if sized[0] { w } else { size[0] }, if sized[1] { h } else { size[1] }, s)
+}
+
 #[derive(Clone)]
 pub(in crate::client) enum Kind {
     /// `font` None follows the UI; an outline (its colour and width) or a drop shadow under the text.
@@ -39,12 +62,12 @@ pub(in crate::client) enum Kind {
         icon: super::window::Icon,
         size: f32,
     },
-    /// A PNG from the mod's folder: its texture key, pixels (w, h, RGBA), drawn size and tint.
+    /// A picture, its drawn size (`sized`: given by the mod, else a game sprite's current size) and tint.
     Image {
-        key: String,
-        img: std::sync::Arc<(u32, u32, Vec<u8>)>,
+        pic: Picture,
         w: f32,
         h: f32,
+        sized: [bool; 2],
         tint: [u8; 4],
     },
     /// The zone's map (the one the client shows here): centred on world (x, z) or on us, `span` map pixels across, at
@@ -469,12 +492,12 @@ fn apply(e: &mut Elem, t: &Table) -> mlua::Result<()> {
                 *alpha = t.get::<Option<f32>>("alpha").ok().flatten().map(|v| v.clamp(0.0, 1.0));
             }
         }
-        Kind::Image { w, h, tint, .. } => {
+        Kind::Image { w, h, sized, tint, .. } => {
             if let Some(v) = t.get::<Option<f32>>("w")? {
-                *w = v;
+                (*w, sized[0]) = (v, true);
             }
             if let Some(v) = t.get::<Option<f32>>("h")? {
-                *h = v;
+                (*h, sized[1]) = (v, true);
             }
             if let Some(v) = colour(t.get("colour")?)? {
                 *tint = v;
@@ -622,6 +645,45 @@ pub(super) fn load_png(
     Ok((format!("lua image {mod_id}/{path}#{:016x}", h.finish()), std::sync::Arc::new(img)))
 }
 
+/// Ours (not retail): a sprite of the game's interface art as an image's picture, from the player's game files as
+/// the client has them loaded: `lib` a sprite library's name ("menu    keytops3", padded or in any case), `index`
+/// the sprite in it. Its natural size, in sprite pixels.
+fn load_game(lua: &Lua, lib: &str, index: usize) -> mlua::Result<(Picture, [f32; 2])> {
+    let s = super::api::gu(lua)?
+        .hud_sprite(lib, index)
+        .ok_or_else(|| mlua::Error::runtime(format!("no game sprite {index} in {lib:?}")))?;
+    Ok((Picture::Game { lib: lib.to_string(), index }, s.baked.size))
+}
+
+/// An image's picture from its fields, with its natural size: `path` (a PNG of the mod's folder) or `game` with
+/// `index` (`load_game`); none when the fields name neither. `index` without `game` is an error, not a field passed
+/// over: hud.set with it alone would leave the picture as it was and say nothing.
+fn picture(
+    lua: &Lua,
+    src: &super::vm::Source,
+    mod_id: &str,
+    fields: &Table,
+) -> mlua::Result<Option<(Picture, [f32; 2])>> {
+    let index = fields.get::<Option<usize>>("index")?;
+    match (fields.get::<Option<String>>("path")?, fields.get::<Option<String>>("game")?) {
+        (Some(_), Some(_)) => Err(mlua::Error::runtime("an image takes path or game, not both")),
+        (_, None) if index.is_some() => {
+            Err(mlua::Error::runtime("index needs game: the sprite library the number is in"))
+        }
+        (Some(p), None) => {
+            let (key, img) = load_png(src, mod_id, &p)?;
+            let size = [img.0 as f32, img.1 as f32];
+            Ok(Some((Picture::Png { key, img }, size)))
+        }
+        (None, Some(lib)) => {
+            let index =
+                index.ok_or_else(|| mlua::Error::runtime("game needs index: the sprite's number in the library"))?;
+            load_game(lua, &lib, index).map(Some)
+        }
+        (None, None) => Ok(None),
+    }
+}
+
 /// A PNG's pixels as RGBA.
 pub(super) fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut d = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -647,10 +709,9 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
     t.set(
         "image",
         lua.create_function(move |lua, (id, spec): (String, Table)| {
-            let path: String = spec.get("path")?;
-            let (key, img) = load_png(&src, &mod_id, &path)?;
-            let (iw, ih) = (img.0 as f32, img.1 as f32);
-            put(lua, id, Kind::Image { key, img, w: iw, h: ih, tint: [255; 4] }, spec)
+            let (pic, [iw, ih]) = picture(lua, &src, &mod_id, &spec)?
+                .ok_or_else(|| mlua::Error::runtime("an image needs path (a PNG) or game and index (a game sprite)"))?;
+            put(lua, id, Kind::Image { pic, w: iw, h: ih, sized: [false; 2], tint: [255; 4] }, spec)
         })?,
     )?;
     let (src2, mod2) = (vm.src.clone(), vm.manifest.id.clone());
@@ -777,7 +838,7 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
         "set",
         lua.create_function(move |lua, (id, fields): (String, Table)| {
             let fields = super::api::unhooked(lua, &fields)?;
-            let png = fields.get::<Option<String>>("path")?.map(|p| load_png(&src3, &mod3, &p)).transpose()?;
+            let png = picture(lua, &src3, &mod3, &fields)?;
             let st = super::api::state(lua);
             let mut s = st.borrow_mut();
             let e = s
@@ -786,12 +847,11 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
                 .find(|x| x.id == id)
                 .ok_or_else(|| mlua::Error::runtime(format!("no HUD element {id:?}")))?;
             // A new picture: its size unless the fields give one.
-            if let Some((k, i)) = png {
-                let Kind::Image { key, img, w, h, .. } = &mut e.kind else {
-                    return Err(mlua::Error::runtime("path is an image's field"));
+            if let Some((p, size)) = png {
+                let Kind::Image { pic, w, h, sized, .. } = &mut e.kind else {
+                    return Err(mlua::Error::runtime("path and game are an image's fields"));
                 };
-                (*w, *h) = (i.0 as f32, i.1 as f32);
-                (*key, *img) = (k, i);
+                (*pic, [*w, *h], *sized) = (p, size, [false; 2]);
             }
             apply(e, &fields)
         })?,
@@ -885,6 +945,21 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
                 }
                 None => Ok(None),
             }
+        })?,
+    )?;
+    // Ours (not retail): a game sprite's size and where its bounds sit from its origin, for drawing it with its origin
+    // on a point as the game does (FUN_1011ff00) and keeping its shape when scaled.
+    t.set(
+        "sprite_info",
+        lua.create_function(|lua, (lib, index): (String, i64)| {
+            let gu = super::api::gu(lua)?;
+            let Some(s) = usize::try_from(index).ok().and_then(|i| gu.hud_sprite(&lib, i)) else { return Ok(None) };
+            let out = lua.create_table()?;
+            out.set("w", s.baked.size[0])?;
+            out.set("h", s.baked.size[1])?;
+            out.set("x", s.baked.origin[0])?;
+            out.set("y", s.baked.origin[1])?;
+            Ok(Some(out))
         })?,
     )?;
     g.set("hud", t)?;
@@ -1068,12 +1143,20 @@ pub(super) fn draw(gu: &mut super::super::game_ui::GameUi, w: &World, top: bool)
                 }
                 [x, y, mw, mh]
             }
-            Kind::Image { key, img, w: iw, h: ih, tint } => {
-                if !gu.has_image(key) {
-                    gu.image(key, img.0, img.1, img.2.clone());
-                }
+            Kind::Image { pic, w: iw, h: ih, sized, tint } => {
+                let (iw, ih, sprite) = image_size(pic, *iw, *ih, *sized, gu);
                 let (iw, ih) = (iw * k.0, ih * k.1);
-                gu.image_rect(key, x, y, iw, ih, tint.map(|c| c as f32 / 255.0));
+                let tint = tint.map(|c| c as f32 / 255.0);
+                match (pic, sprite) {
+                    (Picture::Png { key, img }, _) => {
+                        if !gu.has_image(key) {
+                            gu.image(key, img.0, img.1, img.2.clone());
+                        }
+                        gu.image_rect(key, x, y, iw, ih, tint);
+                    }
+                    (Picture::Game { .. }, Some(s)) => gu.hud_sprite_draw(&s, [x, y, iw, ih], tint),
+                    (Picture::Game { .. }, None) => {}
+                }
                 [x, y, iw, ih]
             }
             Kind::Icon { icon, size } => {

@@ -487,7 +487,9 @@ fn exp_bar(p: &Panels, id: &str, r: Rect, e: &ExpView) {
     let painter = p.over(id);
     let k = bar.height() / empty.size.y;
     let f = if e.next > 0 { (e.now as f32 / e.next as f32).clamp(0.0, 1.0) } else { 0.0 };
-    if m.theme.look.gauges == super::theme::Chrome::Neon && !m.art.overridden("gauges/experience_full") {
+    // A replaced fill (a mod's, the theme's) is drawn as that sprite in every style.
+    let neon = m.theme.look.gauges == super::theme::Chrome::Neon && !m.art.overridden("gauges/experience_full");
+    if neon {
         let mut q = painter.clone();
         q.multiply_opacity(a);
         let tint = e.capped.then(|| m.theme.color("experience_capped"));
@@ -495,7 +497,7 @@ fn exp_bar(p: &Panels, id: &str, r: Rect, e: &ExpView) {
     } else {
         painter.add(paint::faded(paint::nine_slice(&empty, bar, k, Color32::WHITE), a));
     }
-    if f > 0.0 && m.theme.look.gauges != super::theme::Chrome::Neon {
+    if f > 0.0 && !neon {
         let tint = if e.capped { m.theme.color("experience_capped") } else { Color32::WHITE };
         let clip = Rect::from_min_max(bar.min, pos2(bar.min.x + bar.width() * f, bar.max.y));
         painter
@@ -557,8 +559,6 @@ pub fn party_panel(
     let pets_h = pets.len() as f32 * (PET_ROW + 4.0);
     let height = cap + super::MARGIN.sum().y + 37.0 + strip + n * row_h + (n - 1.0) * 4.0 + pets_h;
     let mut clicked = None;
-    // Where each member's row is, for mods (ui.native.party_rows).
-    let mut drawn_rows = Vec::new();
     let show = super::Show {
         title: Some(Title { icon: None, text: title, note: note.as_deref(), name: false }),
         size: vec2(340.0, 0.0),
@@ -576,7 +576,6 @@ pub fn party_panel(
                 ui.add_space(4.0);
             }
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
-            drawn_rows.push((id.to_string(), row.slot, row.name.clone(), r));
             let sprite = if row.marked {
                 "controls/list_row_selected"
             } else if resp.hovered() {
@@ -739,12 +738,6 @@ pub fn party_panel(
     });
     if let (Some(e), Some(r)) = (exp, shown) {
         exp_bar(p, id, r, e);
-    }
-    if shown.is_some() {
-        // A mod's scale (ui.native.place) is put on the panel's layer after its rows are laid out.
-        let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique(("modern panel", id)));
-        let zoom = p.ctx.layer_transform_to_global(layer).unwrap_or_default();
-        p.party_rows.extend(drawn_rows.into_iter().map(|(panel, slot, name, r)| (panel, slot, name, zoom.mul_rect(r))));
     }
     clicked
 }

@@ -501,32 +501,9 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
         mail: None,
         gm_reply: false,
     };
-    let (mut changed, mut chat_font) = (false, opts.chat_font);
-    let mut p = Panels {
-        m,
-        ctx,
-        gu: None,
-        layout,
-        vis: Default::default(),
-        changed: &mut changed,
-        chat_font: &mut chat_font,
-        battle_in_all: &mut true,
-        condense: &mut true,
-        chat_hidden: &mut Vec::new(),
-        folded: &mut Default::default(),
-        scan_kinds: &mut 7,
-        this: Default::default(),
-        rooms: Default::default(),
-        party_rows: Vec::new(),
-        retail: Default::default(),
-        focus: Some("target"),
-        hidden: Vec::new(),
-        placed: Default::default(),
-        opacity: Default::default(),
-        editing: false,
-        fixed: Default::default(),
-        edges: Default::default(),
-    };
+    let mut ps = super::PanelState { chat_font: opts.chat_font, ..Default::default() };
+    let mut p = Panels::new(m, ctx, None, layout, &mut ps);
+    p.focus = Some("target");
     super::topbar::draw(&mut p, &top);
     // The chat window first, as the layer draws it: the location panel sits on it.
     let wh = [0x80, 0x80, 0x80, 0x80];
@@ -715,6 +692,13 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
         p.layout.insert("widescan".into(), super::Place { x: 0.55, edge: 1, ..Default::default() });
         super::extras::edge_sample(&mut p, "regime", "Training", false);
         super::extras::edge_sample(&mut p, "widescan", "Wide Scan", true);
+        // Tab groups of edge windows held by the left and the right edges.
+        for (host, tab, x) in [("timers_recasts", "timers_buffs", 0.0), ("minimap", "timers_debuffs", -0.001)] {
+            p.layout.insert(host.into(), super::Place { x, y: 0.3, ..Default::default() });
+            p.layout.insert(tab.into(), super::Place { tab: Some(host.into()), ..Default::default() });
+            super::extras::edge_sample(&mut p, host, host, false);
+            super::extras::edge_sample(&mut p, tab, tab, false);
+        }
     }
     if opts.list {
         list_sample(&mut p);
@@ -864,7 +848,7 @@ pub struct Opts {
     pub alliance: bool,
     /// Title rows with long notes.
     pub titles: bool,
-    /// Edge windows on the top edge under the top bar.
+    /// Edge windows on the top edge under the top bar, and tab groups of them held by the side edges.
     pub top_edge: bool,
 }
 

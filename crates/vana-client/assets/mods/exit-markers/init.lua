@@ -72,7 +72,8 @@ local function columns(i, z)
   end
   local key = z.name .. i
   local fl = floors[key]
-  if fl == false then return nil end
+  -- An event can load another area's collision (ops 0x34 / 0x35): its floors would be kept for the zone.
+  if not fl and game.event() then return nil end
   if not fl then
     fl = {}
     local function at(k) return lerp(a, b, l > 0 and ts[k] / l or 0) end
@@ -119,8 +120,7 @@ local function columns(i, z)
       end
     end
     if not best then
-      -- No floor under it at all (over the void): never drawn as a curtain in this zone.
-      floors[key] = false
+      -- No floor under it (over the void, or not loaded yet): not cached, asked again next refresh.
       return nil
     end
     fl = best

@@ -319,7 +319,7 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "hud",
         name: "image",
-        doc: "Creates or replaces an image from a PNG in the mod's folder: x, y, path, w and h (window pixels; default the image's size), colour (a tint).",
+        doc: "Creates or replaces an image from a PNG in the mod's folder (path), or from a sprite of the game's own menu art read from the player's game files (game: a sprite library's name, e.g. 'menu    keytops3', with index: the sprite's number in it; in place of path; only in the mod phase, not in a filter, a packet hook or an input filter): x, y, w and h (window pixels; default the image's size), colour (a tint).",
         params: &[("id", "string", ""), ("spec", "table", "")],
         ret: "",
     },
@@ -333,7 +333,7 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "hud",
         name: "set",
-        doc: "Changes an element's fields (only those given); false clears a colour; an image takes a new path. Every element also takes window: the HUD window it belongs to ('hud' by default; hud.opacity sets a window's opacity); tip: a string or {title, text}, a tooltip shown while the pointer rests on it (false removes it); and anchor: a modern panel's name (ui.native.panels), making x and y signed offsets from one of the panel's corners (corner: top_left (the default), top_right, bottom_left, bottom_right), so the element follows the panel, and stays where a hidden panel last was (false: the window again); and top = true: drawn over every window (a drag's ghost), taking no pointer. HUD elements draw under the panels: place them beside a panel, or where a hidden one was.",
+        doc: "Changes an element's fields (only those given); false clears a colour; an image takes a new path, or a new game and index (those only in the mod phase). Every element also takes window: the HUD window it belongs to ('hud' by default; hud.opacity sets a window's opacity); tip: a string or {title, text}, a tooltip shown while the pointer rests on it (false removes it); and anchor: a modern panel's name (ui.native.panels), making x and y signed offsets from one of the panel's corners (corner: top_left (the default), top_right, bottom_left, bottom_right), so the element follows the panel, and stays where a hidden panel last was (false: the window again); and top = true: drawn over every window (a drag's ghost), taking no pointer. HUD elements draw under the panels: place them beside a panel, or where a hidden one was.",
         params: &[("id", "string", ""), ("fields", "table", "")],
         ret: "",
     },
@@ -373,6 +373,13 @@ pub const FUNCS: &[Func] = &[
         doc: "Where an element was drawn last frame, in window pixels.",
         params: &[("id", "string", "")],
         ret: "{x: number, y: number, w: number, h: number}?",
+    },
+    Func {
+        ns: "hud",
+        name: "sprite_info",
+        doc: "A game sprite's size in sprite pixels (w, h; the current window style's for 'menu    win00') and its top-left from its origin, the point the game draws it from (x, y); nil when the library has no such sprite. Only in the mod phase, as hud.image's game.",
+        params: &[("game", "string", "a sprite library's name, as hud.image takes it"), ("index", "integer", "")],
+        ret: "{w: number, h: number, x: number, y: number}?",
     },
     Func {
         ns: "ui.native",
@@ -530,7 +537,7 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "ui.skin",
         name: "frame",
-        doc: "Changes a modern window frame (window_normal, window_focused, window_inactive, window_alert, window_tooltip): path, a PNG laid out as the pack's frame (a square of the frame's size, corners its corner inset, transparent inside; edges tile from the middle), and top / bottom, the interior's colours (any not given stay the pack's). false gives it back. Applies in the pack border style (Settings). Needs ui.native.",
+        doc: "Changes a modern window frame (window_normal, window_focused, window_inactive, window_alert, window_tooltip): path, a PNG laid out as the pack's frame (a square of the frame's size, corners its corner inset, transparent inside; edges tile from the middle), and top / bottom, the interior's colours (any not given stay the pack's). false gives it back. Drawn as given whatever the theme's frame style. Needs ui.native.",
         params: &[("name", "string", ""), ("frame", "{path: string?, top: table?, bottom: table?}|false", "")],
         ret: "",
     },
@@ -665,8 +672,29 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "audio",
         name: "play",
-        doc: "Plays a sound file from the mod's folder (16-bit PCM WAV, mono or stereo, any rate; or a game SeWave file) at the effects volume.",
+        doc: "Plays a sound file from the mod's folder (16-bit PCM WAV, mono or stereo, any rate; or a game SeWave file) at the effects volume, and returns the sound's handle.",
         params: &[("path", "string", ""), ("volume?", "number", "0..1, default 1")],
+        ret: "integer",
+    },
+    Func {
+        ns: "audio",
+        name: "playing",
+        doc: "Whether a sound this mod started with audio.play still plays (true from the call that started it).",
+        params: &[("handle", "integer", "what audio.play returned")],
+        ret: "boolean",
+    },
+    Func {
+        ns: "audio",
+        name: "stop",
+        doc: "Stops a sound this mod started with audio.play, at once.",
+        params: &[("handle", "integer", "what audio.play returned")],
+        ret: "",
+    },
+    Func {
+        ns: "audio",
+        name: "volume",
+        doc: "Changes the volume of a sound this mod started with audio.play, while it plays.",
+        params: &[("handle", "integer", "what audio.play returned"), ("volume", "number", "0..1")],
         ret: "",
     },
     Func {
@@ -2343,6 +2371,11 @@ pub const EVENTS: &[Event] = &[
         name: "settings_changed",
         doc: "The user changed one of the mod's settings (its Extras page, or /lua set).",
         args: &[("key", "string"), ("value", "any")],
+    },
+    Event {
+        name: "sound_end",
+        doc: "A sound started with audio.play has ended. how: finished (it ran out), stopped (audio.stop), taken (the mixer ended it to keep the mods' sounds to their share: a newer sound of a mod's took its place, or the limit on sounds at once dropped) or failed (it was not played). Every mod gets it for every mod's sounds: ignore a handle that is not yours.",
+        args: &[("handle", "integer"), ("how", "string")],
     },
     Event {
         name: "focus_change",

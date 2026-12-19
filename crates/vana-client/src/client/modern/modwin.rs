@@ -234,7 +234,7 @@ pub fn draw(p: &mut Panels, w: &mut World) {
         // One standing in for a built-in panel takes its id: its place, docking, /uimodes and hiding.
         let id = win.panel.clone().unwrap_or_else(|| format!("mod:{mod_id}:{}", win.id));
         if !win.title.is_empty() {
-            p.m.titles.borrow_mut().insert(id.clone(), win.title.clone());
+            p.m.set_title(&id, &win.title);
         }
         if id == "focus" && target_down {
             continue;
@@ -247,11 +247,6 @@ pub fn draw(p: &mut Panels, w: &mut World) {
         // Folding away after it closed: drawn only.
         if !win.open {
             continue;
-        }
-        // In front when ui.open asks for it (a command, another window's button, a repeat //calc), as a click on it
-        // brings it there. Only on that ask: a hover or a key moving the focus leaves the windows' order alone.
-        if w.lua.take_raise(&mod_id, &win.id) {
-            p.ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, egui::Id::unique(("modern panel", id.as_str()))));
         }
         // A click outside a popup closes it.
         if let Some(r) = shown
@@ -804,11 +799,10 @@ pub(super) fn body(
                 let shown = r.intersect(ui.clip_rect());
                 if shown.is_positive() {
                     let ppp = ctx.pixels_per_point();
-                    // Under the pointer, whether it is on top there: no panel or window over it (tips aside).
-                    let top = ctx.pointer_latest_pos().is_none_or(|q| {
-                        !shown.contains(q)
-                            || ctx.layer_id_at(q).is_none_or(|l| l == ui.layer_id() || l.order == egui::Order::Tooltip)
-                    });
+                    // Under the pointer, whether it is on top there: no panel, window or open list over it.
+                    let top = ctx
+                        .pointer_latest_pos()
+                        .is_none_or(|q| !shown.contains(q) || ctx.layer_id_at(q).is_none_or(|l| l == ui.layer_id()));
                     clicks.push(Click::CanvasAt(
                         i,
                         [r.min.x * ppp, r.min.y * ppp],
@@ -842,11 +836,10 @@ pub(super) fn body(
                     _ => {}
                 }
                 if let Some((x, y)) = at {
-                    // Any window or panel under the pointer (this one too): only the background layer is the HUD's.
-                    let covered = ctx.pointer_latest_pos().is_some_and(|q| {
-                        ctx.layer_id_at(q)
-                            .is_some_and(|l| !matches!(l.order, egui::Order::Background | egui::Order::Tooltip))
-                    });
+                    // Any window, panel or open list under the pointer (this one too): only the background layer is the HUD's.
+                    let covered = ctx
+                        .pointer_latest_pos()
+                        .is_some_and(|q| ctx.layer_id_at(q).is_some_and(|l| l.order != egui::Order::Background));
                     if resp.drag_started() {
                         clicks.push(Click::CanvasDrag(i, 0, x, y, covered));
                     } else if resp.drag_stopped() {

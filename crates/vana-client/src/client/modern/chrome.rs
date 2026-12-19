@@ -15,21 +15,19 @@ pub enum Scale {
 
 /// The control `name` ("controls/button_normal" ...) over `r`; a tint other than white dims it.
 pub fn nine(p: &Painter, m: &Modern, name: &str, r: Rect, scale: Scale, tint: Color32) {
-    if m.theme.look.controls == Chrome::Neon && !m.art.overridden(name) {
+    let drawn: Option<fn(&Painter, &Modern, &str, Rect) -> bool> = match m.theme.look.controls {
+        Chrome::Neon => Some(neon::control),
+        Chrome::Retail => Some(super::retail::control),
+        Chrome::Pack => None,
+    };
+    if let Some(draw) = drawn
+        && !m.art.overridden(name)
+    {
         let mut q = p.clone();
         if tint != Color32::WHITE {
             q.multiply_opacity(0.55);
         }
-        if neon::control(&q, m, name, r) {
-            return;
-        }
-    }
-    if m.theme.look.controls == Chrome::Retail && !m.art.overridden(name) {
-        let mut q = p.clone();
-        if tint != Color32::WHITE {
-            q.multiply_opacity(0.55);
-        }
-        if super::retail::control(&q, m, name, r) {
+        if draw(&q, m, name, r) {
             return;
         }
     }

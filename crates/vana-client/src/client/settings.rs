@@ -1214,13 +1214,12 @@ const COMPANION_ROWS: &[SRow] = &[
     ),
 ];
 
-/// `in_game`: the volumes are the Gameplay page's there, so the Sound page leaves them out. `modern`: the minimap's and
-/// the Timers' place and size are set by dragging them there, so those rows are left out.
 /// Rows only the modern UI's Config page shows (it groups rows by name; no classic page holds them).
 const MODERN_ONLY: &[SRow] = &[
     row(
         "Theme",
-        "How the modern windows look. Themes are folders in the themes folder of the game's data (not retail).",
+        "How the modern windows look. Themes are folders or .toml files in the themes folder of vana-client's data (not \
+         retail).",
         Val::ModernTheme,
         &[],
         When::Now,
@@ -1236,6 +1235,8 @@ const MODERN_ONLY: &[SRow] = &[
     ),
 ];
 
+/// `in_game`: the volumes are the Gameplay page's there, so the Sound page leaves them out. `modern`: the minimap's and
+/// the Timers' place and size are set by dragging them there, so those rows are left out.
 fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] {
     use Val::*;
     use When::*;

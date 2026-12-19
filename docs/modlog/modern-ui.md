@@ -533,3 +533,18 @@ lua/hud.rs (Kind::Portrait, Kind::Bubble, bubble_tris).
   (Hiragino Sans, the Japanese face macOS ships beside it) has the symbol and the kana and kanji, and is now tried
   first; GB stays after it.
 - Checked with CoreText (the face's character set) and seen in game: the line ends in the note.
+
+## Modern UI: a JIS symbols face behind Fira (ours, 2026-12-18)
+
+- The game's JIS symbols decode to the right code points (`81 F4` U+266A, `81 A2`..`81 A5` △ ▲ ▽ ▼; modern menus also
+  write ▶), but Fira Sans has none of them and JetBrains Mono lacks ♪ ★ ※. egui's own fonts lack them too, so without
+  a system Japanese face (`CJK`; none on a bare Linux or on Android) the log and menus drew a missing-glyph box.
+- assets/fonts/NotoSansCJKjp-Symbols.otf (8 KB, OFL): Noto Sans CJK JP cut with pyftsubset to the 89 characters of
+  JIS rows 1..8 (Shift-JIS `81 40`..`84 BE`) at U+2000 and up that Fira lacks, kana and full-width forms left out, plus
+  ▶ ◀. Inter SemiBold was tried first: its ♪ is heavier than the text and has no side bearing, so it sat on the comma;
+  the CJK face's full-width glyphs match the weight and keep their space (what a system CJK face drew before).
+- modern/theme.rs: the face (`SYMBOLS`) stands second in every family, right behind its first face, so egui takes from
+  it only what that face lacks. render/mtext.rs (game-window text in the modern face): a character whose Fira glyph is
+  `.notdef` is drawn from it; kerning only between glyphs of one font.
+- Live (LSB, Lnxcsfix, modern UI): Sweepstox's song in Lower Jeuno ends each line in ♪, and a server line of `81 F4`,
+  `81 A2`..`81 A5`, `81 9A`, `81 A6` draws ♪ △ ▲ ▽ ▼ ★ ※.

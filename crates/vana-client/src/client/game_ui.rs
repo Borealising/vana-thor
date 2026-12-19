@@ -377,6 +377,30 @@ fn icon_size(k: usize) -> (f32, f32) {
     super::chaticons::get(k).map_or((14.0, 14.0), |(w, h, _)| (14.0 * w as f32 / h.max(1) as f32, 14.0))
 }
 
+/// Ours: a game sprite a mod's HUD draws (lua::hud::Picture::Game), baked in the window style `style`, and each
+/// cell's texture key ("lua game sprite <library>#<index>.<cell>#<hash of its texels>").
+pub struct HudSprite {
+    pub style: usize,
+    pub baked: crate::dat::ui::BakedSprite,
+    pub keys: Vec<String>,
+}
+
+/// A library's name as UiFile::lib finds it (trailing blanks dropped, lower case, lang_lib's renames), so every
+/// spelling of one library shares its HUD sprites.
+fn hud_lib_name(lib: &str) -> String {
+    let name = lib.trim_end().to_ascii_lowercase();
+    crate::dat::ui::lang_lib(&name).map_or(name.clone(), str::to_string)
+}
+
+/// A HUD game sprite cell's texture key; the part before the last '#' names the cell, which GameUi::image retires
+/// older texels by.
+pub fn hud_sprite_key(lib: &str, index: usize, cell: usize, rgba: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    rgba.hash(&mut h);
+    format!("lua game sprite {lib}#{index}.{cell}#{:016x}", h.finish())
+}
+
 pub struct GameUi {
     data: GameUiData,
     renderer: Option<UiRenderer>,
@@ -388,8 +412,10 @@ pub struct GameUi {
     batch: UiBatch,
     /// The modern frame for the retail windows (made on first use; None inside when the pack has none).
     modern_frame: Option<Option<crate::render::ui::ModernFrame>>,
-    /// The theme the modern skin is made from (config `modern_theme`).
+    /// The theme the modern skin is made from (config `modern_theme`), and the modern layer's read of it that it was
+    /// made from (Modern::theme_read: an edit on disk reads it again).
     skin_theme: String,
+    skin_read: u64,
     /// A Retro theme's window style: the game windows wear it while Modern is on.
     retro_style: Option<usize>,
     skin_on: bool,
@@ -434,6 +460,8 @@ pub struct GameUi {
     temp_swept: std::time::Instant,
     /// The startup images a style replaced, for reset_style.
     style_saved: std::collections::HashMap<String, crate::dat::ui::UiImage>,
+    /// Game sprites a mod's HUD draws (hud_sprite), by library and index.
+    hud_sprites: std::cell::RefCell<std::collections::HashMap<(String, usize), std::rc::Rc<HudSprite>>>,
     /// The pointer is over an enabled item (mouse cursor kind 1); set by the windows' hit tests, cleared when the
     /// pointer moves.
     pub hover: std::cell::Cell<bool>,
@@ -598,7 +626,8 @@ impl GameUi {
             views: Vec::new(),
             batch: UiBatch::default(),
             modern_frame: None,
-            skin_theme: "Bronze".into(),
+            skin_theme: crate::config::DEFAULT_THEME.into(),
+            skin_read: 0,
             retro_style: None,
             skin_on: false,
             modern_scale: 1.0,
@@ -620,6 +649,7 @@ impl GameUi {
             temp_seen: Default::default(),
             temp_swept: std::time::Instant::now(),
             style_saved: Default::default(),
+            hud_sprites: Default::default(),
             hover: Default::default(),
             off_parts: Default::default(),
             ptr_hover: Default::default(),
@@ -2119,7 +2149,7 @@ impl GameUi {
         }
     }
 
-    /// Window style `k`'s art (its own file's, whatever style the game windows use) and the hand's: the modern layer's
+    /// Window style `k`'s art (its file's, whatever style the game windows use) and the hand's: the modern layer's
     /// Retro chrome.
     pub fn retro_art(&self, k: usize) -> Option<super::modern::RetroSource<'_>> {
         let f = self.data.styles.get(k)?;
@@ -2132,7 +2162,7 @@ impl GameUi {
     }
 
     /// The window style in the world: the classic UI's Config choice (`config`, 0x12); with Modern on, the theme's (a
-    /// Retro theme's own, else the first). The two UIs never share it.
+    /// Retro theme's, else the first). The two UIs never share it.
     pub fn world_style(&mut self, config: usize) {
         let k = if self.skin_on { self.retro_style.unwrap_or(0) } else { config };
         self.set_style(k);
@@ -2359,10 +2389,11 @@ impl GameUi {
 
     /// Uploads an RGBA image under `name` once (item icons). A mod's image (lua::hud::load_png, "<file>#<hash of its
     /// bytes>") marks the same file's older contents stale, so editing and reloading a mod doesn't pile textures up;
-    /// render frees a stale one only when its batch doesn't draw it (two versions shown at once both stay).
+    /// render frees a stale one only when its batch doesn't draw it (two versions shown at once both stay). A mod's
+    /// game sprite's cells (hud_sprite_key, "<library>#<index>.<cell>#<hash of its texels>") do the same.
     pub fn image(&mut self, name: &str, w: u32, h: u32, rgba: Vec<u8>) {
         if self.images.insert(name.to_string()) {
-            if name.starts_with("lua image ")
+            if (name.starts_with("lua image ") || name.starts_with("lua game sprite "))
                 && let Some((file, _)) = name.rsplit_once('#')
             {
                 self.stale.retain(|n| n != name);
@@ -2469,8 +2500,17 @@ impl GameUi {
         }
     }
 
+    /// The modern layer read its theme again (`read`, Modern::theme_read; a file edited on disk): the skin is made
+    /// again from it.
+    pub fn skin_reread(&mut self, read: u64) {
+        if std::mem::replace(&mut self.skin_read, read) != read && self.modern_frame.is_some() {
+            self.modern_frame = None;
+            self.modern_skin(self.skin_on);
+        }
+    }
+
     /// While Modern is on the retail windows' frames are the modern UI's by its theme (made and uploaded once per
-    /// theme): the theme's frame, or the game's own under a theme drawn with it (Retro).
+    /// theme): the theme's frame, or the game's under a theme drawn with it (Retro).
     pub fn modern_skin(&mut self, on: bool) {
         if on && self.modern_frame.is_none() {
             let tex = format!("modern frame {}", self.skin_theme);
@@ -2910,6 +2950,41 @@ impl GameUi {
     /// A menu sprite as straight RGBA, for the modern layer's textures.
     pub fn sprite_rgba(&self, lib: &str, index: usize) -> Option<(u32, u32, Vec<u8>)> {
         self.data.lobby.sprite_rgba(lib, index)
+    }
+
+    /// Ours: game sprite `index` of library `lib` for a mod's HUD, in the current window style (whose library,
+    /// "menu    win00", is the style file's, not the lobby's); baked once per style. None: no such sprite.
+    pub fn hud_sprite(&self, lib: &str, index: usize) -> Option<std::rc::Rc<HudSprite>> {
+        let key = (hud_lib_name(lib), index);
+        if let Some(s) = self.hud_sprites.borrow().get(&key).filter(|s| s.style == self.style_index) {
+            return Some(s.clone());
+        }
+        let l = if self.data.style.name == key.0 { &self.data.style } else { self.data.lobby.lib(&key.0)? };
+        let baked = l.sprites.get(index)?.bake(&self.data.lobby.images)?;
+        let keys = baked.cells.iter().enumerate().map(|(k, c)| hud_sprite_key(&key.0, index, k, &c.rgba)).collect();
+        let s = std::rc::Rc::new(HudSprite { style: self.style_index, baked, keys });
+        self.hud_sprites.borrow_mut().insert(key, s.clone());
+        Some(s)
+    }
+
+    /// Ours: a mod's HUD game sprite over `r` (x, y, w, h), its cells tinted by `tint` (straight, 1.0 full) and faded
+    /// by the window's opacity; a plain multiply on the baked texels in every blend.
+    pub fn hud_sprite_draw(&mut self, s: &HudSprite, r: [f32; 4], tint: [f32; 4]) {
+        use crate::dat::ui::CellBlend;
+        use crate::render::ui::Blend;
+        let (kx, ky) = (r[2] / s.baked.size[0], r[3] / s.baked.size[1]);
+        for (c, key) in s.baked.cells.iter().zip(&s.keys) {
+            if !self.has_image(key) {
+                self.image(key, c.size[0], c.size[1], c.rgba.clone());
+            }
+            let corners = c.corners.map(|p| [r[0] + p[0] * kx, r[1] + p[1] * ky]);
+            let blend = match c.blend {
+                CellBlend::Over => Blend::Alpha,
+                CellBlend::Add => Blend::Add,
+                CellBlend::Subtract => Blend::Subtract,
+            };
+            self.batch.push_textured(key, blend, corners, c.uv, tint);
+        }
     }
 
     /// A status icon's pixels (the modern layer's copy).
@@ -3879,6 +3954,27 @@ fn faq_hand_frame(frames: f32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{Focus, PtrMove, Walk, cursor_warp_due, faq_hand_frame, raise_in, under_high_layers};
+
+    /// A HUD sprite cell's key changes with its texels (a window style's textures change under it) and keeps its
+    /// library, index and cell before the last '#', which GameUi::image retires the older texture by.
+    #[test]
+    fn hud_sprite_key_has_its_texels() {
+        let k = |cell: usize, px: &[u8]| super::hud_sprite_key("menu    keytops3", 516, cell, px);
+        let (a, b) = (k(0, &[0, 0, 0, 255]), k(0, &[255, 0, 0, 255]));
+        assert_eq!(a, k(0, &[0, 0, 0, 255]));
+        assert_ne!(a, b);
+        assert_eq!(a.rsplit_once('#').unwrap().0, "lua game sprite menu    keytops3#516.0");
+        assert_eq!(a.rsplit_once('#').unwrap().0, b.rsplit_once('#').unwrap().0);
+        assert_ne!(k(1, &[0, 0, 0, 255]).rsplit_once('#').unwrap().0, a.rsplit_once('#').unwrap().0);
+    }
+
+    /// Every spelling of a library is one HUD sprite: padded to 16 bytes, any case, lang_lib's renames.
+    #[test]
+    fn hud_lib_names() {
+        assert_eq!(super::hud_lib_name("MENU    Keytops3"), "menu    keytops3");
+        assert_eq!(super::hud_lib_name("menu    frames  "), "menu    framesus");
+        assert_eq!(super::hud_lib_name("menu    framesus"), "menu    framesus");
+    }
 
     /// Registry flag 0x200000 (FUN_1015f920 at 0x1015fa80 -> FUN_1011a580) puts a window's last child in state 0x10.
     /// In every layout that child is the caption: it has no cursor link, and no window with the flag ends in a row.

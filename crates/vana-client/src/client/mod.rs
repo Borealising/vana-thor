@@ -72,6 +72,10 @@ mod gamepad;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod gamepad_android;
 mod gamepad_dinput;
+#[cfg(target_os = "macos")]
+mod gamepad_gc;
+#[cfg(target_os = "macos")]
+mod gamepad_mute;
 #[cfg(target_os = "linux")]
 mod gamepad_sdl;
 #[cfg(any(windows, test))]
@@ -908,7 +912,8 @@ struct Entity {
     /// +0x13c bit 0 (event op 0xac sub 4; only the entity reset clears it): 0x00E leaves its position alone, and an
     /// event end reseats it though it is reserved (FUN_100ae3f0).
     keep_event_pos: bool,
-    /// +0x12c bit 17 (event op 0x94, FUN_100b7e20): no occlusion test (FUN_100c9da0); never cleared.
+    /// +0x12c bit 17 (event op 0x94 writes it from its u8 @1: FUN_100b9da0 in 30261204_0): the actor's box does not
+    /// cull it: not a missing one, nor the near plane, the draw distance, the viewport or occlusion (`box_shown`).
     no_occlusion: bool,
     /// +0x12c bit 26 (event op 0xa4): the eye near it does not fade it (FUN_100c63d0 sets model +0x664 to 1); cleared
     /// when an event unbinds it (FUN_100ae3f0).
@@ -916,6 +921,9 @@ struct Entity {
     /// Entity +0x130 bit 18 (0x00E u32 @0x28 bit 31): drawn at half alpha, over the near-camera fade. Our 0x037
     /// clears it.
     half_fade: bool,
+    /// Entity +0x130 bit 0 (0x00E u32 @0x28 bit 7; an 0x00D clears it): no viewport and no occlusion test
+    /// (`box_shown`).
+    no_screen_test: bool,
     /// GroundFlag or HackMove (net.rs EntityUpdate::no_snap): no event ground snap and no ground tilt.
     no_snap: bool,
     /// A door's id (0x00E SubKind 2, u32 @0x34); 0 for anything else.
@@ -1918,6 +1926,7 @@ fn new_entity(e: &net::EntityUpdate) -> Entity {
         no_occlusion: false,
         no_near_fade: false,
         half_fade: false,
+        no_screen_test: false,
         no_snap: e.no_snap.unwrap_or(false),
         door: 0,
         lift: None,
@@ -2739,6 +2748,7 @@ fn self_entity(w: &World) -> Entity {
         no_occlusion: false,
         no_near_fade: false,
         half_fade: false,
+        no_screen_test: false,
         no_snap: false,
         door: 0,
         lift: None,
@@ -6665,6 +6675,7 @@ fn place_mogdoor(w: &mut World) {
             no_occlusion: false,
             no_near_fade: false,
             half_fade: false,
+            no_screen_test: false,
             no_snap: false,
             // FUN_101d2ff0: FUN_100acba0(_720) makes it a door as server doors are.
             door: myroom::DOOR,
@@ -8345,6 +8356,61 @@ fn box_on_screen(
     }
     (hi.x >= -1.0 && lo.x <= 1.0 && hi.y >= -1.0 && lo.y <= 1.0)
         .then_some(([lo.x, lo.y, hi.x, hi.y], lo.z + 0.25 * (hi.z - lo.z)))
+}
+
+/// Tests 1 and 3-5 for one actor's box (`corners`, None for a skeleton without one): Some when the box does not
+/// cull the actor, holding the rect and depth of the occlusion test that follows when there is one.
+///
+/// FUN_100c64c0 (30261204_0) culls a box with all 8 corners behind the near plane (0x100c7cc4), unless the entity's
+/// +0x12c bit 17 is set (event op 0x94): it reads the bit once at its top through vtable +0x148 (FUN_10084c90,
+/// called at 0x100c64dd) and passes over that cull (0x100c7cdc) and the draw distance (0x100c7dd1) with it. The
+/// viewport test is not there: it is FUN_1006c3f0's (called through FUN_1006c370 by FUN_100cbed0), which clamps the
+/// box's screen rect to the viewport, returns 0 for an empty one and else runs the occlusion test on it.
+/// FUN_100cbed0 calls it only with bit 17 and +0x130 bit 0 (the 0x00E's u32 @0x28 bit 7) both clear.
+///
+/// A skeleton without a box (vt+0x3c8 gives null) sets +0xb2 bit 0 and goes on at 0x100c7d04, past the corner
+/// tests to the same branch at 0x100c7dd1: with bit 17 that branch clears +0xb2 bit 0 again, so the missing box
+/// does not cull the actor either. (The branch is also taken, bit 17 or not, when vt+0x304 gives true and
+/// DAT_10489130 is set: 0x100c7dbe. What those two are was not read, and ours has no such case.)
+///
+/// So `uncullable` (bit 17) is drawn wherever its box is and without one, and `untested` (+0x130 bit 0) with its box
+/// off the screen but not behind the camera. Cutscenes need the first: a fight's motions carry the model many yalms
+/// from where the actor stands (zone 258 event 0, 10 to 14), and the camera follows the model, not the box.
+fn box_shown(
+    view: glam::Mat4,
+    proj: glam::Mat4,
+    model: glam::Mat4,
+    corners: Option<&[Vec3; 8]>,
+    uncullable: bool,
+    untested: bool,
+) -> Option<Option<([f32; 4], f32)>> {
+    if uncullable {
+        return Some(None);
+    }
+    let corners = corners?;
+    if untested {
+        let behind = corners.iter().all(|c| view.transform_point3(model.transform_point3(*c)).z > -0.1);
+        return (!behind).then_some(None);
+    }
+    box_on_screen(view, proj, model, corners).map(Some)
+}
+
+/// Ours, not retail's: the screen rect a faded actor's two passes are kept to (render `faded_rect`), None for the
+/// whole viewport. It is the box's rect, which holds the model only while the model is at its box. An actor marked
+/// to skip the viewport test (`uncullable`, `untested`) gets the viewport: op 0x94's are away from their boxes in
+/// the scene this was found in, and for the 0x00E's bit it is the safe reading (render `faded_one` has what
+/// retail does there; the rect is our saving).
+fn fade_screen(
+    view: glam::Mat4,
+    proj: glam::Mat4,
+    model: glam::Mat4,
+    corners: Option<&[Vec3; 8]>,
+    marked: bool,
+) -> Option<[f32; 4]> {
+    if marked {
+        return None;
+    }
+    box_on_screen(view, proj, model, corners?).map(|(rect, _)| rect)
 }
 
 /// The view depth of a box's farthest corner (FUN_100c63d0: -min z_view, against the actors' draw distance).
@@ -10813,6 +10879,8 @@ impl App {
             if mods.started() {
                 mods.stop(w);
             }
+            // The mods' sounds go with the world too.
+            lua::audio::logout(&mut mods, self.audio.as_mut());
             self.lobby_mods = mods;
             self.line_hist = std::mem::take(&mut w.line_hist);
             // The modern chat's history for the next login (not retail).
@@ -10954,7 +11022,13 @@ impl App {
         } else {
             crate::audio::Mix::default()
         };
-        let Some(a) = self.audio.as_mut() else { return };
+        let Some(a) = self.audio.as_mut() else {
+            // The Lua mods' sounds, with nothing to play them.
+            if let Phase::World(w) = &mut self.phase {
+                lua::audio::frame(&mut w.lua, None);
+            }
+            return;
+        };
         a.set_mix(mix);
         let scene = match &self.phase {
             _ if self.opening.is_some() => MusicScene::Opening,
@@ -11000,6 +11074,12 @@ impl App {
         // The zone's ambient loop, only in the world (world+0x20 is 0 elsewhere).
         let (se, scene) = if let Phase::World(w) = &self.phase { (w.ambient, w.scene) } else { (None, None) };
         a.ambient(se, scene);
+        // Ours, not retail's: outside the world nobody reads the mods' stolen handles (lua::audio::frame does, in
+        // it), and the mixer holds its alive list back until they fit. Steals left over from the last frames before
+        // a logout (every mod sound has been stopped by then) are dropped here instead.
+        if !matches!(self.phase, Phase::World(_)) {
+            a.stolen();
+        }
         if let Phase::World(w) = &mut self.phase {
             for (mask, level, ticks) in w.audio_cmds.drain(..) {
                 a.event_volume(mask, level, ticks);
@@ -11027,13 +11107,7 @@ impl App {
             }
             w.call_heard = a.call_heard();
             // The Lua mods' sounds.
-            for s in w.lua.sounds.drain(..) {
-                match s {
-                    lua::audio::Sound::File(bytes, level) => a.play_bytes(bytes, level),
-                    lua::audio::Sound::Se(id, level) => a.play_se(id, level),
-                    lua::audio::Sound::Ui(id) => a.play_ui_se(id),
-                }
-            }
+            lua::audio::frame(&mut w.lua, Some(a));
             let hour = w
                 .clock
                 .map(|(t, at)| crate::dat::weather::vana_minute(t, at.elapsed().as_secs_f32()) as u32 / 60)
@@ -13822,6 +13896,9 @@ impl App {
                     if let Some(h) = e.half_fade {
                         entry.half_fade = h;
                     }
+                    if let Some(t) = e.no_screen_test {
+                        entry.no_screen_test = t;
+                    }
                     if let Some(m) = e.mon_stat
                         && m != entry.mon_stat
                     {
@@ -14095,9 +14172,9 @@ impl App {
                         world.inv_free = Some(items::free_slots(world, items::INVENTORY));
                     }
                 }
-                NetEvent::ItemNum { container, index, count } => {
+                NetEvent::ItemNum { container, index, count, lock } => {
                     world.inv_flags &= !0x800;
-                    world.inv.count(container, index, count)
+                    world.inv.count(container, index, count, lock)
                 }
                 NetEvent::Item { container, index, id, count, ext, lock, price } => {
                     world.inv_flags &= !0x800;
@@ -17284,6 +17361,10 @@ impl App {
         if self.cfg.modern_ui {
             let m = self.modern.get_or_insert_with(|| modern::Modern::new(ctx));
             m.follow_config_theme(ctx, &self.cfg.modern_theme, self.game_ui.as_ref());
+            let read = m.theme_read();
+            if let Some(gu) = self.game_ui.as_mut() {
+                gu.skin_reread(read);
+            }
         }
         let screen_size = size;
         let ppp = ctx.pixels_per_point();
@@ -23077,9 +23158,11 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
             && !(*id == w.my_id && w.camst.self_alpha <= 0.0)
             && !w.lua.look_hidden(*id);
         let bx = ch.skeleton.boxes.get(box_index(status)).or(ch.skeleton.boxes.first()).copied();
-        // FUN_100c63d0: past the draw distance by its box's farthest corner, neither drawn nor a target.
+        // FUN_100c63d0: past the draw distance by its box's farthest corner, neither drawn nor a target. Not an
+        // actor event op 0x94 marked (`box_shown`).
+        let (uncullable, untested) = w.entities.get(id).map_or((false, false), |e| (e.no_occlusion, e.no_screen_test));
         let depth = bx.filter(|_| *id != w.my_id).map(|b| box_depth(cview, model, &box_corners(b)));
-        if r.actor_clip > 0.0 && depth.is_some_and(|d| d > r.actor_clip) {
+        if r.actor_clip > 0.0 && !uncullable && depth.is_some_and(|d| d > r.actor_clip) {
             far_out.insert(*id);
         } else if r.retail_reach > 0.0 && depth.is_some_and(|d| d > r.retail_reach) {
             // Drawn only because a distance row reaches past Retail: no target (ours, targeting kept retail's).
@@ -23105,20 +23188,25 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
             );
         }
         // Tests 1-5 of FUN_100c63d0 / FUN_100cbde0: a box, faded in, in front and on screen.
+        let corners = bx.map(box_corners);
         if drawn
             && !far_out.contains(id)
             && a.alpha > 0.0
-            && let Some(b) = bx
-            && let Some((rect, z)) = box_on_screen(cview, cproj, model, &box_corners(b))
+            && let Some(test) = box_shown(cview, cproj, model, corners.as_ref(), uncullable, untested)
         {
             visible.insert(*id);
-            if !w.opts.occlusion || w.entities.get(id).is_some_and(|e| e.no_occlusion) {
-                r.occl.results.remove(id);
-            } else if *id != w.my_id {
-                r.occl.query(*id, rect, z);
+            match test {
+                Some((rect, z)) if w.opts.occlusion => {
+                    if *id != w.my_id {
+                        r.occl.query(*id, rect, z);
+                    }
+                }
+                _ => {
+                    r.occl.results.remove(id);
+                }
             }
         }
-        let screen = bx.and_then(|b| box_on_screen(cview, cproj, model, &box_corners(b))).map(|(rect, _)| rect);
+        let screen = fade_screen(cview, cproj, model, corners.as_ref(), uncullable || untested);
         let g = a.gpu.as_mut().unwrap();
         g.screen = screen;
         // FUN_100cbde0: k = model alpha x the near-camera fade, drawn as 1 from 0.8 up, else 1.25 k; then
@@ -24281,6 +24369,14 @@ impl App {
 }
 
 impl ApplicationHandler for App {
+    /// macOS (not retail): the framework's rumble is one endless event (gamepad_gc.rs), stopped here however the
+    /// client closes. winit calls this as the loop ends, from the window's close and from AppKit's terminate (Cmd+Q,
+    /// the Dock's Quit, logout), after which the process exits without dropping App.
+    #[cfg(target_os = "macos")]
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        gamepad_gc::shutdown();
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
         #[cfg(target_os = "android")]
@@ -25545,6 +25641,44 @@ mod tests {
     }
 
     use super::*;
+
+    /// An actor event op 0x94 marked is drawn wherever its box is and without a box; one the 0x00E's bit marked with
+    /// its box off the screen but not behind the camera; an unmarked actor needs its box on the screen. A marked
+    /// actor's faded passes are not kept to its box's rect.
+    #[test]
+    fn marked_actors_drawn_with_box_off_screen() {
+        let view = glam::camera::rh::view::look_at_mat4(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), Vec3::NEG_Y);
+        let proj = glam::camera::rh::proj::directx::perspective(1.0, 1.5, 0.1, 1000.0);
+        let cs = box_corners([-1.8, 0.0, 0.4, -0.4, 0.4, -0.4]);
+        let at = |x: f32, z: f32| glam::Mat4::from_translation(Vec3::new(x, 0.0, z));
+        let shown = |x: f32, z: f32, uncullable: bool, untested: bool| {
+            box_shown(view, proj, at(x, z), Some(&cs), uncullable, untested)
+        };
+        // No box: only op 0x94's.
+        assert_eq!(box_shown(view, proj, at(0.0, -10.0), None, false, false), None);
+        assert_eq!(box_shown(view, proj, at(0.0, -10.0), None, true, false), Some(None));
+        assert_eq!(box_shown(view, proj, at(0.0, -10.0), None, false, true), None);
+        // Faded: an unmarked actor's passes keep to its box's rect (here the box is half off the screen's edge), a
+        // marked one's take the viewport, as do those of an actor with no box or with its box off the screen.
+        let edge = at(-8.1, -10.0);
+        let rect = fade_screen(view, proj, edge, Some(&cs), false).expect("a rect");
+        assert!(rect[0] > 0.5 && rect[0] < 1.0 && rect[2] > 1.0, "{rect:?}");
+        assert_eq!(fade_screen(view, proj, edge, Some(&cs), true), None);
+        assert_eq!(fade_screen(view, proj, edge, None, false), None);
+        assert_eq!(fade_screen(view, proj, at(40.0, -10.0), Some(&cs), false), None);
+        // In view: all drawn, and only the unmarked one gets an occlusion test.
+        assert!(matches!(shown(0.0, -10.0, false, false), Some(Some(_))));
+        assert_eq!(shown(0.0, -10.0, true, false), Some(None));
+        assert_eq!(shown(0.0, -10.0, false, true), Some(None));
+        // In front but far off to the side (the fight's motion has carried the model into view).
+        assert_eq!(shown(40.0, -10.0, false, false), None);
+        assert_eq!(shown(40.0, -10.0, true, false), Some(None));
+        assert_eq!(shown(40.0, -10.0, false, true), Some(None));
+        // Behind the camera: only op 0x94's.
+        assert_eq!(shown(0.0, 10.0, false, false), None);
+        assert_eq!(shown(0.0, 10.0, true, false), Some(None));
+        assert_eq!(shown(0.0, 10.0, false, true), None);
+    }
 
     /// Ctrl+0, Ctrl+Minus, Ctrl+Plus and Ctrl+Equals are macro keys: the app's context leaves the zoom alone (a plain
     /// egui context would reset or step it).

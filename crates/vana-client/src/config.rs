@@ -1052,9 +1052,22 @@ struct SavedPlace {
     edge: u8,
 }
 
+/// The modern UI's theme when the config names none. vana-thor: the Thor (Android) keeps Bronze, the look it had
+/// before upstream made Neon the default (1.0.17); other platforms follow upstream.
+#[cfg(target_os = "android")]
+pub const DEFAULT_THEME: &str = "Bronze";
+/// The modern UI's theme when the config names none.
+#[cfg(not(target_os = "android"))]
+pub const DEFAULT_THEME: &str = "Neon";
+
+/// The edge windows a dock once named: those docks were never drawn (the panel stood at its place), so they are dropped.
+const DOCK_REFUSED: [&str; 7] =
+    ["timers", "minimap", "widescan", "regime", "timers_recasts", "timers_buffs", "timers_debuffs"];
+
 impl From<SavedPlace> for ModernPlace {
     fn from(s: SavedPlace) -> Self {
-        let anchor = s.anchor.or_else(|| s.dock.map(|d| d.anchor()));
+        let dock = s.dock.filter(|d| !DOCK_REFUSED.contains(&d.to.as_str()));
+        let anchor = s.anchor.or_else(|| dock.map(|d| d.anchor()));
         ModernPlace { x: s.x, y: s.y, w: s.w, h: s.h, b: s.b, anchor, tab: s.tab, float: s.float, edge: s.edge }
     }
 }
@@ -1334,7 +1347,7 @@ impl Default for Config {
             modern_ui: true,
             modern_scale: 60,
             modern_opacity: 0.85,
-            modern_theme: "Bronze".into(),
+            modern_theme: DEFAULT_THEME.into(),
             modern_places: Default::default(),
             modern_chat_font: 15.0,
             modern_folded: Default::default(),

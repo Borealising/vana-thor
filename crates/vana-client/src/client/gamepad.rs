@@ -534,6 +534,12 @@ fn gilrs_pad(pad: &gilrs::Gamepad) -> Pad {
     }
 }
 
+/// macOS: the pad sends only reports gilrs cannot read (gamepad_mute.rs).
+#[cfg(target_os = "macos")]
+fn mute(pad: &gilrs::Gamepad) -> bool {
+    matches!((pad.vendor_id(), pad.product_id()), (Some(v), Some(p)) if super::gamepad_mute::mute(v, p))
+}
+
 /// A trigger's 0 ..= 1: its mapped button's value, else its Z axis (-1 ..= 1) rescaled to XInput's byte. gilrs maps
 /// an odd range (0 ..= 255) with a +1 offset, so a released trigger reads -1 + 2/256, not -1: the byte's floor makes
 /// that 0 again (as XInput's trigger byte would be), else the trigger would never come up. An axis that has sent
@@ -783,8 +789,17 @@ impl Gamepad {
     pub fn rumble(&mut self, cfg: &Config, focused: bool, sum: i32, dt: f32) {
         let set = settings(cfg, self.retail.as_ref());
         let on = set.on && set.rumble && (focused || set.background);
+        // macOS (not retail): the losses of rumble engines in the background are forgotten on the focus's return.
+        #[cfg(target_os = "macos")]
+        super::gamepad_gc::focus(focused);
         let Some(n) = super::camera::retail_frame(&mut self.rumble_clock, dt, 20.0) else { return };
         if let Some(level) = self.rumble.frame(if on { sum } else { 0 }, n as i32) {
+            // macOS (not retail): with the rumble on, the window focused and a pad playing, an engine is kept ready
+            // once one has been made, so a short pulse does not wait for the engine's start (gamepad_gc::warm).
+            #[cfg(target_os = "macos")]
+            if on && focused && level == 0 && self.active.is_some() {
+                super::gamepad_gc::warm();
+            }
             self.motors(level);
         }
     }
@@ -811,6 +826,12 @@ impl Gamepad {
                 x.motors(level);
             }
             return;
+        }
+        // macOS (not retail): gilrs's backend there has no force feedback, so the GameController framework's pad
+        // takes the rumble (gamepad_gc.rs), whichever of the two reads the pad.
+        #[cfg(target_os = "macos")]
+        if self.active.is_some() || level == 0 {
+            return super::gamepad_gc::rumble(level);
         }
         let Some(g) = &mut self.gilrs else { return };
         if self.ff.as_ref().is_some_and(|(id, _)| Some(*id) != self.active) {
@@ -914,10 +935,16 @@ impl Gamepad {
                 Err(e) => log::warn!("gamepad: XInput: {e}"),
             }
         }
+        // macOS (not retail): the report listener starts with gilrs's first pad (gamepad_mute.rs).
+        #[cfg(target_os = "macos")]
+        if self.gilrs.as_ref().is_some_and(|g| g.gamepads().next().is_some()) {
+            super::gamepad_mute::watch();
+        }
     }
 
     /// The pad that plays: on Windows retail's (read_retail); else gilrs's (padguid's when connected, else the last
-    /// one touched), else SDL's (Linux) or XInput's (Windows without DirectInput).
+    /// one touched), else SDL's (Linux) or XInput's (Windows without DirectInput). On macOS the GameController
+    /// framework's pad plays in place of a pad of gilrs's that gilrs cannot read.
     fn read_pad(&mut self, set: &Settings, dt: f32) -> Option<Pad> {
         #[cfg(target_os = "android")]
         if let Some(p) = super::gamepad_android::state() {
@@ -949,6 +976,14 @@ impl Gamepad {
             // UUID as the Controller window saved it, and "first" is gilrs's order, not DirectInput's.)*
             let named = g.gamepads().find(|(_, p)| !set.padguid.is_empty() && uuid_text(p.uuid()) == set.padguid);
             self.active = named.or_else(|| g.gamepads().next()).map(|p| p.0);
+            // macOS (not retail): gilrs has the pad but cannot read what it sends now, so the GameController
+            // framework's plays (the last one used). With none of its own, gilrs's still stands in, as before.
+            #[cfg(target_os = "macos")]
+            if self.active.and_then(|id| g.connected_gamepad(id)).is_some_and(|p| mute(&p))
+                && let Some(p) = super::gamepad_gc::state()
+            {
+                return Some(p);
+            }
             if let Some(p) = self.active.and_then(|id| g.connected_gamepad(id)).map(|p| gilrs_pad(&p)) {
                 #[cfg(windows)]
                 self.xinput_off();
@@ -1288,9 +1323,10 @@ mod tests {
     }
 
     /// A connected pad takes the effect: the chat call's level for 0.4 s, then off (run by hand: it needs a pad that
-    /// rumbles, and buzzes it).
+    /// rumbles, and buzzes it). Not on macOS, where `motors` gives the level to gamepad_gc and gilrs makes no effect.
     #[test]
     #[ignore]
+    #[cfg(not(target_os = "macos"))]
     fn rumble_reaches_a_pad() {
         let g = Gilrs::new().unwrap();
         let active = g.gamepads().map(|(id, _)| id).next();

@@ -194,7 +194,7 @@ Milestone 1:
 - Panels: Status, Party, Target, Location (zone, grid, time, day, weather, and the compass: retail's disk turned so
   the camera's heading is up and tilted by cos 1.0996, N E S W, the radar dots, the tracking / call-for-help arrow
   with its target's name beside the grid label),
-  the cast bar, Chat (tabs, the log, the chat line, the Enter key cap), the Command Menu (the main menu with
+  the cast bar, Chat (tabs, the log, the chat line, the kaipage arrow), the Command Menu (the main menu with
   submenus), the combat window (the action menu's rows).
 - Every panel moves by a drag on its background (contents keep their clicks); places are screen fractions per
   character in config `modern_places`, saved when the pointer is let go. Only the chat window resizes, by the glyph
@@ -208,7 +208,7 @@ Milestone 1:
   their places and by their fade rule (hudtop.rs fills a TopView). Each is a panel (Menu Title, Help Bar, Network;
   2026-12-05, the user: the editor must not leave it out): placed, joined and shown per mode as any window, the help
   line joined to the title and the network to it until moved; the editor shows them whatever the menus do. The
-  windows on the top edge stand under the boxes at the screen's top. The editor's own window stays over everything.
+  windows on the top edge stand under the boxes at the screen's top. The editor's window stays over everything.
 - The chat window runs the retail log's rule (logwin::LogAnim, shared with the retail log) on its wrapped rows:
   a period per new row up to the lines its room holds, a row off every period down to the min lines, Escape, the
   chat line's two rows (the line in the bottom row, an empty row above it), the eased height, the slide-in, the full
@@ -754,7 +754,7 @@ The user's plan: the UI completely themeable without a mod, an edit mode showing
 windows, a modern and flashy look ("neon accents, gradients, something like FFXIV"), and no change to what anything
 does.
 
-- Themes are data (docs/modern-ui-themes.md): Bronze (the look before, pixel for pixel) and Neon built in, others in
+- Themes are data (docs/modern-ui-themes.md): Bronze (the look before, pixel for pixel) and Neon (the default) built in, others in
   the themes folder on disk; Settings > Interface > Theme; edits apply live. `modern-shot --theme NAME`.
 - Every control, bar and frame is drawn through one place (chrome.rs, borders.rs, rows.rs, tabs.rs): the pack's
   sprites or the neon chrome (neon.rs). A sprite a mod or a theme replaces is drawn as that sprite in every style.
@@ -762,7 +762,8 @@ does.
   a dimmed screen, those not open as labelled outlines. A drag moves a panel alone; let go with an edge by another
   panel's opposite edge (start, middle or end aligned, 18 px reach) it is joined there and the link drawn; on another
   panel's title band it becomes a tab. Alt+drag moves a group; a right click parts a panel, or takes a tab out (the
-  host's tab parts the group). Grid, closed windows on or off, Reset Layout. `modern-shot --edit`.
+  host's tab parts the group). Grid, closed windows on or off, Reset Layout. `modern-shot --edit`. The editor's
+  window opens under the top bar, stays over everything (its open lists over it) and moves by a drag on it.
 - The editor shows what the UI modes hide, and each element the modes may hide has mode buttons by its label
   (Explore, Combat, Manage: lit where it shows; Pin), the same toggles as /uimodes (2026-12-05, the user: the editor's
   selectors are to replace /uimodes); the toolbar has Mode Fades and Reset Modes and lists, with their buttons, what
@@ -776,8 +777,10 @@ does.
   other (extras.rs as_panel: the panel frame, its heading, folded to the heading alone; in a tab group the tab is its
   heading and it never folds), joined and tabbed as they
   are, and let go by a screen edge it is held there again. Windows join to edge windows, and an edge window dropped on
-  a title band becomes a tab (a host held by an edge first stands free: a tab group is never held by an edge). The
-  Timers' recasts, buffs and debuffs can be one window with three tabs. A mod's tab is named by its window's title. A
+  a title band becomes a tab. A tab group of edge windows (every member on screen one) is held by a screen edge as one
+  of them (Panels::show: the edge window's place, margins and open frame; a drag slides it along the edge or pulls it
+  off; it never folds); a group with any other window in it stands free (a held host it is merged into stands free
+  first). The Timers' recasts, buffs and debuffs can be one window with three tabs. A mod's tab is named by its window's title. A
   mod's window not open shows as an outline, as a built-in one does (not popups, prompts or windows standing in for a
   built-in panel).
 - The toolbar's Show list (All modes by default, or Exploration, Combat, Management) narrows the editor to what that

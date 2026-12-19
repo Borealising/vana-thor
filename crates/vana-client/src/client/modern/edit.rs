@@ -1,11 +1,6 @@
-//! The layout editor (ours; /uiedit, Settings' Edit Layout): every panel shows, open or not (those not open as
-//! labelled outlines), over a dimmed screen. A drag moves a panel alone, and what is held to it follows; let go with
-//! an edge by another panel's opposite edge, it is held there (an anchor); let go with the pointer on another panel's
-//! title band, it becomes a tab of that panel. Alt+drag moves the whole group, a right click parts a panel from the one
-//! it is held to (on a tab: takes it out of the tabs). Outside the editor a group only ever moves as one. An edge window
-//! slides along its edge or goes to another, as its own drag does. Each element the UI modes may hide has its mode
-//! buttons by its label (modes.rs: shown per mode, pinned); a mod's HUD group is outlined, placed by its mod. The
-//! toolbar's Show list narrows it to what one mode shows; each element says what it is (inside an outline, or hovered).
+//! The layout editor (ours; /uiedit, Settings' Edit Layout): every panel shows, open or not, over a dimmed screen.
+//! A drag moves a panel; let go by another's edge it is held there (an anchor), on another's title band it becomes a
+//! tab. Alt+drag moves a group, a right click parts it. More in docs/modern-ui.md, "The rework".
 
 use super::modes::{MODES, Mode};
 use super::{Anchor, BOTTOM, Modern, Panels, Show, Title, kit};
@@ -48,6 +43,9 @@ const SNAP_PX: f32 = 18.0;
 const GAP: f32 = 4.0;
 const GRID: f32 = 8.0;
 
+/// The editor's window, a panel by this id.
+pub(super) const EDITOR: &str = "uiedit";
+
 /// The editor's state between frames: the drag going on, the grid, whether closed panels show.
 #[derive(Default)]
 pub struct State {
@@ -62,6 +60,17 @@ pub struct State {
     pub(super) only: Option<Mode>,
     /// The Show list is open.
     only_open: bool,
+    /// Where the editor's window was dragged to (None: under the top bar).
+    pub(super) at: Option<Pos2>,
+    /// The editor was on last frame.
+    was_on: bool,
+}
+
+impl State {
+    /// The closed panels outlined this frame.
+    pub(super) fn outlines(&self) -> &std::collections::HashSet<String> {
+        &self.ghosts
+    }
 }
 
 struct Drag {
@@ -254,7 +263,8 @@ fn snap(p: &Panels, id: &str, r: Rect) -> Option<(Anchor, Vec2)> {
     let reach = SNAP_PX / p.ctx.pixels_per_point();
     let mut best: Option<(f32, Anchor, Vec2)> = None;
     for (to, t) in &p.this {
-        if to == id || p.fixed.contains(to) || to == "uiedit" || p.rests_on(to, id) {
+        // A tab group's member stands under its host's id too: the host is the one to hold to.
+        if to == id || member(p, to) || p.fixed.contains(to) || p.rests_on(to, id) {
             continue;
         }
         for k in [0.0, 0.5, 1.0] {
@@ -268,7 +278,9 @@ fn snap(p: &Panels, id: &str, r: Rect) -> Option<(Anchor, Vec2)> {
                 let want = point(*t, at) + dir;
                 let d = want - point(r, from);
                 let dist = d.length();
-                if dist < reach && best.as_ref().is_none_or(|b| dist < b.0) {
+                // The nearest; at one distance, by id (the panels come in no set order).
+                let nearer = |b: &(f32, Anchor, Vec2)| dist < b.0 - 0.01 || (dist <= b.0 + 0.01 && *to < b.1.to);
+                if dist < reach && best.as_ref().is_none_or(nearer) {
                     let a = Anchor { to: to.clone(), from, at, off: [dir.x, dir.y] };
                     best = Some((dist, a, d));
                 }
@@ -287,13 +299,21 @@ fn member(p: &Panels, id: &str) -> bool {
 /// panel's group (or the panel itself), and the band.
 fn merge_target(p: &Panels, id: &str, at: Pos2) -> Option<(String, Rect)> {
     let band_h: f32 = 40.0;
-    p.this.iter().find_map(|(to, t)| {
+    // Of panels overlapping there, the one on top: a group by the member it shows, an edge window by its edge area.
+    let depth = |to: &str| {
+        let shown = p.m.tabs_drawn.borrow().get(to).cloned().unwrap_or_else(|| to.to_string());
+        let layers = [("modern panel", shown.as_str()), ("modern edge", to)]
+            .map(|k| egui::LayerId::new(Order::Middle, Id::unique(k)));
+        p.ctx.memory(|m| m.layer_ids().enumerate().filter(|(_, l)| layers.contains(l)).map(|(i, _)| i).max())
+    };
+    let mut hits: Vec<(&String, &Rect)> = p.this.iter().collect();
+    hits.sort_by_key(|(to, _)| std::cmp::Reverse(depth(to)));
+    hits.into_iter().find_map(|(to, t)| {
         let band = Rect::from_min_max(t.min, pos2(t.max.x, t.min.y + band_h.min(t.height())));
         let host = p.host(to).unwrap_or_else(|| to.clone());
         let ok = to != id
             && !member(p, to)
             && !p.fixed.contains(to)
-            && to != "uiedit"
             && host != id
             && !p.rests_on(to, id)
             && band.contains(at);
@@ -307,7 +327,8 @@ fn place_at(p: &Panels, id: &str, min: Pos2, size: Vec2) -> super::Place {
     let s = p.ctx.content_rect();
     let (sw, sh) = (s.width().max(1.0), s.height().max(1.0));
     let mut pl = p.place(id);
-    (pl.anchor, pl.float, pl.edge) = (None, true, 0);
+    // Free of any edge: only an edge window has one to be free of.
+    (pl.anchor, pl.float, pl.edge) = (None, p.m.drawers.borrow().contains(id), 0);
     let right = pl.x < 0.0;
     pl.x = if right { ((min.x + size.x) / sw - 1.0).clamp(-1.0, -0.0001) } else { (min.x / sw).clamp(0.0, 0.99) };
     if BOTTOM.contains(&id) {
@@ -318,11 +339,13 @@ fn place_at(p: &Panels, id: &str, min: Pos2, size: Vec2) -> super::Place {
     pl
 }
 
-/// Panel `id` merged into `host`'s tabs, its own members with it: the places that change. A host held by a screen edge
-/// stands free where it is (a tab group is never held by an edge).
+/// Panel `id` merged into `host`'s tabs, its members with it: the places that change.
 fn merge_into(p: &Panels, id: &str, host: &str) -> Vec<(String, super::Place)> {
     let mut out = Vec::new();
+    // A host held by a screen edge stays there while the group is all edge windows; else it stands free first.
+    let all_edge = p.edge_capable(host) && p.members(id).iter().all(|k| p.m.drawers.borrow().contains(k));
     if p.edges.contains(host)
+        && !all_edge
         && let Some(t) = p.this.get(host)
     {
         let mut hp = place_at(p, host, t.min, t.size());
@@ -430,7 +453,11 @@ fn toolbar(
     let m = p.m;
     let s = p.ctx.content_rect();
     let width = 900.0;
-    let at = pos2(s.center().x - width / 2.0, s.min.y + 54.0);
+    // Under the top bar (always shown in the editor) until dragged.
+    let under = m.top_bar.get().map_or(s.min.y + 54.0, |(bar, _)| bar.max.y + 8.0);
+    let at = m.edit.borrow().at.unwrap_or(pos2(s.center().x - width / 2.0, under));
+    let h = m.rects.borrow().get(EDITOR).map_or(0.0, |r| r.height());
+    let at = pos2(at.x.clamp(s.min.x, (s.max.x - width).max(s.min.x)), at.y.clamp(s.min.y, (s.max.y - h).max(s.min.y)));
     let (grid, hide, only) = {
         let e = m.edit.borrow();
         (e.grid, e.hide_closed, e.only)
@@ -440,7 +467,9 @@ fn toolbar(
     let mut modes_changed = false;
     let note = format!("mode now: {}", MODES[mode as usize].1);
     let title = Title { icon: None, text: "Edit Layout", note: Some(&note), name: false };
-    p.panel_at("uiedit", Some(title), width, at, |ui| {
+    p.panel_at(EDITOR, Some(title), width, at, |ui| {
+        // A drag on its text moves the window, never selects the text.
+        ui.style_mut().interaction.selectable_labels = false;
         ui.label(
             egui::RichText::new(
                 "Drag a window to move it. Drop its edge by another window's edge to join them; joined windows move \
@@ -545,7 +574,6 @@ fn only_list(p: &Panels, field: Rect) {
     let at = ONLY.iter().position(|o| o.0 == m.edit.borrow().only).unwrap_or(0);
     let id = Id::unique("modern edit only list");
     let out = kit::combo_list(p.ctx, m, id, field, &items, at, false, FontId::proportional(m.theme.small));
-    p.ctx.move_to_top(egui::LayerId::new(Order::Foreground, id));
     let mut e = m.edit.borrow_mut();
     if let Some(k) = out.picked {
         (e.only, e.only_open) = (ONLY[k].0, false);
@@ -570,7 +598,7 @@ fn overlay(
     let mut ids: Vec<(String, Rect)> = p
         .this
         .iter()
-        .filter(|(id, _)| !p.fixed.contains(*id) && id.as_str() != "uiedit" && !member(p, id))
+        .filter(|(id, _)| !p.fixed.contains(*id) && !member(p, id))
         .map(|(k, r)| (k.clone(), *r))
         .collect();
     ids.sort_by(|a, b| a.0.cmp(&b.0));
@@ -641,7 +669,7 @@ fn overlay(
         }
         let resp = shown.inner;
         let ptr = ctx.input(|i| i.pointer.interact_pos());
-        // A right click on a tab takes that window out of the group (on the host's own tab, the group parts); else it
+        // A right click on a tab takes that window out of the group (on the host's tab, the group parts); else it
         // parts the window from the one it is held to.
         let tab = ptr.and_then(|at| tab_rects.iter().find(|(h, _, r)| h == id && r.contains(at)));
         if resp.secondary_clicked()
@@ -684,7 +712,7 @@ fn overlay(
             (d.grab, d.group)
         };
         let Some(at) = ptr else { continue };
-        // An edge window: along its edge or to another, as its own drag moves it; or joined to a window.
+        // An edge window: along its edge or to another, as its drag moves it; or joined to a window.
         if edge(p, id) {
             let s = ctx.content_rect();
             let (sw, sh) = (s.width().max(1.0), s.height().max(1.0));
@@ -696,11 +724,6 @@ fn overlay(
                 anchor: None,
                 ..p.place(id)
             };
-            // Pulled off the window it was held to: free where it stands, then moved as any.
-            if resp.dragged() && p.place(id).anchor.is_some() {
-                p.layout.insert(id.clone(), free(p, r.min));
-                *p.changed = true;
-            }
             let moved = Rect::from_min_size(at - grab, r.size());
             let join = if group { None } else { snap(p, id, moved) };
             if let Some((a, d)) = &join
@@ -768,7 +791,7 @@ fn overlay(
                 let mut pl = place_at(p, id, shown_at.min, r.size());
                 pl.anchor = Some(a);
                 moves.push((id.clone(), pl));
-            } else if m.drawers.borrow().contains(id.as_str())
+            } else if p.edge_capable(id)
                 && let Some(pl) = super::extras::edge_hold(m, &p.place(id), shown_at, s)
             {
                 // A window that may be held by a screen edge, let go by one, is held there.
@@ -776,6 +799,11 @@ fn overlay(
                 moves.push((id.clone(), pl));
             }
         }
+    }
+    // A drag whose panel went away before its release (never told drag_stopped) ends with the button.
+    if !ctx.input(|i| i.pointer.any_down()) && m.edit.borrow().drag.is_some() {
+        m.edit.borrow_mut().drag = None;
+        *m.edge_ghost.borrow_mut() = None;
     }
     // The links: a line from each held panel's point to the point it is held at.
     for (id, r) in &ids {
@@ -847,8 +875,17 @@ pub fn draw(
     {
         let mut e = p.m.edit.borrow_mut();
         e.ghosts.clear();
+        // Only a new size takes a key (this runs every frame, the editor open or not).
         for (id, r) in &p.this {
-            e.seen.insert(id.clone(), r.size());
+            if e.seen.get(id) != Some(&r.size()) {
+                e.seen.insert(id.clone(), r.size());
+            }
+        }
+        // Opened or closed mid-drag: no drag of either kind goes on across it (its release is never seen).
+        if std::mem::replace(&mut e.was_on, p.editing) != p.editing {
+            e.drag = None;
+            *p.m.edge_ghost.borrow_mut() = None;
+            *p.m.dragging.borrow_mut() = None;
         }
     }
     if !p.editing {
@@ -874,8 +911,8 @@ pub fn draw(
         .collect();
     let (pressed, mut changed, field) = toolbar(p, open, cfg, mode, &away, abouts);
     changed |= overlay(p, cfg, mods, &moded, abouts);
-    // The editor's window over the outlines and the links (its Show list over it).
-    p.ctx.move_to_top(egui::LayerId::new(Order::Foreground, Id::unique(("modern panel", "uiedit"))));
+    // The editor's window over the outlines and the links.
+    p.ctx.move_to_top(egui::LayerId::new(Order::Foreground, Id::unique(("modern panel", EDITOR))));
     only_list(p, field);
     (pressed, changed)
 }

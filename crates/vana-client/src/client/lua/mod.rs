@@ -389,6 +389,8 @@ pub struct Host {
     dir: runtime::Shared,
     /// Sounds the mods asked for, for the app's mixer.
     pub(in crate::client) sounds: Vec<audio::Sound>,
+    /// The sounds of the mods' files that play or are on their way, shared with every mod (audio.playing).
+    pub(in crate::client) playing: audio::Shared,
     /// The bus to the other clients, open while a mod holds multibox.
     ipc: Option<ipc::Bus>,
     /// The behaviour switches mods set, by name: the mod that set it (put back when it unloads).
@@ -878,6 +880,7 @@ impl Host {
         vm.lua.set_app_data(self.dir.clone());
         vm.lua.set_app_data(self.info.clone());
         vm.lua.set_app_data(self.lobby.clone());
+        vm.lua.set_app_data(self.playing.clone());
         vm.lua.set_app_data(Recording(self.recording.clone()));
         if let Some(p) = self.gu {
             vm.lua.set_app_data(api::GuRef(p));
@@ -935,6 +938,7 @@ impl Host {
         drop(info);
         self.filters_dirty = true;
         lend_opt(&vm, w, |vm| vm.emit("unload", ()));
+        audio::unloaded(self, &vm.manifest.id);
         save(&vm, w);
         // A parked stand-in may still hold its state: its windows are gone with it.
         vm.st.borrow_mut().gone = true;
@@ -2475,7 +2479,7 @@ mod tests {
         let b = snap(&inv, Some(&a));
         assert!(std::rc::Rc::ptr_eq(&a.items.as_ref().unwrap().1, &b.items.as_ref().unwrap().1));
         assert!(changes(&a, &b).is_empty());
-        inv.count(0, 1, 5);
+        inv.count(0, 1, 5, 0);
         inv.set(0, 2, 4097, 1);
         let c = snap(&inv, Some(&b));
         let names: Vec<_> = changes(&b, &c).into_iter().map(|(n, _)| n).collect();
@@ -3081,6 +3085,84 @@ mod tests {
         // hud.set moves one corner; the others and the colour stay.
         vm.lua.load(r#"hud.set("m", {x2 = 10, y3 = 8})"#).exec().unwrap();
         assert_eq!(tri(&vm, "m"), Some(([[-4.0, 0.0], [10.0, 0.0], [0.0, 8.0]], [215, 190, 120, 255])));
+    }
+
+    /// hud.image takes a PNG's path or a game sprite's library and index, one of them; a game sprite needs the game's
+    /// UI data, which this test does not lend.
+    #[test]
+    fn hud_image_names_its_picture_one_way() {
+        let vm = Vm::new(
+            manifest::Manifest { id: "t".into(), ..Default::default() },
+            PathBuf::from("."),
+            vm::Source::Dir(PathBuf::from(".")),
+        )
+        .unwrap();
+        api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
+        let err = |code: &str| vm.lua.load(code).exec().unwrap_err().to_string();
+        assert!(err(r#"hud.image("a", {})"#).contains("needs path"));
+        assert!(err(r#"hud.image("a", {path = "a.png", game = "menu    keytops3", index = 1})"#).contains("not both"));
+        assert!(err(r#"hud.image("a", {game = "menu    keytops3"})"#).contains("needs index"));
+        assert!(
+            err(r#"hud.image("a", {game = "menu    keytops3", index = 516})"#).contains("UI data is not available")
+        );
+        assert!(vm.st.borrow().hud.is_empty());
+        vm.lua.load(r#"hud.rect("r", {})"#).exec().unwrap();
+        assert!(err(r#"hud.set("r", {game = "menu    keytops3"})"#).contains("needs index"));
+        // index alone names no library: an error, not a call that changes nothing.
+        assert!(err(r#"hud.image("a", {index = 516})"#).contains("index needs game"));
+        assert!(err(r#"hud.image("a", {path = "a.png", index = 516})"#).contains("index needs game"));
+        assert!(err(r#"hud.set("r", {index = 517})"#).contains("index needs game"));
+        assert!(err(r#"hud.sprite_info("menu    keytops3", 516)"#).contains("UI data is not available"));
+    }
+
+    /// hud.sprite_info and hud.image's game sprites with the game's UI data lent, as in the mod phase: the map's
+    /// markers' sizes and origins, nil for a sprite the library lacks, and hud.md's placing example. Needs the
+    /// installed game; skipped without it.
+    #[test]
+    fn hud_sprite_info_reads_the_game() {
+        let cfg = crate::config::Config::load();
+        let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
+        let Ok(dll) = std::fs::read(crate::dat::ffximain(&cfg.ffxi_dir())) else { return };
+        let Ok(data) = super::super::game_ui::GameUiData::load(&index, &dll) else { return };
+        let gu = super::super::game_ui::GameUi::new(data);
+        let vm = Vm::new(
+            manifest::Manifest { id: "t".into(), ..Default::default() },
+            PathBuf::from("."),
+            vm::Source::Dir(PathBuf::from(".")),
+        )
+        .unwrap();
+        api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
+        vm.lua.set_app_data(api::GuRef(&gu as *const _));
+        let info = |code: &str| -> Option<[f64; 4]> {
+            let t: Option<mlua::Table> = vm.lua.load(code).eval().unwrap();
+            t.map(|t| ["w", "h", "x", "y"].map(|k| t.get::<f64>(k).unwrap()))
+        };
+        assert_eq!(info(r#"return hud.sprite_info("menu    keytops3", 516)"#), Some([16.0, 16.0, 0.0, -2.0]));
+        assert_eq!(info(r#"return hud.sprite_info("MENU    Keytops3", 525)"#), Some([8.0, 14.0, 4.0, -1.0]));
+        assert_eq!(info(r#"return hud.sprite_info("menu    keytops3", 100000)"#), None);
+        assert_eq!(info(r#"return hud.sprite_info("menu    nosuchlib", 0)"#), None);
+        assert_eq!(info(r#"return hud.sprite_info("menu    keytops3", -1)"#), None);
+        // hud.md's example: the up arrow at 1.5 times the game's size, its origin at (100, 80).
+        vm.lua
+            .load(
+                r#"
+                local s = hud.sprite_info("menu    keytops3", 525)
+                local k = 1.5
+                hud.image("up", {
+                  game = "menu    keytops3", index = 525,
+                  x = 100 + s.x * k, y = 80 + s.y * k, w = s.w * k, h = s.h * k,
+                })
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let st = vm.st.borrow();
+        let e = st.hud.iter().find(|e| e.id == "up").unwrap();
+        let hud::Kind::Image { w, h, .. } = &e.kind else { panic!("not an image") };
+        // Its bounds start 4 right of the origin and 1 above it: (106, 78.5).
+        assert_eq!((*w, *h, e.x, e.y), (12.0, 21.0, 106.0, 78.5));
+        drop(st);
+        vm.lua.remove_app_data::<api::GuRef>();
     }
 
     /// hud.bubble: the tail leaves the side facing its point and stops at its length; none for a point inside; the
@@ -4958,6 +5040,7 @@ impl Host {
         slot.parked = host.vms.iter().map(|v| v.st.clone()).collect();
         slot.all_hidden = host.all_hidden.clone();
         slot.info = host.info.clone();
+        slot.playing = host.playing.clone();
         host
     }
 
@@ -5257,6 +5340,16 @@ impl Host {
             }
         }
         out
+    }
+
+    /// Every window of the running mods as the modern UI keys it ("mod:MOD:WINDOW"), open or not.
+    pub(in crate::client) fn window_keys(&self) -> std::collections::HashSet<String> {
+        let running = self.vms.iter().filter(|v| v.suspended.is_none());
+        running
+            .flat_map(|vm| {
+                vm.st.borrow().windows.iter().map(|w| format!("mod:{}:{}", vm.manifest.id, w.id)).collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// The open windows `keep` takes (copied: the caller draws them while it changes the world).
