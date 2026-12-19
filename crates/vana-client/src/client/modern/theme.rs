@@ -28,12 +28,14 @@ const ATLASES: [(&str, &[u8]); 13] = [
     ("atlases/actions_2@2x.png", include_bytes!("../../../assets/modern/atlases/actions_2@2x.png")),
     ("atlases/actions_3@2x.png", include_bytes!("../../../assets/modern/atlases/actions_3@2x.png")),
 ];
-const FONTS: [(&str, &[u8]); 5] = [
+const FONTS: [(&str, &[u8]); 6] = [
     ("FiraSans-Regular", include_bytes!("../../../assets/fonts/FiraSans-Regular.ttf")),
     ("FiraSans-SemiBold", include_bytes!("../../../assets/fonts/FiraSans-SemiBold.ttf")),
     ("Inter-SemiBold", include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf")),
     ("Inter-BoldItalic", include_bytes!("../../../assets/fonts/Inter-BoldItalic.ttf")),
     ("JetBrainsMono-Regular", include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf")),
+    // Noto Sans CJK JP cut to the JIS non-kanji symbols Fira lacks (8 KB).
+    ("NotoSansCJKjp-Symbols", include_bytes!("../../../assets/fonts/NotoSansCJKjp-Symbols.otf")),
 ];
 /// The window frames (80 x 80 logical, 24 insets, NINE_SLICE.md); their border is cut out with the border-only
 /// frame's alpha, which every variant shares.
@@ -45,6 +47,8 @@ pub const STRONG: &str = "strong";
 pub const LABEL: &str = "label";
 /// Party-list names out of the zone: their face, kept whatever the interface's is.
 pub const NAME: &str = "name";
+/// The bundled face behind every family for the game's symbols the others lack (♪ ▲ ▼ ▶ ★ ※ ...).
+pub const SYMBOLS: &str = "NotoSansCJKjp-Symbols";
 
 /// The built-in themes (assets/modern/themes); every other theme starts from Bronze.
 const BUILTIN: [(&str, &str); 10] = [
@@ -822,8 +826,8 @@ fn cjk_font() -> Option<Arc<FontData>> {
 
 /// The theme's faces (by default Fira Sans for the interface (egui's Proportional), Fira Sans SemiBold for titles
 /// (STRONG), Inter Bold Italic for the bars' labels and the party's names (LABEL), Inter SemiBold for names out of the
-/// zone (NAME), JetBrains Mono for logs (Monospace)); egui's fonts stay behind them for missing glyphs, then a system
-/// Japanese font (`CJK`).
+/// zone (NAME), JetBrains Mono for logs (Monospace)); behind them for missing glyphs the JIS symbols (`SYMBOLS`), egui's
+/// fonts, then a system Japanese font (`CJK`).
 pub fn install_fonts(ctx: &Context, theme: &Theme) -> Vec<String> {
     install_fonts_with(ctx, theme, None)
 }
@@ -867,7 +871,10 @@ pub fn install_fonts_with(ctx: &Context, theme: &Theme, body: Option<(Vec<u8>, V
         defs.font_data.insert("body-strong".into(), Arc::new(FontData::from_owned(s)));
         (regular, strong) = ("body-regular".into(), "body-strong".into());
     }
-    let mut fallbacks = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    // The symbols face first behind every face: Fira Sans and JetBrains Mono lack the game's JIS symbols (U+266A, the
+    // menu triangles, ...).
+    let mut fallbacks = vec![SYMBOLS.to_string()];
+    fallbacks.extend(defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
     let cjk = cjk_font().map(|f| defs.font_data.insert("cjk".into(), f)).is_some();
     if cjk {
         fallbacks.push("cjk".into());
@@ -881,7 +888,11 @@ pub fn install_fonts_with(ctx: &Context, theme: &Theme, body: Option<(Vec<u8>, V
     let mono = defs.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
     defs.families.insert(
         FontFamily::Monospace,
-        std::iter::once(mono_face).chain(mono).chain(cjk.then(|| "cjk".to_string())).collect(),
+        std::iter::once(mono_face)
+            .chain(std::iter::once(SYMBOLS.to_string()))
+            .chain(mono)
+            .chain(cjk.then(|| "cjk".to_string()))
+            .collect(),
     );
     ctx.set_fonts(defs);
     problems
@@ -984,6 +995,25 @@ mod tests {
             crate::client::egui_pass(&ctx, egui::RawInput::default(), |ui| {
                 ui.label(egui::RichText::new("title").family(FontFamily::Name(STRONG.into())));
             });
+        }
+    }
+
+    /// The symbols face stands right behind every family's first face: it has the game's symbols the others lack.
+    #[test]
+    fn symbols_behind_every_face() {
+        let ctx = Context::default();
+        install_fonts(&ctx, &Theme::load());
+        for _ in 0..2 {
+            crate::client::egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        }
+        let fams = ctx.fonts(|f| f.definitions().families.clone());
+        for (fam, faces) in &fams {
+            assert_eq!(faces.get(1).map(String::as_str), Some(SYMBOLS), "{fam:?}: {faces:?}");
+        }
+        let sym = skrifa::FontRef::new(font(SYMBOLS).unwrap()).unwrap();
+        for c in "♪△▲▽▼▶★※".chars() {
+            use skrifa::MetadataProvider;
+            assert!(sym.charmap().map(c).is_some(), "{SYMBOLS} lacks {c}");
         }
     }
 
