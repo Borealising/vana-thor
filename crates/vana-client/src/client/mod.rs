@@ -63,6 +63,10 @@ mod footsteps;
 mod game_ui;
 mod gamepad;
 mod gamepad_dinput;
+#[cfg(target_os = "macos")]
+mod gamepad_gc;
+#[cfg(target_os = "macos")]
+mod gamepad_mute;
 #[cfg(target_os = "linux")]
 mod gamepad_sdl;
 #[cfg(any(windows, test))]
@@ -21827,6 +21831,14 @@ impl FrameGpu {
 }
 
 impl ApplicationHandler for App {
+    /// macOS (not retail): the framework's rumble is one endless event (gamepad_gc.rs), stopped here however the
+    /// client closes. winit calls this as the loop ends, from the window's close and from AppKit's terminate (Cmd+Q,
+    /// the Dock's Quit, logout), after which the process exits without dropping App.
+    #[cfg(target_os = "macos")]
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        gamepad_gc::shutdown();
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
         match self.next_frame {
