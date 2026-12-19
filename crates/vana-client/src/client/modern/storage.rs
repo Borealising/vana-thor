@@ -391,9 +391,7 @@ pub fn draw(p: &mut Panels, w: &mut World) {
                     let ok = if h.bank_side { why_bag.get(h.k).copied().flatten().is_none() } else { why_inv.get(h.k).copied().flatten().is_none() };
                     if drop.contains_pointer() {
                         let face = if ok { "controls/drag_outline_drop_valid" } else { "controls/drag_outline_drop_invalid" };
-                        if let Some(s) = m.art.sprite(face) {
-                            ui.painter().add(super::paint::nine_slice(&s, pane, 0.5, Color32::WHITE));
-                        }
+                        super::chrome::nine(ui.painter(), m, face, pane, super::chrome::Scale::Fixed(0.5), Color32::WHITE);
                     }
                     if drop.dnd_release_payload::<Held>().is_some() {
                         mouse.drop = Some((h, if shift { How::Split } else { How::Stack }));

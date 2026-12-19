@@ -645,6 +645,20 @@ impl Host {
         }
     }
 
+    /// For the tests of what the client raises: a host that takes events as a started one does.
+    #[cfg(test)]
+    pub fn listening() -> Self {
+        let mut host = Host::default();
+        host.started = true;
+        host
+    }
+
+    /// For the same tests: the events raised since the last call.
+    #[cfg(test)]
+    pub fn take_raised(&mut self) -> Vec<(&'static str, Vec<serde_json::Value>)> {
+        std::mem::take(&mut self.events)
+    }
+
     /// The mods' `event_start` (a Lua API of ours; retail has no such thing): an event (cutscene, NPC talk) is loaded
     /// and its script begins, so game.event() is non-nil from now. `id`, `zone` and `actor` are the start packet's
     /// EventPara, EventNum and UniqueNo (s2c 0x032 / 0x033 / 0x034, or the 0x00A's for a zone-in event).
@@ -738,7 +752,8 @@ impl Host {
 
     /// A line the player typed (the chat line or a macro): the only source that may run /lua.
     pub fn type_line(&mut self, line: &str) {
-        self.typed.push((line.to_string(), From::Player));
+        // A mod reads a typed letter as its letter, not as the chat line's pair (font::typed_char).
+        self.typed.push((crate::dat::font::latin_text(line), From::Player));
     }
 
     /// The character's storage file; none in the lobby.
@@ -1729,7 +1744,7 @@ pub(super) fn controls_mods(line: &str) -> bool {
 pub(super) fn run_line(w: &mut World, line: &str, mode: super::textcmd::Mode, from: From) {
     let line = line.trim();
     if line.starts_with('/') && w.lua.takes(line) {
-        w.lua.typed.push((line.to_string(), from));
+        w.lua.typed.push((crate::dat::font::latin_text(line), from));
     } else {
         super::textcmd::run(w, line, mode);
     }
@@ -1895,7 +1910,7 @@ fn apply(w: &mut World, gu: Option<&super::game_ui::GameUi>, op: Op) {
             }
         }
         Op::Line { text, open: true } => {
-            (w.chat_input, w.chat_caret, w.chat_anchor) = (text, None, None);
+            (w.chat_input, w.chat_caret, w.chat_anchor) = (crate::dat::font::typed_text(&text), None, None);
             w.typing = true;
         }
         Op::Line { open: false, .. } => {
@@ -2112,6 +2127,11 @@ impl Host {
     /// The tooltip of the mod HUD element under the pointer: (title, text, seconds there).
     pub(in crate::client) fn hud_tip(&self) -> Option<(String, String, Option<window::Icon>, f32)> {
         hud::tip(self)
+    }
+
+    /// Each running mod's id and description (its mod.toml's), for the layout editor.
+    pub(in crate::client) fn descriptions(&self) -> Vec<(String, String)> {
+        self.vms.iter().map(|vm| (vm.manifest.id.clone(), vm.manifest.description.clone())).collect()
     }
 
     /// Whether a mod hid a native HUD piece (ui.native.hide).
@@ -2898,6 +2918,84 @@ mod tests {
         assert_eq!(tri(&vm, "m"), Some(([[-4.0, 0.0], [10.0, 0.0], [0.0, 8.0]], [215, 190, 120, 255])));
     }
 
+    /// hud.image takes a PNG's path or a game sprite's library and index, one of them; a game sprite needs the game's
+    /// UI data, which this test does not lend.
+    #[test]
+    fn hud_image_names_its_picture_one_way() {
+        let vm = Vm::new(
+            manifest::Manifest { id: "t".into(), ..Default::default() },
+            PathBuf::from("."),
+            vm::Source::Dir(PathBuf::from(".")),
+        )
+        .unwrap();
+        api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
+        let err = |code: &str| vm.lua.load(code).exec().unwrap_err().to_string();
+        assert!(err(r#"hud.image("a", {})"#).contains("needs path"));
+        assert!(err(r#"hud.image("a", {path = "a.png", game = "menu    keytops3", index = 1})"#).contains("not both"));
+        assert!(err(r#"hud.image("a", {game = "menu    keytops3"})"#).contains("needs index"));
+        assert!(
+            err(r#"hud.image("a", {game = "menu    keytops3", index = 516})"#).contains("UI data is not available")
+        );
+        assert!(vm.st.borrow().hud.is_empty());
+        vm.lua.load(r#"hud.rect("r", {})"#).exec().unwrap();
+        assert!(err(r#"hud.set("r", {game = "menu    keytops3"})"#).contains("needs index"));
+        // index alone names no library: an error, not a call that changes nothing.
+        assert!(err(r#"hud.image("a", {index = 516})"#).contains("index needs game"));
+        assert!(err(r#"hud.image("a", {path = "a.png", index = 516})"#).contains("index needs game"));
+        assert!(err(r#"hud.set("r", {index = 517})"#).contains("index needs game"));
+        assert!(err(r#"hud.sprite_info("menu    keytops3", 516)"#).contains("UI data is not available"));
+    }
+
+    /// hud.sprite_info and hud.image's game sprites with the game's UI data lent, as in the mod phase: the map's
+    /// markers' sizes and origins, nil for a sprite the library lacks, and hud.md's placing example. Needs the
+    /// installed game; skipped without it.
+    #[test]
+    fn hud_sprite_info_reads_the_game() {
+        let cfg = crate::config::Config::load();
+        let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
+        let Ok(dll) = std::fs::read(crate::dat::ffximain(&cfg.ffxi_dir())) else { return };
+        let Ok(data) = super::super::game_ui::GameUiData::load(&index, &dll) else { return };
+        let gu = super::super::game_ui::GameUi::new(data);
+        let vm = Vm::new(
+            manifest::Manifest { id: "t".into(), ..Default::default() },
+            PathBuf::from("."),
+            vm::Source::Dir(PathBuf::from(".")),
+        )
+        .unwrap();
+        api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
+        vm.lua.set_app_data(api::GuRef(&gu as *const _));
+        let info = |code: &str| -> Option<[f64; 4]> {
+            let t: Option<mlua::Table> = vm.lua.load(code).eval().unwrap();
+            t.map(|t| ["w", "h", "x", "y"].map(|k| t.get::<f64>(k).unwrap()))
+        };
+        assert_eq!(info(r#"return hud.sprite_info("menu    keytops3", 516)"#), Some([16.0, 16.0, 0.0, -2.0]));
+        assert_eq!(info(r#"return hud.sprite_info("MENU    Keytops3", 525)"#), Some([8.0, 14.0, 4.0, -1.0]));
+        assert_eq!(info(r#"return hud.sprite_info("menu    keytops3", 100000)"#), None);
+        assert_eq!(info(r#"return hud.sprite_info("menu    nosuchlib", 0)"#), None);
+        assert_eq!(info(r#"return hud.sprite_info("menu    keytops3", -1)"#), None);
+        // hud.md's example: the up arrow at 1.5 times the game's size, its origin at (100, 80).
+        vm.lua
+            .load(
+                r#"
+                local s = hud.sprite_info("menu    keytops3", 525)
+                local k = 1.5
+                hud.image("up", {
+                  game = "menu    keytops3", index = 525,
+                  x = 100 + s.x * k, y = 80 + s.y * k, w = s.w * k, h = s.h * k,
+                })
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let st = vm.st.borrow();
+        let e = st.hud.iter().find(|e| e.id == "up").unwrap();
+        let hud::Kind::Image { w, h, .. } = &e.kind else { panic!("not an image") };
+        // Its bounds start 4 right of the origin and 1 above it: (106, 78.5).
+        assert_eq!((*w, *h, e.x, e.y), (12.0, 21.0, 106.0, 78.5));
+        drop(st);
+        vm.lua.remove_app_data::<api::GuRef>();
+    }
+
     /// hud.bubble: the tail leaves the side facing its point and stops at its length; none for a point inside; the
     /// outline and feathering go round it.
     #[test]
@@ -3022,6 +3120,62 @@ mod tests {
         }
         let seen: Vec<String> = vm.lua.globals().get("SEEN").unwrap();
         assert_eq!(seen, vec!["start 1500 257 17830030", "end 1500 257 true"]);
+    }
+
+    /// message / message_end: a handler gets what was said as a table (a missing speaker or event is nil), and the
+    /// same table again with how the message ended.
+    #[test]
+    fn message_and_its_end_reach_the_mods() {
+        let mut host = Host::default();
+        host.started = true;
+        let said = serde_json::json!({
+            "serial": 7, "id": 8317, "zone": 261, "event": 34, "speaker": "Balamor", "speaker_id": 0x0110_51fd,
+            "text": "Cross my heart and hope to die!\u{266a}", "waiting": true, "kind": "event",
+        });
+        let narrated = serde_json::json!({
+            "serial": 8, "id": 12, "zone": 261, "event": null, "speaker": null, "speaker_id": null,
+            "text": "The wind howls.", "waiting": false, "kind": "system",
+        });
+        host.raise("message", vec![said.clone()]);
+        host.raise("message_end", vec![said, "confirm".into()]);
+        host.raise("message", vec![narrated.clone()]);
+        host.raise("message_end", vec![narrated, "timed".into()]);
+        let vm = Vm::new(
+            manifest::Manifest { id: "t".into(), ..Default::default() },
+            PathBuf::from("."),
+            vm::Source::Dir(PathBuf::from(".")),
+        )
+        .unwrap();
+        api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
+        vm.lua
+            .load(
+                r#"
+                SEEN = {}
+                events.on("message", function(m)
+                  SEEN[#SEEN + 1] = ("%d %d %d %s %s %s %s %s: %s"):format(m.serial, m.id, m.zone, tostring(m.event),
+                    tostring(m.speaker), tostring(m.speaker_id), tostring(m.waiting), m.kind, m.text)
+                end)
+                events.on("message_end", function(m, how)
+                  SEEN[#SEEN + 1] = ("end %d %s"):format(m.serial, how)
+                end)
+            "#,
+            )
+            .exec()
+            .unwrap();
+        for (name, args) in std::mem::take(&mut host.events) {
+            let vals: Vec<mlua::Value> = args.iter().map(|a| api::to_lua(&vm.lua, a).unwrap()).collect();
+            vm.emit(name, mlua::MultiValue::from_iter(vals));
+        }
+        let seen: Vec<String> = vm.lua.globals().get("SEEN").unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                "7 8317 261 34 Balamor 17846781 true event: Cross my heart and hope to die!\u{266a}",
+                "end 7 confirm",
+                "8 12 261 nil nil nil false system: The wind howls.",
+                "end 8 timed",
+            ]
+        );
     }
 
     /// hud.portrait: its actor is wanted once however many show it, a later entity moves it, none is an error.
@@ -3977,12 +4131,13 @@ pub(super) fn filter_typed(w: &mut World, line: &str) -> Option<String> {
                     return;
                 }
                 vm.st.borrow_mut().deadline = Some(std::time::Instant::now() + vm::FILTER_CAP);
-                let r = f.call::<mlua::Value>(line.as_str());
+                // The filter reads a typed letter as its letter; what it gives back is as typed again.
+                let r = f.call::<mlua::Value>(crate::dat::font::latin_text(&line));
                 vm.st.borrow_mut().deadline = None;
                 match r {
                     Err(e) => vm.error(&e),
                     Ok(mlua::Value::Boolean(false)) => blocked = true,
-                    Ok(mlua::Value::String(t)) => line = t.to_string_lossy(),
+                    Ok(mlua::Value::String(t)) => line = crate::dat::font::typed_text(&t.to_string_lossy()),
                     Ok(_) => {}
                 }
             }
@@ -4794,6 +4949,16 @@ impl Host {
             }
         }
         out
+    }
+
+    /// Every window of the running mods as the modern UI keys it ("mod:MOD:WINDOW"), open or not.
+    pub(in crate::client) fn window_keys(&self) -> std::collections::HashSet<String> {
+        let running = self.vms.iter().filter(|v| v.suspended.is_none());
+        running
+            .flat_map(|vm| {
+                vm.st.borrow().windows.iter().map(|w| format!("mod:{}:{}", vm.manifest.id, w.id)).collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// The open windows `keep` takes (copied: the caller draws them while it changes the world).

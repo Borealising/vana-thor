@@ -77,6 +77,35 @@ deny["sticky.json"] = nil
 data.load()
 assert(one_entry("RDM", s) and data.get_raw("RDM", nil, 1, 9).ref == s)
 
+-- A group saved with its members moved: a last pick moves with its member. A failed shared save puts both back; a
+-- failed job save keeps the edit in memory, for a later save to write, so the pick moves with it.
+local function cure(name, was) return { name = name, action = { kind = "ma", name = name, target = "t" }, was = was } end
+for _, case in ipairs({ { shared = true, file = "sticky.json" }, { shared = false, file = data.file() } }) do
+  local gid = data.save_entry("RDM", nil, { name = "Cures", group = { cure("Cure"), cure("Cure II"),
+    cure("Cure III") } }, case.shared)
+  assert(gid and data.is_sticky(gid) == case.shared)
+  local before = data.get_entry("RDM", gid).group
+  local key = "RDM:" .. gid
+  storage.character.hb_last[key] = 3
+  local edit = { name = "Cures", group = { cure("Cure III", 3), cure("Cure", 1), cure("Cure II", 2) } }
+  deny[case.file] = true
+  local _, failed = data.save_entry("RDM", gid, edit, case.shared, before)
+  local kept, pick = data.get_entry("RDM", gid).group[1].name, storage.character.hb_last[key]
+  assert(failed and kept == (case.shared and "Cure" or "Cure III"), kept)
+  assert(pick == (case.shared and 3 or 1), "last pick after a failed save: " .. pick)
+  deny[case.file] = nil
+  if case.shared then
+    local _, again = data.save_entry("RDM", gid, edit, case.shared, before)
+    assert(not again)
+  else
+    -- Any later save writes the kept edit.
+    assert(data.save())
+  end
+  data.load()
+  kept, pick = data.get_entry("RDM", gid).group[1].name, storage.character.hb_last[key]
+  assert(kept == "Cure III" and pick == 1, kept .. " " .. pick)
+end
+
 -- Each file is written once a change.
 local writes = {}
 data.init({ read = function(f) return files[f] end, decode = json.decode, encode = json.encode,

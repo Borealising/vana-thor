@@ -17,10 +17,15 @@ pub enum Style {
     Gilt,
     /// Raised rows (a light top, a dark bottom), the cursor blue with a soft glow.
     Bevel,
+    /// The cursor a neon gradient band with a glowing bar at its left (neon.rs).
+    Neon,
+    /// Bare rows as the game's menus: the game's hand on the cursor's row (retail.rs).
+    Retail,
 }
 
 impl Style {
-    pub const ALL: [Style; 5] = [Style::Framed, Style::Hairline, Style::Soft, Style::Gilt, Style::Bevel];
+    pub const ALL: [Style; 7] =
+        [Style::Framed, Style::Hairline, Style::Soft, Style::Gilt, Style::Bevel, Style::Neon, Style::Retail];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -29,6 +34,8 @@ impl Style {
             Style::Soft => "soft",
             Style::Gilt => "gilt",
             Style::Bevel => "bevel",
+            Style::Neon => "neon",
+            Style::Retail => "retail",
         }
     }
 
@@ -69,6 +76,18 @@ fn rule(p: &Painter, r: Rect, y: f32, c: Color32) {
 fn back(p: &Painter, m: &Modern, r: Rect, s: State, style: Style) {
     let (gold, focus, bronze) = (m.theme.color("gold"), m.theme.color("focus"), m.theme.color("bronze"));
     match style {
+        Style::Neon => super::neon::row(p, m, r, s.on, s.hover, s.off),
+        Style::Retail => {
+            if s.on {
+                p.rect_filled(r, 0.0, Color32::from_white_alpha(10));
+                // The hand bobs as the game's does (20 frames a second over its six, FUN_1011c080's counter).
+                let frame = (m.now.get() * 20.0) as usize % 6;
+                let h = (r.height() * 0.95).clamp(18.0, 28.0);
+                super::retail::hand(p, m, pos2(r.min.x + 8.0, r.center().y), h, frame);
+            } else if s.hover {
+                p.rect_filled(r, 0.0, Color32::from_white_alpha(8));
+            }
+        }
         Style::Framed => {
             let sprite = match () {
                 _ if s.off => "controls/list_row_disabled",
@@ -200,7 +219,7 @@ fn more(p: &Painter, m: &Modern, r: Rect, s: State, style: Style, left: bool) {
 fn ink(m: &Modern, s: State, style: Style) -> Color32 {
     match () {
         _ if s.off => m.theme.color("muted"),
-        _ if s.on && matches!(style, Style::Hairline | Style::Gilt) => m.theme.color("gold"),
+        _ if s.on && matches!(style, Style::Hairline | Style::Gilt | Style::Neon) => m.theme.color("gold"),
         _ => m.theme.color("text"),
     }
 }
@@ -210,9 +229,7 @@ fn ink(m: &Modern, s: State, style: Style) -> Color32 {
 pub fn face(p: &Painter, m: &Modern, r: Rect, face: &str, tint: Color32) {
     let style = m.row_style.get();
     if style == Style::Framed || !face.starts_with("controls/list_row_") {
-        if let Some(s) = m.art.sprite(face) {
-            p.add(paint::nine_slice(&s, r, (r.height() / s.size.y).min(1.0), tint));
-        }
+        super::chrome::nine(p, m, face, r, super::chrome::Scale::Fit(r.height()), tint);
         return;
     }
     let s =

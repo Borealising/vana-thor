@@ -48,5 +48,5 @@ Five minutes after the pad's last input it lets go, and the desktop's timeout ap
 | `gamepad_padsin` | empty (retail's registry value, else FFXiPadConfig's XInput default) | Button settings in `padsin000` format: 32 numbers, one per function, each an XInput button number (0 B, 1 X, 2 Y, 3 A, 4 / 5 / 6 / 7 d-pad right / left / up / down, 8 LB, 9 LT, 10 L3, 11 RB, 12 RT, 13 R3, 14 Start, 15 Back), an axis 32 + n (1 left X, 2 left Y, 4 right X, 5 right Y; negative inverts) or -1. The positions are listed in MODLOG.md, "Gamepad" |
 | `gamepad_padexsin` | empty | `padexsin000`, the buttons used while the Button Combination button is held |
 | `gamepad_padguid` | empty (retail's `padguid000`, else the first controller) | The controller that plays, by its DirectInput instance GUID |
-| `gamepad_xinput` | unset (retail's `padmode000`, else on) | Read an XInput controller through XInput |
+| `gamepad_xinput` | unset (retail's `padmode000`, else on) | Read an XInput controller through XInput. On Windows this includes Steam Input's virtual pad (VID 28DE, PID 11FF), which retail reads through DirectInput |
 | `gamepad_sliders`, `gamepad_hat` | unset (as `gamepad_xinput`) | A DirectInput controller's sliders and hat switch take axis codes 7 / 8 and 9 / 10 |

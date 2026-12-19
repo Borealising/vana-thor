@@ -43,6 +43,8 @@
 ---| "zone_text" # A zone dialogue line came (s2c 0x036 / 0x02A / 0x027): its id in the install (res.zone_text), its actor, whether MesNum's bit 15 marks it plain, the packet.
 ---| "event_start" # An event (cutscene, NPC talk) is loaded and its script begins (game.event() is non-nil from now): the event's id and zone and the actor it is about, as its start packet has them (s2c 0x032 / 0x033 / 0x034, or the zone-in's 0x00A).
 ---| "event_end" # The event that started is over (game.event() is nil): its id and zone, and whether it was cancelled (by the server or the player, or dropped by a zone change or logout) rather than reaching its own end.
+---| "message" # A line of dialogue opens, in an event or sent by the server outside one: a table with its serial (to match it with message_end), id (in the zone's dialogue), zone, event (nil outside one), speaker (the name shown; nil for none), speaker_id (that entity's id; nil for none), text (the whole message, every page, unwrapped), template (the text with what the game filled in replaced by <player>, <number>, <item> and <key item>; nil when nothing was), fills (each fill's {kind, text}, in order), waiting (it waits for a key) and kind ("event", "npc" or "system").
+---| "message_end" # The message that opened is gone: its table again, and how: "confirm" (the player's key or a mod's advance), "cancel", "timed" (it closed by itself) or "event_end".
 ---| "damage" # A damage number: a battle message that puts one up (main and proc records), whatever the chat filters show.
 ---| "ipc_message" # Text the same mod sent from another game window on this machine (ipc.send; needs multibox).
 ---| "item_change" # A bag slot's count changed.
@@ -494,7 +496,7 @@ function hud.portrait(id, spec) end
 ---@param spec table 
 function hud.map(id, spec) end
 
---- Creates or replaces an image from a PNG in the mod's folder: x, y, path, w and h (window pixels; default the image's size), colour (a tint).
+--- Creates or replaces an image from a PNG in the mod's folder (path), or from a sprite of the game's own menu art read from the player's game files (game: a sprite library's name, e.g. 'menu    keytops3', with index: the sprite's number in it; in place of path; only in the mod phase, not in a filter, a packet hook or an input filter): x, y, w and h (window pixels; default the image's size), colour (a tint).
 ---@param id string 
 ---@param spec table 
 function hud.image(id, spec) end
@@ -504,7 +506,7 @@ function hud.image(id, spec) end
 ---@param spec table 
 function hud.icon(id, spec) end
 
---- Changes an element's fields (only those given); false clears a colour; an image takes a new path. Every element also takes window: the HUD window it belongs to ('hud' by default; hud.opacity sets a window's opacity); tip: a string or {title, text}, a tooltip shown while the pointer rests on it (false removes it); and anchor: a modern panel's name (ui.native.panels), making x and y signed offsets from one of the panel's corners (corner: top_left (the default), top_right, bottom_left, bottom_right), so the element follows the panel, and stays where a hidden panel last was (false: the window again); and top = true: drawn over every window (a drag's ghost), taking no pointer. HUD elements draw under the panels: place them beside a panel, or where a hidden one was.
+--- Changes an element's fields (only those given); false clears a colour; an image takes a new path, or a new game and index (those only in the mod phase). Every element also takes window: the HUD window it belongs to ('hud' by default; hud.opacity sets a window's opacity); tip: a string or {title, text}, a tooltip shown while the pointer rests on it (false removes it); and anchor: a modern panel's name (ui.native.panels), making x and y signed offsets from one of the panel's corners (corner: top_left (the default), top_right, bottom_left, bottom_right), so the element follows the panel, and stays where a hidden panel last was (false: the window again); and top = true: drawn over every window (a drag's ghost), taking no pointer. HUD elements draw under the panels: place them beside a panel, or where a hidden one was.
 ---@param id string 
 ---@param fields table 
 function hud.set(id, fields) end
@@ -538,6 +540,12 @@ function hud.screen() end
 ---@param id string 
 ---@return {x: number, y: number, w: number, h: number}?
 function hud.bounds(id) end
+
+--- A game sprite's size in sprite pixels (w, h; the current window style's for 'menu    win00') and its top-left from its origin, the point the game draws it from (x, y); nil when the library has no such sprite. Only in the mod phase, as hud.image's game.
+---@param game string a sprite library's name, as hud.image takes it
+---@param index integer 
+---@return {w: number, h: number, x: number, y: number}?
+function hud.sprite_info(game, index) end
 
 --- The game's windows open now, by name (menu, items, magic, ability, map, config, status, shop, trade, event, choice...).
 ---@return string[]
@@ -626,7 +634,7 @@ function ui.skin.sprite(name, path) end
 ---@param colour {r, g, b, a}|false 
 function ui.skin.colour(name, colour) end
 
---- Changes a modern window frame (window_normal, window_focused, window_inactive, window_alert, window_tooltip): path, a PNG laid out as the pack's frame (a square of the frame's size, corners its corner inset, transparent inside; edges tile from the middle), and top / bottom, the interior's colours (any not given stay the pack's). false gives it back. Applies in the pack border style (Settings). Needs ui.native.
+--- Changes a modern window frame (window_normal, window_focused, window_inactive, window_alert, window_tooltip): path, a PNG laid out as the pack's frame (a square of the frame's size, corners its corner inset, transparent inside; edges tile from the middle), and top / bottom, the interior's colours (any not given stay the pack's). false gives it back. Drawn as given whatever the theme's frame style. Needs ui.native.
 ---@param name string 
 ---@param frame {path: string?, top: table?, bottom: table?}|false 
 function ui.skin.frame(name, frame) end
@@ -1869,6 +1877,8 @@ function settings.get(key) end
 --   zone_text(id: integer, actor: integer, plain: boolean, packet: integer): A zone dialogue line came (s2c 0x036 / 0x02A / 0x027): its id in the install (res.zone_text), its actor, whether MesNum's bit 15 marks it plain, the packet.
 --   event_start(id: integer, zone: integer, actor: integer): An event (cutscene, NPC talk) is loaded and its script begins (game.event() is non-nil from now): the event's id and zone and the actor it is about, as its start packet has them (s2c 0x032 / 0x033 / 0x034, or the zone-in's 0x00A).
 --   event_end(id: integer, zone: integer, cancelled: boolean): The event that started is over (game.event() is nil): its id and zone, and whether it was cancelled (by the server or the player, or dropped by a zone change or logout) rather than reaching its own end.
+--   message(message: table): A line of dialogue opens, in an event or sent by the server outside one: a table with its serial (to match it with message_end), id (in the zone's dialogue), zone, event (nil outside one), speaker (the name shown; nil for none), speaker_id (that entity's id; nil for none), text (the whole message, every page, unwrapped), template (the text with what the game filled in replaced by <player>, <number>, <item> and <key item>; nil when nothing was), fills (each fill's {kind, text}, in order), waiting (it waits for a key) and kind ("event", "npc" or "system").
+--   message_end(message: table, how: string): The message that opened is gone: its table again, and how: "confirm" (the player's key or a mod's advance), "cancel", "timed" (it closed by itself) or "event_end".
 --   damage(actor: integer, target: integer, value: integer, message: integer): A damage number: a battle message that puts one up (main and proc records), whatever the chat filters show.
 --   ipc_message(text: string, from: string): Text the same mod sent from another game window on this machine (ipc.send; needs multibox).
 --   item_change(bag: integer, slot: integer, id: integer, count: integer, previous: integer): A bag slot's count changed.

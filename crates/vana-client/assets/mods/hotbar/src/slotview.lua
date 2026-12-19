@@ -179,7 +179,8 @@ function M.handle(e, h)
   if e.kind == "drop" then
     st.tile_at = nil
     local c = h.hit(e.x, e.y)
-    local id = e.from == "tiles" and tiledrag.last or nil
+    -- The library's two canvases: the job's macros ("tiles") and the shared ones ("shared").
+    local id = (e.from == "tiles" or e.from == "shared") and tiledrag.last or nil
     if type(c) == "table" and id then
       h.drop(c, id)
     else

@@ -128,7 +128,8 @@ The pack in use is the production pack v2 (2026-10-26, `crates/vana-client/asset
 replaced the same day):
 
 - `manifest.json`: 304 items with logical sizes, 2x atlas rects and nine-slice insets in logical pixels; six 2x
-  atlases; `svg/` sources; `theme.json` (the palette); `NINE_SLICE.md` (the frame contract).
+  atlases; `svg/` sources; `themes/` (the built-in themes, docs/modern-ui-themes.md);
+  `NINE_SLICE.md` (the frame contract).
 - Window frames (normal, focused, inactive, alert, tooltip, border-only): 80 x 80 logical, 24 insets, ornamented
   edges meant to be tiled, never stretched. Every variant shares the border shape and has a pure vertical gradient
   inside; the layer cuts each variant's border out with the border-only frame's alpha and draws the gradient
@@ -204,14 +205,19 @@ Milestone 1:
   `modern_chat_hidden`, by name). Num+ skips hidden tabs. Tabs that don't fit before the settings button are left
   out, the open one always kept (those before it give way).
 - The top bar: retail's titlewin, helpwind (marquee, busy strip, "Help" legend) and netstat (meter, %, S / R) in
-  their places and by their fade rule (hudtop.rs fills a TopView), in the pack's frames on a layer that takes no input.
+  their places and by their fade rule (hudtop.rs fills a TopView). Each is a panel (Menu Title, Help Bar, Network;
+  2026-12-05, the user: the editor must not leave it out): placed, joined and shown per mode as any window, the help
+  line joined to the title and the network to it until moved; the editor shows them whatever the menus do. The
+  windows on the top edge stand under the boxes at the screen's top. The editor's window stays over everything.
 - The chat window runs the retail log's rule (logwin::LogAnim, shared with the retail log) on its wrapped rows:
   a period per new row up to the lines its room holds, a row off every period down to the min lines, Escape, the
   chat line's two rows (the line in the bottom row, an empty row above it), the eased height, the slide-in, the full
   log closing it. With no lines it goes on folding down through its tab row until it is gone, at the same rate
   (user's call: no fade). It sits on the screen's bottom and grows upward; moving or resizing a panel holds it open.
-- Docking: a panel let go with its bottom within 5 px of another's top (over it) sits on it and keeps the distance
-  as the other moves, grows or folds away; chains follow, a hidden target counts as no height where it sits.
+- Anchors (2026-12-04, replacing docking): a panel is held to another by a point on it on a point of the other, an
+  offset apart (config `modern_places` `anchor`; old saves' `dock` reads as the same place). It keeps that as the
+  other moves, grows or folds away; chains follow, a hidden target counts as no size where it stands. Outside the
+  layout editor a drag on any panel of a group moves the whole group; only the editor joins and parts panels.
   Defaults as retail: the location panel on the chat window (the compass on the log), the combat window on the
   location panel, the target on the party window (targetwi on the party window). The game's windows still drawn
   retail-style that stack on the log (flag 0x1000) stack on the modern chat window, the Timers window too.
@@ -741,3 +747,49 @@ Milestone 1:
   2..8) above each bag's rows, and above the top visible row, once it lists rows from more than one bag (ours; retail
   has no headers). The order and keys stay as retail's.
 - Not yet: alliance rows live.
+
+## The rework (2026-12-04, branch feat/ui-rework)
+
+The user's plan: the UI completely themeable without a mod, an edit mode showing every panel, anchors between
+windows, a modern and flashy look ("neon accents, gradients, something like FFXIV"), and no change to what anything
+does.
+
+- Themes are data (docs/modern-ui-themes.md): Bronze (the look before, pixel for pixel) and Neon (the default) built in, others in
+  the themes folder on disk; Settings > Interface > Theme; edits apply live. `modern-shot --theme NAME`.
+- Every control, bar and frame is drawn through one place (chrome.rs, borders.rs, rows.rs, tabs.rs): the pack's
+  sprites or the neon chrome (neon.rs). A sprite a mod or a theme replaces is drawn as that sprite in every style.
+- The layout editor (edit.rs; /uiedit, Settings > Interface > Edit Layout; Escape or Done ends it): every panel over
+  a dimmed screen, those not open as labelled outlines. A drag moves a panel alone; let go with an edge by another
+  panel's opposite edge (start, middle or end aligned, 18 px reach) it is joined there and the link drawn; on another
+  panel's title band it becomes a tab. Alt+drag moves a group; a right click parts a panel, or takes a tab out (the
+  host's tab parts the group). Grid, closed windows on or off, Reset Layout. `modern-shot --edit`. The editor's
+  window opens under the top bar, stays over everything (its open lists over it) and moves by a drag on it.
+- The editor shows what the UI modes hide, and each element the modes may hide has mode buttons by its label
+  (Explore, Combat, Manage: lit where it shows; Pin), the same toggles as /uimodes (2026-12-05, the user: the editor's
+  selectors are to replace /uimodes); the toolbar has Mode Fades and Reset Modes and lists, with their buttons, what
+  the modes may hide that is not on the screen. The mods' HUD groups are outlined there with their buttons (their mods
+  place them).
+- Edge windows in the editor (2026-12-05): the Timers' three windows (shown while empty in the editor, "None now"),
+  the minimap, Wide Scan, Training, Skillchains and every mod's edge window (Hotbars). The buffs and debuffs windows
+  stop following the recasts' place once the recasts are moved.
+- One set of rules for every window, built-in or a mod's (user, 2026-12-05): an edge window held by a screen edge
+  slides along it and folds into it; standing free, held to another window or in a tab group it is a panel like any
+  other (extras.rs as_panel: the panel frame, its heading, folded to the heading alone; in a tab group the tab is its
+  heading and it never folds), joined and tabbed as they
+  are, and let go by a screen edge it is held there again. Windows join to edge windows, and an edge window dropped on
+  a title band becomes a tab. A tab group of edge windows (every member on screen one) is held by a screen edge as one
+  of them (Panels::show: the edge window's place, margins and open frame; a drag slides it along the edge or pulls it
+  off; it never folds); a group with any other window in it stands free (a held host it is merged into stands free
+  first). The Timers' recasts, buffs and debuffs can be one window with three tabs. A mod's tab is named by its window's title. A
+  mod's window not open shows as an outline, as a built-in one does (not popups, prompts or windows standing in for a
+  built-in panel).
+- The toolbar's Show list (All modes by default, or Exploration, Combat, Management) narrows the editor to what that
+  mode shows: the elements the modes may hide by their mode buttons, and the windows that only open in one mode by it
+  (the menus and the windows they open in Management, the battle commands in Combat). Each closed panel's outline says
+  what it is; a drawn element says so when hovered (a mod's window: its mod's description).
+- The macro palette (Ctrl / Alt) shows in the editor (the Ctrl one while neither is held) and can be placed there;
+  until then it stands over the chat window as before.
+- Tab groups (experimental; config `modern_places` `tab`): a group stands at its host's place and shows one member at
+  a time with a tab for each open member; the member with the keys comes to the front by itself.
+- Left: layout numbers (paddings, row and button heights) are not theme values yet; closed panels and closed mod
+  windows show as outlines or rows in the toolbar, not sample contents; /uimodes is still there.

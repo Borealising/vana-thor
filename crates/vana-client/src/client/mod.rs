@@ -701,7 +701,8 @@ struct Entity {
     /// +0x13c bit 0 (event op 0xac sub 4; only the entity reset clears it): 0x00E leaves its position alone, and an
     /// event end reseats it though it is reserved (FUN_100ae3f0).
     keep_event_pos: bool,
-    /// +0x12c bit 17 (event op 0x94, FUN_100b7e20): no occlusion test (FUN_100c9da0); never cleared.
+    /// +0x12c bit 17 (event op 0x94 writes it from its u8 @1: FUN_100b9da0 in 30261204_0): the actor's box does not
+    /// cull it: not a missing one, nor the near plane, the draw distance, the viewport or occlusion (`box_shown`).
     no_occlusion: bool,
     /// +0x12c bit 26 (event op 0xa4): the eye near it does not fade it (FUN_100c63d0 sets model +0x664 to 1); cleared
     /// when an event unbinds it (FUN_100ae3f0).
@@ -709,6 +710,9 @@ struct Entity {
     /// Entity +0x130 bit 18 (0x00E u32 @0x28 bit 31): drawn at half alpha, over the near-camera fade. Our 0x037
     /// clears it.
     half_fade: bool,
+    /// Entity +0x130 bit 0 (0x00E u32 @0x28 bit 7; an 0x00D clears it): no viewport and no occlusion test
+    /// (`box_shown`).
+    no_screen_test: bool,
     /// GroundFlag or HackMove (net.rs EntityUpdate::no_snap): no event ground snap and no ground tilt.
     no_snap: bool,
     /// A door's id (0x00E SubKind 2, u32 @0x34); 0 for anything else.
@@ -2293,6 +2297,7 @@ fn self_entity(w: &World) -> Entity {
         no_occlusion: false,
         no_near_fade: false,
         half_fade: false,
+        no_screen_test: false,
         no_snap: false,
         door: 0,
         lift: None,
@@ -3044,6 +3049,11 @@ fn world_hud(
                 // (FUN_101dd4c0) read ids 0..3 instead, bound with no flag: Shift + arrows still step them.
                 egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight
                     if modifiers.shift && !arrows_take_shift(world) => {}
+                // Ours: Escape ends the modern layout editor (/uiedit).
+                egui::Key::Escape if world.modern && world.ui_edit => {
+                    world.ui_edit = false;
+                    world.sounds.push(crate::audio::Ui::Cancel as u32);
+                }
                 // Ours: Escape closes the modern UI Modes editor (/uimodes), drawn over everything.
                 egui::Key::Escape if world.modern && world.uimodes_open => {
                     world.uimodes_open = false;
@@ -4108,7 +4118,8 @@ fn world_hud(
         }
     }
 
-    paginate(gu, world, logwin::text_width(sw, world.log.cfg.pct));
+    let page_w = logwin::text_width(sw, world.log.cfg.pct);
+    paginate(gu, world, page_w);
     if let Some((tier, flat)) = world.arealist_req.take() {
         arealist::open_event(world, gu, tier, flat);
     }
@@ -4138,6 +4149,15 @@ fn world_hud(
     for l in page_lines {
         world.chat.push_event(l, colour, false, print_mode);
         world.chat.mark_last(1);
+    }
+    // The messages behind a cancelled one: the first page of each, after the cancelled message's own, and no
+    // window (`event::State::cancel_open`). Retail's window is closed by then, so no row is marked as an open page.
+    for m in std::mem::take(&mut world.cancelled_msgs) {
+        let colour = m.mode.and_then(|k| world.battle.as_ref().map(|bt| bt.colour_in(k, &world.game))).unwrap_or(WHITE);
+        let first = pages_of(gu, world, &m, page_w).swap_remove(0);
+        for l in first {
+            world.chat.push_event(l, colour, false, page_mode(m.mode));
+        }
     }
     if world.page_from.is_some() && world.rem_open_at.is_none() {
         world.rem_open_at = Some(world.chat.len());
@@ -6013,6 +6033,7 @@ fn place_mogdoor(w: &mut World) {
             no_occlusion: false,
             no_near_fade: false,
             half_fade: false,
+            no_screen_test: false,
             no_snap: false,
             // FUN_101d2ff0: FUN_100acba0(_720) makes it a door as server doors are.
             door: myroom::DOOR,
@@ -6068,21 +6089,25 @@ fn event_window(gu: &mut GameUi, world: &World, sw: f32, sh: f32, tw: f32) -> Op
 /// FUN_10126c60: pages of at most 4 wrapped lines. A page after the first starts at its line with two spaces (not for
 /// mode 0x97) and the colour code that line had; the message's mode decides the indent.
 fn paginate(gu: &GameUi, world: &mut World, tw: f32) {
-    let indent = event::message_ref(world)
-        .and_then(|m| m.mode)
-        .is_some_and(|m| world.battle.as_ref().is_some_and(|bt| bt.indents(m)));
-    let Some(m) = event::message(world) else { return };
+    let Some(m) = event::message_ref(world) else { return };
     if m.pages.as_ref().is_some_and(|(w, _)| *w == tw) {
         return;
     }
-    let pages = cut_pages(
+    let pages = pages_of(gu, world, m, tw);
+    let Some(m) = event::message(world) else { return };
+    m.page = m.page.min(pages.len() - 1);
+    m.pages = Some((tw, pages));
+}
+
+/// A message's pages at the width `tw` (`paginate`): at least one.
+fn pages_of(gu: &GameUi, world: &World, m: &event::Msg, tw: f32) -> Vec<Vec<String>> {
+    let indent = m.mode.is_some_and(|k| world.battle.as_ref().is_some_and(|bt| bt.indents(k)));
+    cut_pages(
         &m.lines.join("\n"),
         m.mode == Some(0x97),
         |t| gu.wrap_spans(t, tw, indent),
         |t| gu.wrap_indent(t, tw, indent),
-    );
-    m.page = m.page.min(pages.len() - 1);
-    m.pages = Some((tw, pages));
+    )
 }
 
 /// FUN_10126c60's cut: `spans` gives the wrapped lines' byte offsets, `wrap` the lines as drawn.
@@ -6612,19 +6637,20 @@ fn near_camera_fade(p: Vec3, eye: Vec3) -> f32 {
 /// Zone NPC names (FUN_10093bd0): file 0x1a40 + zone (0x150db + zone from 256), 0x20-byte records of
 /// name (24 bytes; the client clears +0x18) and u32 server id at +0x1c.
 fn npc_names(index: &DatIndex, zone: u16) -> HashMap<u32, String> {
+    read_npc_names(index, zone).unwrap_or_default()
+}
+
+/// `npc_names`, or why the zone's file could not be read (ours: `event-run --json` fails on it).
+pub(crate) fn read_npc_names(index: &DatIndex, zone: u16) -> anyhow::Result<HashMap<u32, String>> {
     let id = if zone < 0x100 { 0x1a40 + zone as u32 } else { 0x150db + zone as u32 };
-    let Ok(d) = index.read(id) else { return HashMap::new() };
-    d.as_chunks::<0x20>()
-        .0
-        .iter()
-        .filter_map(|r| {
-            let id = u32::from_le_bytes(r[0x1c..0x20].try_into().ok()?);
-            let name = &r[..r[..0x18].iter().position(|&b| b == 0).unwrap_or(0x18)];
-            (id != 0).then(|| (id, String::from_utf8_lossy(name).into_owned()))
-        })
-        // FUN_1008a930 takes the first record with the id.
-        .rev()
-        .collect()
+    let d = index.read(id)?;
+    let names = d.as_chunks::<0x20>().0.iter().filter_map(|r| {
+        let id = u32::from_le_bytes(r[0x1c..0x20].try_into().ok()?);
+        let name = &r[..r[..0x18].iter().position(|&b| b == 0).unwrap_or(0x18)];
+        (id != 0).then(|| (id, String::from_utf8_lossy(name).into_owned()))
+    });
+    // FUN_1008a930 takes the first record with the id.
+    Ok(names.rev().collect())
 }
 
 /// The modern UI's one-line names get a space after every colon ("Door:House" -> "Door: House"); retail's target
@@ -7547,6 +7573,61 @@ fn box_on_screen(
         .then_some(([lo.x, lo.y, hi.x, hi.y], lo.z + 0.25 * (hi.z - lo.z)))
 }
 
+/// Tests 1 and 3-5 for one actor's box (`corners`, None for a skeleton without one): Some when the box does not
+/// cull the actor, holding the rect and depth of the occlusion test that follows when there is one.
+///
+/// FUN_100c64c0 (30261204_0) culls a box with all 8 corners behind the near plane (0x100c7cc4), unless the entity's
+/// +0x12c bit 17 is set (event op 0x94): it reads the bit once at its top through vtable +0x148 (FUN_10084c90,
+/// called at 0x100c64dd) and passes over that cull (0x100c7cdc) and the draw distance (0x100c7dd1) with it. The
+/// viewport test is not there: it is FUN_1006c3f0's (called through FUN_1006c370 by FUN_100cbed0), which clamps the
+/// box's screen rect to the viewport, returns 0 for an empty one and else runs the occlusion test on it.
+/// FUN_100cbed0 calls it only with bit 17 and +0x130 bit 0 (the 0x00E's u32 @0x28 bit 7) both clear.
+///
+/// A skeleton without a box (vt+0x3c8 gives null) sets +0xb2 bit 0 and goes on at 0x100c7d04, past the corner
+/// tests to the same branch at 0x100c7dd1: with bit 17 that branch clears +0xb2 bit 0 again, so the missing box
+/// does not cull the actor either. (The branch is also taken, bit 17 or not, when vt+0x304 gives true and
+/// DAT_10489130 is set: 0x100c7dbe. What those two are was not read, and ours has no such case.)
+///
+/// So `uncullable` (bit 17) is drawn wherever its box is and without one, and `untested` (+0x130 bit 0) with its box
+/// off the screen but not behind the camera. Cutscenes need the first: a fight's motions carry the model many yalms
+/// from where the actor stands (zone 258 event 0, 10 to 14), and the camera follows the model, not the box.
+fn box_shown(
+    view: glam::Mat4,
+    proj: glam::Mat4,
+    model: glam::Mat4,
+    corners: Option<&[Vec3; 8]>,
+    uncullable: bool,
+    untested: bool,
+) -> Option<Option<([f32; 4], f32)>> {
+    if uncullable {
+        return Some(None);
+    }
+    let corners = corners?;
+    if untested {
+        let behind = corners.iter().all(|c| view.transform_point3(model.transform_point3(*c)).z > -0.1);
+        return (!behind).then_some(None);
+    }
+    box_on_screen(view, proj, model, corners).map(Some)
+}
+
+/// Ours, not retail's: the screen rect a faded actor's two passes are kept to (render `faded_rect`), None for the
+/// whole viewport. It is the box's rect, which holds the model only while the model is at its box. An actor marked
+/// to skip the viewport test (`uncullable`, `untested`) gets the viewport: op 0x94's are away from their boxes in
+/// the scene this was found in, and for the 0x00E's bit it is the safe reading (render `faded_one` has what
+/// retail does there; the rect is our saving).
+fn fade_screen(
+    view: glam::Mat4,
+    proj: glam::Mat4,
+    model: glam::Mat4,
+    corners: Option<&[Vec3; 8]>,
+    marked: bool,
+) -> Option<[f32; 4]> {
+    if marked {
+        return None;
+    }
+    box_on_screen(view, proj, model, corners?).map(|(rect, _)| rect)
+}
+
 /// The view depth of a box's farthest corner (FUN_100c63d0: -min z_view, against the actors' draw distance).
 fn box_depth(view: glam::Mat4, model: glam::Mat4, corners: &[Vec3; 8]) -> f32 {
     corners.iter().map(|c| -view.transform_point3(model.transform_point3(*c)).z).fold(f32::MIN, f32::max)
@@ -7679,6 +7760,13 @@ struct AreaSwitch {
     home_sub: Option<subarea::SubArea>,
     /// The zone's doors (states and flags; the event's commands stay in use) meanwhile.
     home_doors: Option<doors::Doors>,
+}
+
+impl AreaSwitch {
+    /// An event's area is shown, asked for or loading, or the zone's own scene is still set aside for one.
+    fn active(&self) -> bool {
+        self.want.is_some() || self.loading || self.shown.is_some() || self.home.is_some()
+    }
 }
 
 struct World {
@@ -8335,6 +8423,8 @@ struct World {
     recent_save: bool,
     /// The modern UI Modes editor is open (/uimodes, modern/modes.rs).
     uimodes_open: bool,
+    /// The modern layout editor is on (/uiedit, Settings' Edit Layout; modern/edit.rs).
+    ui_edit: bool,
     /// Favourites (favs.rs keys, the strip's order), whether the strip shows, and whether either changed since the save.
     favourites: Vec<String>,
     fav_strip: bool,
@@ -8375,6 +8465,9 @@ struct World {
     event_pending: Option<Box<event::Waiting>>,
     /// s2c 0x03B lines in the event message queues outside an event (event.rs `loose_*`; FUN_10127ea0 drops them).
     loose_msgs: std::collections::VecDeque<event::Msg>,
+    /// The messages that waited behind a cancelled event message: their first pages go to the log at the next HUD
+    /// pass and they are never shown (`event::State::cancel_open`).
+    cancelled_msgs: Vec<event::Msg>,
     /// Scheduler tasks, cutscene camera and screen fades (they outlive the event), and the camera drawn last.
     screen: event::Screen,
     last_camera: Option<Camera>,
@@ -8420,6 +8513,8 @@ struct World {
     /// target going, s2c 0x052, a zone change or 10 s (inf) do.
     control_lock: Option<(Instant, u32)>,
     lock_carry: bool,
+    /// Ours: (zone, instanced sub-area) last read from the NPC ids for event files (event::event_zone).
+    event_area: Option<(u16, u16)>,
     /// Mog House layout mode (client/layout.rs), and its view kept for the house visit (myroom +0x24).
     layout: Option<layout::Layout>,
     layout_view: u8,
@@ -9593,6 +9688,7 @@ impl App {
             self.audio_tried = false;
         }
         if let Some(gu) = self.game_ui.as_mut() {
+            gu.skin_theme(&self.cfg.modern_theme);
             gu.modern_skin(self.cfg.modern_ui);
         }
         if let Phase::World(w) = &mut self.phase {
@@ -10517,6 +10613,7 @@ impl App {
             Task::GameUi(Ok(data)) => {
                 let mut gu = GameUi::new(data);
                 // The lobby's windows wear the modern frames when Modern is chosen (the default stays retail).
+                gu.skin_theme(&self.cfg.modern_theme);
                 gu.modern_skin(self.cfg.modern_ui);
                 self.game_ui = Some(gu);
             }
@@ -11044,6 +11141,7 @@ impl App {
                             recent_picks: self.cfg.modern_recent.get(&login.name).cloned().unwrap_or_default(),
                             recent_save: false,
                             uimodes_open: false,
+                            ui_edit: false,
                             favourites: self.cfg.modern_favourites.get(&login.name).cloned().unwrap_or_default(),
                             fav_strip: self.cfg.modern_fav_strip,
                             fav_save: false,
@@ -11064,6 +11162,7 @@ impl App {
                             event: None,
                             event_pending: None,
                             loose_msgs: Default::default(),
+                            cancelled_msgs: Vec::new(),
                             screen: Default::default(),
                             last_camera: None,
                             sunshadow_diag: String::new(),
@@ -11087,6 +11186,7 @@ impl App {
                             event_end_at: None,
                             control_lock: None,
                             lock_carry: false,
+                            event_area: None,
                             layout: None,
                             layout_view: 0,
                             garden: None,
@@ -12324,7 +12424,20 @@ impl App {
                     world.self_moves.clear();
                     // A rest machine starts afresh in the new zone (rest.rs).
                     world.rests.clear();
-                    let current = world.zone == Some(zone) && world.scene == Some(scene);
+                    // Retail loads the zone's area at every zone-in, the one already loaded too: FUN_10094190 calls
+                    // FUN_1018c970 with the map number the 0x00A gave (u16 @0x42, or the one @0xAA on its other
+                    // branch), and FUN_1018cad0 under it frees what is loaded (FUN_1018cbf0) and loads with no test
+                    // for the id (30261102_0). Skipping the load for the zone and scene we already have is ours. It
+                    // must not be taken while an event's area (ops 0x34 / 0x35) stands in for the zone's: an event
+                    // that ended or was released in mid-scene leaves its area up, and the zone-in is what brings
+                    // the zone back.
+                    let swapped = world.area.active();
+                    if swapped {
+                        log::info!("zone-in: an event's area is up; loading zone {zone} again");
+                        // A load still in flight is dropped when it lands (Task::AreaLoaded tests `want`).
+                        world.area.want = None;
+                    }
+                    let current = world.zone == Some(zone) && world.scene == Some(scene) && !swapped;
                     let pending = world.loading == Some(zone) && world.loading_scene == scene;
                     if !current && !pending {
                         world.loading = Some(zone);
@@ -12501,6 +12614,7 @@ impl App {
                         no_occlusion: false,
                         no_near_fade: false,
                         half_fade: false,
+                        no_screen_test: false,
                         no_snap: e.no_snap.unwrap_or(false),
                         door: 0,
                         lift: None,
@@ -12705,6 +12819,9 @@ impl App {
                     }
                     if let Some(h) = e.half_fade {
                         entry.half_fade = h;
+                    }
+                    if let Some(t) = e.no_screen_test {
+                        entry.no_screen_test = t;
                     }
                     if let Some(m) = e.mon_stat
                         && m != entry.mon_stat
@@ -12956,9 +13073,9 @@ impl App {
                         world.inv_free = Some(items::free_slots(world, items::INVENTORY));
                     }
                 }
-                NetEvent::ItemNum { container, index, count } => {
+                NetEvent::ItemNum { container, index, count, lock } => {
                     world.inv_flags &= !0x800;
-                    world.inv.count(container, index, count)
+                    world.inv.count(container, index, count, lock)
                 }
                 NetEvent::Item { container, index, id, count, ext, lock, price } => {
                     world.inv_flags &= !0x800;
@@ -15949,6 +16066,15 @@ impl App {
         if let Phase::World(w) = &self.phase {
             w.lua.set_view(window, k);
         }
+        // Every modern window, from the login screen on, in the configured theme.
+        if self.cfg.modern_ui {
+            let m = self.modern.get_or_insert_with(|| modern::Modern::new(ctx));
+            m.follow_config_theme(ctx, &self.cfg.modern_theme, self.game_ui.as_ref());
+            let read = m.theme_read();
+            if let Some(gu) = self.game_ui.as_mut() {
+                gu.skin_reread(read);
+            }
+        }
         let screen_size = size;
         let ppp = ctx.pixels_per_point();
         if let Some(m) = &self.modern {
@@ -15990,7 +16116,7 @@ impl App {
         let mut lobby_apply = LobbyApply::default();
         // The game UI is the only UI: until its data loads nothing draws, and if it fails one plain error shows.
         if let Some(fr) = self.first_run.as_mut() {
-            match fr.ui(ctx) {
+            match fr.ui(ctx, self.modern.as_ref().filter(|_| self.cfg.modern_ui)) {
                 firstrun::Action::Quit => self.exit_requested = true,
                 firstrun::Action::Ready => {
                     // The folder may have been changed in the window: the config keeps it.
@@ -16025,12 +16151,23 @@ impl App {
         }
         if self.game_ui.is_none() {
             if self.game_ui_state == LoadState::Failed {
-                egui::Area::new(egui::Id::unique("error")).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(
-                    ctx,
-                    |ui| {
-                        ui.label(format!("The game data could not be loaded.\n{status}"));
-                    },
-                );
+                // With Modern on, in the theme's frame and colours.
+                let m = self.modern.as_ref().filter(|_| self.cfg.modern_ui);
+                let shown = egui::Area::new(egui::Id::unique("error"))
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        egui::Frame::new().inner_margin(if m.is_some() { 24.0 } else { 0.0 }).show(ui, |ui| {
+                            let text = format!("The game data could not be loaded.\n{status}");
+                            match m {
+                                Some(m) => ui.label(egui::RichText::new(text).color(m.plain_colour("text"))),
+                                None => ui.label(text),
+                            };
+                        });
+                    });
+                if let Some(m) = m {
+                    m.plain_backdrop(ctx);
+                    m.plain_frame(ctx, shown.response.rect);
+                }
             }
             return;
         }
@@ -17730,7 +17867,7 @@ impl App {
                 if let Some(gu) = self.game_ui.as_mut() {
                     self.ui_drawn = true;
                     gu.modern_scale = ctx.pixels_per_point() * self.ui_k.1;
-                    gu.set_style(world.game.get(0x12) as usize);
+                    gu.world_style(world.game.get(0x12) as usize);
                     window_closes(world, &input.events);
                     self.hud_blockers = world_hud(
                         gu,
@@ -17932,6 +18069,9 @@ impl App {
                         save = true;
                     }
                     copy_ui = s.s.copy_ui.take().and_then(|k| s.profiles.get(k).cloned());
+                    if std::mem::take(&mut s.s.edit_layout) {
+                        world.ui_edit = world.modern;
+                    }
                 }
                 if let Some(from) = copy_ui {
                     uiconf::copy_from(&mut self.cfg, world, &from);
@@ -21001,8 +21141,13 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
             && !(*id == w.my_id && w.camst.self_alpha <= 0.0)
             && !w.lua.look_hidden(*id);
         let bx = ch.skeleton.boxes.get(box_index(status)).or(ch.skeleton.boxes.first()).copied();
-        // FUN_100c63d0: past the draw distance by its box's farthest corner, neither drawn nor a target.
-        if r.clip[0] > 0.0 && *id != w.my_id && bx.is_some_and(|b| box_depth(cview, model, &box_corners(b)) > r.clip[0])
+        // FUN_100c63d0: past the draw distance by its box's farthest corner, neither drawn nor a target. Not an
+        // actor event op 0x94 marked (`box_shown`).
+        let (uncullable, untested) = w.entities.get(id).map_or((false, false), |e| (e.no_occlusion, e.no_screen_test));
+        if r.clip[0] > 0.0
+            && *id != w.my_id
+            && !uncullable
+            && bx.is_some_and(|b| box_depth(cview, model, &box_corners(b)) > r.clip[0])
         {
             far_out.insert(*id);
         }
@@ -21026,20 +21171,25 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
             );
         }
         // Tests 1-5 of FUN_100c63d0 / FUN_100cbde0: a box, faded in, in front and on screen.
+        let corners = bx.map(box_corners);
         if drawn
             && !far_out.contains(id)
             && a.alpha > 0.0
-            && let Some(b) = bx
-            && let Some((rect, z)) = box_on_screen(cview, cproj, model, &box_corners(b))
+            && let Some(test) = box_shown(cview, cproj, model, corners.as_ref(), uncullable, untested)
         {
             visible.insert(*id);
-            if !w.opts.occlusion || w.entities.get(id).is_some_and(|e| e.no_occlusion) {
-                r.occl.results.remove(id);
-            } else if *id != w.my_id {
-                r.occl.query(*id, rect, z);
+            match test {
+                Some((rect, z)) if w.opts.occlusion => {
+                    if *id != w.my_id {
+                        r.occl.query(*id, rect, z);
+                    }
+                }
+                _ => {
+                    r.occl.results.remove(id);
+                }
             }
         }
-        let screen = bx.and_then(|b| box_on_screen(cview, cproj, model, &box_corners(b))).map(|(rect, _)| rect);
+        let screen = fade_screen(cview, cproj, model, corners.as_ref(), uncullable || untested);
         let g = a.gpu.as_mut().unwrap();
         g.screen = screen;
         // FUN_100cbde0: k = model alpha x the near-camera fade, drawn as 1 from 0.8 up, else 1.25 k; then
@@ -22452,6 +22602,20 @@ pub(crate) fn egui_pass(ctx: &egui::Context, raw: egui::RawInput, ui: impl FnMut
 
 #[cfg(test)]
 mod tests {
+    /// A zone-in into the zone already loaded may keep the scene only while no event area is involved: one shown,
+    /// asked for or loading sends the zone-in through the load, as retail's does every time.
+    #[test]
+    fn event_area_ends_the_same_zone_shortcut() {
+        use super::AreaSwitch;
+        assert!(!AreaSwitch::default().active());
+        assert!(AreaSwitch { shown: Some(584), ..Default::default() }.active());
+        assert!(AreaSwitch { want: Some(584), ..Default::default() }.active());
+        assert!(AreaSwitch { loading: true, ..Default::default() }.active());
+        assert!(AreaSwitch { home: Some((None, None, None, None)), ..Default::default() }.active());
+        // The op's wait having ended says nothing about what is shown.
+        assert!(!AreaSwitch { done: true, ..Default::default() }.active());
+    }
+
     /// The zone-in walk's sends as a retail capture has them after c2s 0x00F: 0x0DB kind 1, 0x112 kind 0, 0x05A; again
     /// at the next zone-in, within the conquest gate's 120 s and with no reply to either request.
     #[test]
@@ -22701,6 +22865,44 @@ mod tests {
     }
 
     use super::*;
+
+    /// An actor event op 0x94 marked is drawn wherever its box is and without a box; one the 0x00E's bit marked with
+    /// its box off the screen but not behind the camera; an unmarked actor needs its box on the screen. A marked
+    /// actor's faded passes are not kept to its box's rect.
+    #[test]
+    fn marked_actors_drawn_with_box_off_screen() {
+        let view = glam::camera::rh::view::look_at_mat4(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), Vec3::NEG_Y);
+        let proj = glam::camera::rh::proj::directx::perspective(1.0, 1.5, 0.1, 1000.0);
+        let cs = box_corners([-1.8, 0.0, 0.4, -0.4, 0.4, -0.4]);
+        let at = |x: f32, z: f32| glam::Mat4::from_translation(Vec3::new(x, 0.0, z));
+        let shown = |x: f32, z: f32, uncullable: bool, untested: bool| {
+            box_shown(view, proj, at(x, z), Some(&cs), uncullable, untested)
+        };
+        // No box: only op 0x94's.
+        assert_eq!(box_shown(view, proj, at(0.0, -10.0), None, false, false), None);
+        assert_eq!(box_shown(view, proj, at(0.0, -10.0), None, true, false), Some(None));
+        assert_eq!(box_shown(view, proj, at(0.0, -10.0), None, false, true), None);
+        // Faded: an unmarked actor's passes keep to its box's rect (here the box is half off the screen's edge), a
+        // marked one's take the viewport, as do those of an actor with no box or with its box off the screen.
+        let edge = at(-8.1, -10.0);
+        let rect = fade_screen(view, proj, edge, Some(&cs), false).expect("a rect");
+        assert!(rect[0] > 0.5 && rect[0] < 1.0 && rect[2] > 1.0, "{rect:?}");
+        assert_eq!(fade_screen(view, proj, edge, Some(&cs), true), None);
+        assert_eq!(fade_screen(view, proj, edge, None, false), None);
+        assert_eq!(fade_screen(view, proj, at(40.0, -10.0), Some(&cs), false), None);
+        // In view: all drawn, and only the unmarked one gets an occlusion test.
+        assert!(matches!(shown(0.0, -10.0, false, false), Some(Some(_))));
+        assert_eq!(shown(0.0, -10.0, true, false), Some(None));
+        assert_eq!(shown(0.0, -10.0, false, true), Some(None));
+        // In front but far off to the side (the fight's motion has carried the model into view).
+        assert_eq!(shown(40.0, -10.0, false, false), None);
+        assert_eq!(shown(40.0, -10.0, true, false), Some(None));
+        assert_eq!(shown(40.0, -10.0, false, true), Some(None));
+        // Behind the camera: only op 0x94's.
+        assert_eq!(shown(0.0, 10.0, false, false), None);
+        assert_eq!(shown(0.0, 10.0, true, false), Some(None));
+        assert_eq!(shown(0.0, 10.0, false, true), None);
+    }
 
     /// Ctrl+0, Ctrl+Minus, Ctrl+Plus and Ctrl+Equals are macro keys: the app's context leaves the zoom alone (a plain
     /// egui context would reset or step it).

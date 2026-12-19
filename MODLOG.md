@@ -697,6 +697,7 @@ dated fragments (`docs/agents/modlog.md`) and are folded into the area file that
 - Mog storage gates on LSB, and the modern storage view (2026-11-09)
 - The modern storage view's sorting, and LSB's sort limit (2026-11-10)
 - Auto-sort: the list order kept through a zone change (2026-11-19)
+- s2c 0x01E carries LockFlg (2026-12-18)
 
 ## [Main menu windows](docs/modlog/menus.md)
 

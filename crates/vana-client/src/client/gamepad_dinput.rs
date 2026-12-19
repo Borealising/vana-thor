@@ -156,6 +156,14 @@ pub fn ig_match(id: &str, product: u32) -> bool {
     ((hex("PID_") & 0xffff) << 16 | (hex("VID_") & 0xffff)) == product
 }
 
+/// Steam Input's virtual gamepad (VID 28DE, PID 11FF) as a guidProduct.Data1. Steam makes it inside the game process
+/// and serves it through its XInput hooks, so no Plug and Play device carries it and FUN_10008ab0 never matches it.
+/// *(Not retail: retail reads it through DirectInput, where the triggers are one Z axis and no button. SDL's
+/// SDL_IsXInputDevice makes the same exception.)*
+pub fn steam_pad(product: u32) -> bool {
+    product == 0x11ff_28de
+}
+
 /// What FUN_100057d0 leaves: the XInput slot (pad +0xc9c, -1 before any) and whether the pad is read through
 /// XInput (+0xc99).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -225,7 +233,7 @@ pub use win::DInput;
 
 #[cfg(windows)]
 mod win {
-    use super::{Guid, JoyState, Listed, Pick, force, ig_match};
+    use super::{Guid, JoyState, Listed, Pick, force, ig_match, steam_pad};
     use std::ffi::c_void;
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         DIGCF_ALLCLASSES, DIGCF_PRESENT, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
@@ -393,7 +401,7 @@ mod win {
             &ctx.want,
             &ours(&inst.guidInstance),
             pad.xinput_loaded,
-            || is_xinput(inst.guidProduct.data1),
+            || steam_pad(inst.guidProduct.data1) || is_xinput(inst.guidProduct.data1),
             || pad.create(inst),
         );
         pad.pick = pick;
@@ -899,6 +907,15 @@ mod tests {
         assert!(!ig_match(id, 0x02ea045e));
         assert!(!ig_match(r"HID\VID_045E&PID_028E\3&2A8BE9F6&0&0000", 0x028e045e));
         assert!(!ig_match(r"USB\VID_054C&PID_09CC\5&1", 0x09cc054c));
+    }
+
+    #[test]
+    fn steam_virtual_pad() {
+        // Steam Input's virtual pad lists as product {11FF28DE-0000-0000-0000-504944564944} (PID 11FF, VID 28DE).
+        assert!(steam_pad(Guid::parse("{11FF28DE-0000-0000-0000-504944564944}").data1));
+        assert!(!steam_pad(0x028e045e));
+        // A Steam Controller's own HID device (PID 1102) is not the virtual pad.
+        assert!(!steam_pad(0x110228de));
     }
 
     /// FUN_100057d0 over a device list: X1, D1, X2, D2 (XInput or DirectInput), the XInput option on.

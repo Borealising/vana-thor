@@ -89,6 +89,198 @@ pub struct Sprite {
     pub cells: Vec<Cell>,
 }
 
+/// How a baked cell meets what is under it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CellBlend {
+    /// Alpha blended (blend off and the opaque blend are baked into the texels with alpha 1).
+    Over,
+    /// (Cs - 0) As + Cd.
+    Add,
+    /// (0 - Cs) As + Cd.
+    Subtract,
+}
+
+/// One cell with its corner colours and blend mode baked into its texels (straight RGBA), so a tint or a fade on top
+/// is a plain multiply: the colour clamp (0x80 = 1.0, alpha up to 1.5) and the blend-off cut happen here.
+#[derive(Clone, Debug)]
+pub struct BakedCell {
+    /// Corners TL, TR, BL, BR from the sprite's top-left, in sprite pixels.
+    pub corners: [[f32; 2]; 4],
+    /// Each corner's place in `rgba` (0..1), the cell's flips applied: one texel in from each side, past the border.
+    pub uv: [[f32; 2]; 4],
+    pub blend: CellBlend,
+    /// `rgba`'s size: the cell's texels and a border of one texel round them (`bake_cell`).
+    pub size: [u32; 2],
+    pub rgba: Vec<u8>,
+}
+
+impl BakedCell {
+    /// A subtractive cell as a black overlay taking away its luminance: the nearest a plain alpha blend gets.
+    pub fn darken_rgba(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.rgba.len()];
+        for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.rgba.as_chunks::<4>().0) {
+            let lum = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+            o[3] = (lum * p[3] as f32 / 255.0).round().min(255.0) as u8;
+        }
+        out
+    }
+}
+
+/// A sprite's cells baked for drawing at any size (`Sprite::bake`).
+#[derive(Clone, Debug)]
+pub struct BakedSprite {
+    /// The cells' bounds, in sprite pixels.
+    pub size: [f32; 2],
+    /// The bounds' top-left from the sprite's origin, the point the game draws it from: FUN_1011ff00 (30261204_0)
+    /// puts each corner at origin + corner x scale. `BakedCell::corners` count from the bounds' top-left instead.
+    pub origin: [f32; 2],
+    pub cells: Vec<BakedCell>,
+}
+
+/// A cell's blend as its (enable, A, B, D) picks it (render::ui::Blend; FUN_10120880 in 30261204_0 sets the D3D blend
+/// states from them, and blending off when the enable byte is 0 or for (0, 2, 0)).
+#[derive(Clone, Copy, PartialEq)]
+enum CellMode {
+    Alpha,
+    Add,
+    Subtract,
+    Opaque,
+    /// Blending off: drawn whole where the alpha test passes.
+    Cut,
+}
+
+impl Sprite {
+    /// Each cell's texels as FFXiMain draws them (its colours as FUN_10121630 in 30261204_0 scales them, 0x80 = 1.0;
+    /// its blend), from `images`; None for a sprite with no cells. Texels wrap as the UI sampler's ADDRESSU/V = WRAP.
+    pub fn bake(&self, images: &HashMap<String, UiImage>) -> Option<BakedSprite> {
+        let xs = self.cells.iter().flat_map(|c| c.corners.iter().map(|p| p[0]));
+        let ys = self.cells.iter().flat_map(|c| c.corners.iter().map(|p| p[1]));
+        let (x0, x1, y0, y1) = (xs.clone().min()?, xs.max()?, ys.clone().min()?, ys.max()?);
+        let cells = self.cells.iter().filter_map(|c| bake_cell(c, images.get(&c.texture)?, [x0, y0])).collect();
+        Some(BakedSprite {
+            size: [(x1 as i32 - x0 as i32).max(1) as f32, (y1 as i32 - y0 as i32).max(1) as f32],
+            origin: [x0 as f32, y0 as f32],
+            cells,
+        })
+    }
+}
+
+/// The largest cell side `bake_cell` bakes, in texels.
+const CELL_MAX: u32 = 4096;
+
+/// One cell's texels with a border of one texel round them, drawn with the uv one texel in, so what a filtered sample
+/// at the cell's edge mixes in is the border, whatever the sampler does past a texture's edge (the classic UI's
+/// repeats, egui's clamps; neither is reached).
+///
+/// Ours, not retail's. Retail magnifies UI textures with POINT and minifies with LINEAR (FUN_10161b70 in 30261204_0,
+/// the UI pass's states), so an enlarged sprite there mixes in no neighbour at all. Both our UIs filter linearly
+/// either way, so the border is chosen to add no line at the cell's edge rather than to copy retail's texels:
+/// - a texel beside the cell inside its image is that texel in the edge's colour (bled if transparent, below): what
+///   linear minification mixes in, as retail's does;
+/// - past the image's edge it is the cell's own edge texel, not the image's far side. Seen at 8x on 2026-12-15 with
+///   the wrapped border: keytops3 516, the home point crystal, is one turned blend-off cell over its whole 32 x 32
+///   image (maphp), whose bottom row is the crystal's tip and whose top row is empty, so the tip was mixed into the
+///   top edge and the blend-off cut drew it solid, a hairline beside the crystal (both UIs); keytops3 501's first
+///   frame cell ends at its image's right edge (buttonto, u 16..63 of 64), so column 0's half-transparent texels
+///   made a faint line at the button's seam (clear in the classic UI, barely seen in the modern one);
+/// - a transparent border texel takes the colour of the cell's edge texel beside it (alpha bleeding). The classic
+///   UI filters straight colour and alpha, so a transparent neighbour's own colour shows through at an enlarged
+///   cell's edge (the modern UI premultiplies, so it does not): 501's second frame cell ends beside transparent
+///   black texels (buttonto u 40), which would darken the button's right edge there.
+///
+/// The colour and the alpha test are still per texel here, applied before filtering. The border is for drawing the
+/// cell over its own corners; a cell tiled past its texels (a window's background, `UiBatch::push_cell_rect`) must be
+/// drawn from its image with wrapping, not from this.
+fn bake_cell(c: &Cell, img: &UiImage, origin: [i16; 2]) -> Option<BakedCell> {
+    let (w, h) = (c.size[0].max(1) as u32, c.size[1].max(1) as u32);
+    // A broken DAT or pack can give any u16 size: such a cell is left out, as one without its image is.
+    if w > CELL_MAX || h > CELL_MAX {
+        return None;
+    }
+    let (bw, bh) = (w + 2, h + 2);
+    let (iw, ih) = (img.width.max(1), img.height.max(1));
+    let mode = match (c.blend[0], c.blend[1], c.blend[2], c.blend[3]) {
+        (0, ..) | (_, 0, 2, 0) => CellMode::Cut,
+        (_, 0, 2, 1) => CellMode::Add,
+        (_, 2, 0, 1) => CellMode::Subtract,
+        (_, 0, 2, 2) => CellMode::Opaque,
+        _ => CellMode::Alpha,
+    };
+    let col = c.colors.map(|k| k.map(|v| v as f32 / 128.0));
+    let mut rgba = vec![0u8; bw as usize * bh as usize * 4];
+    for by in 0..bh {
+        for bx in 0..bw {
+            // (tx, ty): the texel from the cell's first, -1 and w (h) the border's.
+            let (tx, ty) = (bx as i64 - 1, by as i64 - 1);
+            // The corner colours land where the corners do: a flipped cell's left texels are on its right. A border
+            // texel takes its nearest edge's colour, which the vertex colour is at that edge.
+            let fx = (tx.clamp(0, w as i64 - 1) as f32 + 0.5) / w as f32;
+            let fy = (ty.clamp(0, h as i64 - 1) as f32 + 0.5) / h as f32;
+            let fx = if c.flip & 1 != 0 { 1.0 - fx } else { fx };
+            let fy = if c.flip & 2 != 0 { 1.0 - fy } else { fy };
+            let k: [f32; 4] = std::array::from_fn(|i| {
+                let top = col[0][i] + (col[1][i] - col[0][i]) * fx;
+                let bottom = col[2][i] + (col[3][i] - col[2][i]) * fx;
+                top + (bottom - top) * fy
+            });
+            // A border texel past the image's edge is the cell's own edge texel; the cell's texels themselves wrap as
+            // the UI sampler's ADDRESSU/V = WRAP does.
+            let src = |t: i64, n: u32, at: u16, len: u32| -> u32 {
+                let outside = (t < 0 || t >= len as i64) && !(0..n as i64).contains(&(at as i64 + t));
+                let t = if outside { t.clamp(0, len as i64 - 1) } else { t };
+                (at as i64 + t).rem_euclid(n as i64) as u32
+            };
+            let (u, v) = (src(tx, iw, c.uv[0], w), src(ty, ih, c.uv[1], h));
+            let si = (v as usize * img.width as usize + u as usize) * 4;
+            let Some(s) = img.rgba.get(si..si + 4) else { continue };
+            let p: [f32; 4] = std::array::from_fn(|i| (s[i] as f32 / 255.0 * k[i]).min(1.0));
+            // The alpha test (GREATER 0) cuts what blend off and the opaque blend draw whole.
+            let whole = if p[3] > 0.0 { 1.0 } else { 0.0 };
+            let p = match mode {
+                CellMode::Cut => [p[0], p[1], p[2], whole],
+                CellMode::Opaque => [p[0] * p[3], p[1] * p[3], p[2] * p[3], whole],
+                _ => p,
+            };
+            let di = ((by * bw + bx) * 4) as usize;
+            for i in 0..4 {
+                rgba[di + i] = (p[i] * 255.0).round() as u8;
+            }
+        }
+    }
+    // Alpha bleeding: a transparent border texel takes the colour of the cell's texel beside it (see above: 501).
+    for by in 0..bh {
+        for bx in 0..bw {
+            let inside = (1..bw - 1).contains(&bx) && (1..bh - 1).contains(&by);
+            let di = ((by * bw + bx) * 4) as usize;
+            if inside || rgba[di + 3] != 0 {
+                continue;
+            }
+            let ei = ((by.clamp(1, bh - 2) * bw + bx.clamp(1, bw - 2)) * 4) as usize;
+            let edge = [rgba[ei], rgba[ei + 1], rgba[ei + 2]];
+            rgba[di..di + 3].copy_from_slice(&edge);
+        }
+    }
+    let (mut u0, mut u1) = (1.0 / bw as f32, (bw - 1) as f32 / bw as f32);
+    let (mut v0, mut v1) = (1.0 / bh as f32, (bh - 1) as f32 / bh as f32);
+    if c.flip & 1 != 0 {
+        std::mem::swap(&mut u0, &mut u1);
+    }
+    if c.flip & 2 != 0 {
+        std::mem::swap(&mut v0, &mut v1);
+    }
+    Some(BakedCell {
+        corners: c.corners.map(|p| [(p[0] as i32 - origin[0] as i32) as f32, (p[1] as i32 - origin[1] as i32) as f32]),
+        uv: [[u0, v0], [u1, v0], [u0, v1], [u1, v1]],
+        blend: match mode {
+            CellMode::Add => CellBlend::Add,
+            CellMode::Subtract => CellBlend::Subtract,
+            _ => CellBlend::Over,
+        },
+        size: [bw, bh],
+        rgba,
+    })
+}
+
 #[derive(Clone)]
 pub struct SpriteLib {
     pub name: String,
@@ -309,8 +501,10 @@ impl UiFile {
         }
     }
 
+    /// A sprite library by name; a name padded to 16 bytes ("menu    frames  ") finds the trimmed one as norm_name
+    /// keeps it, as `menu` does.
     pub fn lib(&self, name: &str) -> Option<&SpriteLib> {
-        let name = name.to_ascii_lowercase();
+        let name = name.trim_end().to_ascii_lowercase();
         let name = lang_lib(&name).unwrap_or(&name);
         self.libs.iter().find(|l| l.name == name)
     }
@@ -418,6 +612,196 @@ mod tests {
         assert_eq!(m.hit(at, (119.0, 47.0), &[4]), None);
         assert_eq!(m.hit(at, (130.0, 56.0), &[4]), Some(1));
         assert_eq!(m.elements[4].offset(), (19, -3));
+    }
+
+    fn cell(blend: [u8; 4], colors: [[u8; 4]; 4], flip: u8) -> Cell {
+        Cell {
+            corners: [[0, 0], [2, 0], [0, 1], [2, 1]],
+            size: [2, 1],
+            uv: [0, 0],
+            flip,
+            colors,
+            blend,
+            texture: "t".into(),
+        }
+    }
+
+    fn bake(c: Cell, texels: &[u8]) -> BakedCell {
+        let img = UiImage { width: (texels.len() / 4) as u32, height: 1, rgba: texels.to_vec() };
+        let images = HashMap::from([("t".to_string(), img)]);
+        Sprite { cells: vec![c] }.bake(&images).unwrap().cells.remove(0)
+    }
+
+    /// The cell's own texels of `rgba` (a baked cell's, or its darkened copy), without the border.
+    fn inner(c: &BakedCell, rgba: &[u8]) -> Vec<u8> {
+        let [bw, bh] = c.size.map(|v| v as usize);
+        (1..bh - 1).flat_map(|y| rgba[(y * bw + 1) * 4..(y * bw + bw - 1) * 4].to_vec()).collect()
+    }
+
+    const WHITE: [[u8; 4]; 4] = [[0x80, 0x80, 0x80, 0x80]; 4];
+    /// Alpha 1.5, a cell's full alpha as `cell_color` loads it.
+    const FULL: [[u8; 4]; 4] = [[0x80, 0x80, 0x80, 192]; 4];
+
+    /// The colour multiply and its clamp go into the texels: a half-alpha texel under alpha 1.5 is 0.75, a whole one
+    /// stays 1; the blend comes out as the cell's.
+    #[test]
+    fn bake_clamps_the_cell_colour() {
+        let c = bake(cell([1, 0, 1, 0], FULL, 0), &[200, 100, 50, 128, 10, 20, 30, 255]);
+        assert_eq!(inner(&c, &c.rgba), [200, 100, 50, 192, 10, 20, 30, 255]);
+        assert_eq!(c.blend, CellBlend::Over);
+        assert_eq!(bake(cell([1, 0, 2, 1], WHITE, 0), &[0; 8]).blend, CellBlend::Add);
+        assert_eq!(bake(cell([1, 2, 0, 1], WHITE, 0), &[0; 8]).blend, CellBlend::Subtract);
+    }
+
+    /// A cell of a broken DAT's size is left out, not baked (its buffer's size would wrap), and corners far apart
+    /// do not overflow.
+    #[test]
+    fn bake_leaves_out_a_huge_cell() {
+        let mut huge = cell([1, 0, 1, 0], WHITE, 0);
+        huge.size = [u16::MAX, u16::MAX];
+        huge.corners = [[i16::MIN, i16::MIN], [i16::MAX, i16::MIN], [i16::MIN, i16::MAX], [i16::MAX, i16::MAX]];
+        let img = UiImage { width: 2, height: 1, rgba: vec![255; 8] };
+        let images = HashMap::from([("t".to_string(), img)]);
+        let s = Sprite { cells: vec![huge, cell([1, 0, 1, 0], WHITE, 0)] }.bake(&images).unwrap();
+        assert_eq!((s.cells.len(), s.size), (1, [65535.0, 65535.0]));
+    }
+
+    /// Blend off (byte 0 clear) draws whole where the alpha test passes; the opaque blend draws Cs As whole.
+    #[test]
+    fn bake_cuts_blend_off_and_opaque() {
+        let texels = [200, 100, 50, 128, 10, 20, 30, 0];
+        let off = bake(cell([0, 0, 2, 1], WHITE, 0), &texels);
+        assert_eq!((off.blend, inner(&off, &off.rgba)), (CellBlend::Over, vec![200, 100, 50, 255, 10, 20, 30, 0]));
+        let opaque = bake(cell([1, 0, 2, 2], WHITE, 0), &texels);
+        assert_eq!(inner(&opaque, &opaque.rgba), [100, 50, 25, 255, 0, 0, 0, 0]);
+    }
+
+    /// A flipped cell's corners sample the far texels, and its corner colours land where the corners are drawn.
+    #[test]
+    fn bake_flips_uv_and_colours() {
+        let left_red = [[0x80, 0, 0, 0x80], [0, 0, 0x80, 0x80], [0x80, 0, 0, 0x80], [0, 0, 0x80, 0x80]];
+        let c = bake(cell([1, 0, 1, 0], left_red, 1), &[255; 8]);
+        // One texel in from each side of the 4 x 3 bordered texture, then flipped.
+        let (t, b) = (1.0 / 3.0, 2.0 / 3.0);
+        assert_eq!(c.uv, [[0.75, t], [0.25, t], [0.75, b], [0.25, b]]);
+        // Texel 0 is drawn at the right corner (blue), texel 1 at the left (red).
+        let px = inner(&c, &c.rgba);
+        assert!(px[2] > px[0] && px[4] > px[6], "{px:?}");
+    }
+
+    /// Texels past the image wrap (ADDRESSU WRAP); turned corners are placed from the cells' top-left.
+    #[test]
+    fn bake_wraps_and_places_turned_cells() {
+        let mut c = cell([1, 0, 1, 0], WHITE, 0);
+        c.uv = [1, 0];
+        let w = bake(c.clone(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(inner(&w, &w.rgba), [5, 6, 7, 8, 1, 2, 3, 4]);
+        c.corners = [[0, 5], [9, -2], [7, 14], [16, 7]];
+        let img = UiImage { width: 2, height: 1, rgba: vec![255; 8] };
+        let s = Sprite { cells: vec![c] }.bake(&HashMap::from([("t".to_string(), img)])).unwrap();
+        assert_eq!(s.size, [16.0, 16.0]);
+        assert_eq!(s.origin, [0.0, -2.0]);
+        assert_eq!(s.cells[0].corners, [[0.0, 7.0], [9.0, 0.0], [7.0, 16.0], [16.0, 9.0]]);
+    }
+
+    /// The border is the texels beside the cell in its image, in its nearest edge's colour; past the image's edge it is
+    /// the cell's own edge texel, not the image's far side.
+    #[test]
+    fn bake_borders_the_cell_with_its_neighbours() {
+        let mut c =
+            cell([1, 0, 1, 0], [[0x80, 0, 0, 0x80], [0, 0, 0x80, 0x80], [0x80, 0, 0, 0x80], [0, 0, 0x80, 0x80]], 0);
+        c.uv = [1, 0];
+        // Four white texels, told apart by alpha: 10, 20, 30, 40. The cell is texels 1 and 2.
+        let px: Vec<u8> = [10, 20, 30, 40].iter().flat_map(|&a| [255, 255, 255, a]).collect();
+        let b = bake(c.clone(), &px);
+        assert_eq!(b.size, [4, 3]);
+        let row =
+            |y: usize| -> Vec<[u8; 4]> { (0..4).map(|x| b.rgba[(y * 4 + x) * 4..][..4].try_into().unwrap()).collect() };
+        // Left border: texel 0, red as the left edge; the cell's texels; right border: texel 3, blue as the right edge.
+        let mid = row(1);
+        assert_eq!(mid.iter().map(|p| p[3]).collect::<Vec<_>>(), [10, 20, 30, 40]);
+        assert!(mid[0][0] > mid[0][2] && mid[3][2] > mid[3][0], "{mid:?}");
+        // The image is one row high, so the rows above and below are past its edge: the cell's own rows.
+        assert_eq!(row(0), mid);
+        assert_eq!(row(2), mid);
+        // At the image's left edge the left border is the cell's own first texel (10), not the image's last (40).
+        c.uv = [0, 0];
+        let e = bake(c, &px);
+        assert_eq!(e.rgba[4 * 4 + 3], 10);
+    }
+
+    /// keytops3 516's case: a blend-off cell over its whole image, empty in its top row and solid in its bottom one.
+    /// The border above the cell is its own empty top row, so nothing of the bottom is mixed into the top edge.
+    #[test]
+    fn bake_border_does_not_wrap_past_the_image() {
+        let mut c = cell([0, 0, 2, 1], WHITE, 0);
+        (c.size, c.corners) = ([1, 2], [[0, 0], [1, 0], [0, 2], [1, 2]]);
+        let img = UiImage { width: 1, height: 2, rgba: vec![0, 0, 0, 0, 90, 120, 200, 255] };
+        let b = Sprite { cells: vec![c] }.bake(&HashMap::from([("t".to_string(), img)])).unwrap().cells.remove(0);
+        assert_eq!(b.size, [3, 4]);
+        let a = |x: usize, y: usize| b.rgba[(y * 3 + x) * 4 + 3];
+        assert_eq!((a(1, 0), a(1, 1), a(1, 2), a(1, 3)), (0, 0, 255, 255));
+    }
+
+    /// A transparent border texel takes the colour of the cell's texel beside it (keytops3 501's right edge, beside
+    /// transparent black): its alpha stays 0, so the classic UI's straight filtering mixes in no other colour.
+    #[test]
+    fn bake_bleeds_the_edge_colour_into_a_transparent_border() {
+        let mut c = cell([1, 0, 1, 0], WHITE, 0);
+        c.uv = [1, 0];
+        // Texel 0 transparent blue, 1 and 2 opaque red (the cell), 3 transparent green.
+        let px = [0, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 0];
+        let b = bake(c, &px);
+        let at = |x: usize| b.rgba[(4 + x) * 4..][..4].to_vec();
+        assert_eq!((at(0), at(3)), (vec![255, 0, 0, 0], vec![255, 0, 0, 0]));
+        assert_eq!(at(1), [255, 0, 0, 255]);
+    }
+
+    /// A subtracted cell's stand-in is black, as opaque as the cell is bright.
+    #[test]
+    fn darken_is_black_by_luminance() {
+        let c = bake(cell([1, 2, 0, 1], WHITE, 0), &[255, 255, 255, 255, 255, 0, 0, 128]);
+        assert_eq!(inner(&c, &c.darken_rgba()), [0, 0, 0, 255, 0, 0, 0, 38]);
+    }
+
+    /// keytops3 516, the map's home point marker: one turned cell, drawn whole (not a strip), and its bounds from its
+    /// origin; 525 (the up arrow) is not square. Needs the installed game; skipped without it.
+    #[test]
+    fn home_point_marker_bakes_whole() {
+        let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };
+        let Ok(file) = index.read(LOBBY_US) else { return };
+        let mut ui = UiFile::parse(&file).unwrap();
+        for &c in companions(LOBBY_US) {
+            ui.absorb(UiFile::parse(&index.read(c).unwrap()).unwrap(), true);
+        }
+        let lib = ui.lib("menu    keytops3").unwrap();
+        let s = lib.sprites[516].bake(&ui.images).unwrap();
+        assert_eq!((s.size, s.origin), ([16.0, 16.0], [0.0, -2.0]));
+        assert_eq!(s.cells.len(), 1);
+        // The map's up arrow: two turned cells over one 8 x 14 rectangle, 4 right of the origin and 1 above it.
+        let up = lib.sprites[525].bake(&ui.images).unwrap();
+        assert_eq!((up.size, up.origin, up.cells.len()), ([8.0, 14.0], [4.0, -1.0], 2));
+        let c = &s.cells[0];
+        let px = inner(c, &c.rgba);
+        let shown = px.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+        assert!(shown * 4 > px.len() / 4, "{shown} of {:?}", c.size);
+        // Its image's bottom row is the crystal's tip and its top row is empty: the border above the top edge is the
+        // top row, not the tip (the hairline beside it at 8x when it wrapped).
+        let top = &c.rgba[..c.size[0] as usize * 4];
+        assert!(top.as_chunks::<4>().0.iter().all(|p| p[3] == 0), "{top:?}");
+    }
+
+    /// A library is found by its name as the files pad it (16 bytes) and in any case, and through lang_lib's
+    /// renames either way.
+    #[test]
+    fn lib_name_padded_to_16_bytes_is_found() {
+        let lib = |name: &str| SpriteLib { name: name.into(), textures: Vec::new(), sprites: Vec::new() };
+        let ui = UiFile { libs: vec![lib("menu    yubi"), lib("menu    framesus")], ..Default::default() };
+        assert!(ui.lib("menu    yubi").is_some());
+        assert!(ui.lib("menu    yubi    ").is_some());
+        assert!(ui.lib("MENU    Yubi    ").is_some());
+        assert_eq!(ui.lib("menu    frames  ").map(|l| l.name.as_str()), Some("menu    framesus"));
+        assert!(ui.lib("menu    yub").is_none());
     }
 
     /// Needs the installed game; skipped without it.

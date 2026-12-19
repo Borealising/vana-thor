@@ -244,9 +244,7 @@ pub fn paint_button(p: &egui::Painter, m: &Modern, r: Rect, label: &str, font: &
         _ if hovered => "controls/button_hover",
         _ => "controls/button_normal",
     };
-    if let Some(sp) = m.art.sprite(face) {
-        p.add(paint::nine_slice(&sp, r, 0.5, Color32::WHITE));
-    }
+    super::chrome::nine(p, m, face, r, super::chrome::Scale::Fixed(0.5), Color32::WHITE);
     if s.cursor {
         ring(p, m, r.expand(1.0), 6.0);
     }
@@ -664,9 +662,7 @@ pub fn field(
 ) -> Rect {
     let (r, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
     let sprite = if caret.is_some() { "controls/input_focused" } else { "controls/input_normal" };
-    if let Some(s) = m.art.sprite(sprite).or_else(|| m.art.sprite("controls/input_focused")) {
-        ui.painter().add(paint::nine_slice(&s, r, (r.height() / s.size.y).min(1.0), Color32::WHITE));
-    }
+    super::chrome::nine(ui.painter(), m, sprite, r, super::chrome::Scale::Fit(r.height()), Color32::WHITE);
     let mut x = r.min.x + 10.0;
     if let Some(s) = icon.and_then(|i| m.art.sprite(i)) {
         ui.painter().add(paint::image(&s, pos2(r.min.x + 8.0, r.center().y - 9.0), 18.0, Color32::WHITE));
@@ -691,9 +687,7 @@ pub fn field_lines(
     let line_h = (font.size * 1.45).round();
     let (r, _) = ui.allocate_exact_size(vec2(width, 30.0 + line_h * rows.saturating_sub(1) as f32), Sense::hover());
     let sprite = if caret.is_some() { "controls/input_focused" } else { "controls/input_normal" };
-    if let Some(s) = m.art.sprite(sprite).or_else(|| m.art.sprite("controls/input_focused")) {
-        ui.painter().add(paint::nine_slice(&s, r, (30.0 / s.size.y).min(1.0), Color32::WHITE));
-    }
+    super::chrome::nine(ui.painter(), m, sprite, r, super::chrome::Scale::Fit(30.0), Color32::WHITE);
     let chars: Vec<char> = text.chars().collect();
     let (shown, at) = super::super::lua::window::area_rows(&chars, caret, rows);
     for (k, row) in shown.iter().enumerate() {
@@ -759,8 +753,9 @@ pub fn combo_list(
     let mut out = ComboOut::default();
     // Sized to the list: an area is otherwise held to egui's default 600 x 400 points, and a longer list's rows past
     // that were cut off inside its frame.
+    // A layer above the windows: raising one with it in the same frame keeps their old order.
     let area = egui::Area::new(id)
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Tooltip)
         .fixed_pos(frame.min - vec2(0.0, 3.0))
         .default_size(vec2(field.width(), h + 6.0))
         .constrain(false)
@@ -912,9 +907,7 @@ fn chevron_button(ui: &Ui, m: &Modern, r: Rect, id: egui::Id, dir: egui::Vec2, o
         _ if resp.hovered() => "controls/button_hover",
         _ => "controls/button_normal",
     };
-    if let Some(sp) = m.art.sprite(face) {
-        ui.painter().add(paint::nine_slice(&sp, r, 0.35, Color32::WHITE));
-    }
+    super::chrome::nine(ui.painter(), m, face, r, super::chrome::Scale::Fixed(0.35), Color32::WHITE);
     if cursor {
         ring(ui.painter(), m, r.expand(0.5), 4.0);
     }
@@ -1049,6 +1042,32 @@ pub fn from_steps(hsv: [usize; 3]) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_lists_draw_over_raised_windows() {
+        use crate::client::egui_pass;
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let m = Modern::new(&ctx);
+        let (win, list) = (egui::Id::unique("win"), egui::Id::unique("list"));
+        let field = Rect::from_min_size(pos2(100.0, 100.0), vec2(200.0, 26.0));
+        let items = ["a".to_string(), "b".to_string()];
+        let order = || ctx.memory(|mm| mm.layer_ids().collect::<Vec<_>>());
+        // Open once, then closed while the window is raised each frame: the list's layer is left under it.
+        for open in [true, false, false, true, true] {
+            egui_pass(&ctx, egui::RawInput::default(), |ui| {
+                let c = ui.ctx();
+                let w = egui::Area::new(win).order(egui::Order::Foreground).show(c, |ui| ui.label("window"));
+                if open {
+                    combo_list(c, &m, list, field, &items, 0, false, FontId::proportional(14.0));
+                }
+                c.move_to_top(w.response.layer_id);
+            });
+        }
+        let o = order();
+        let at = |id| o.iter().position(|l| l.id == id).unwrap();
+        assert!(at(list) > at(win), "{o:?}");
+    }
 
     #[test]
     fn walks_stops_and_lists() {

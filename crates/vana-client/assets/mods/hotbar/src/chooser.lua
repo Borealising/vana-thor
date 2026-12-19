@@ -30,6 +30,19 @@ local function clock(secs)
   return secs >= 60 and ("%d:%02d"):format(secs // 60, secs % 60) or tostring(secs)
 end
 
+-- A member's name, with its target when another member has the same name.
+local function row_name(group, m)
+  local name = data.name_of(m)
+  local target = m.action and data.trim(m.action.target) or ""
+  if target == "" then return name end
+  for _, other in ipairs(group) do
+    if other ~= m and data.name_of(other) == name then
+      return ("%s %s"):format(name, m.action.kind == "equip" and "(" .. target .. ")" or "<" .. target .. ">")
+    end
+  end
+  return name
+end
+
 local function rows_of(macro, suggested)
   local recasts = game.recasts()
   local rows = {}
@@ -37,7 +50,7 @@ local function rows_of(macro, suggested)
     local a = actions.of(m)
     local left = a and actions.recast(a, recasts) or 0
     local look = actions.look(m)
-    rows[k] = { data.name_of(m), left > 0 and clock(left) or "", tostring(k),
+    rows[k] = { row_name(macro.group, m), left > 0 and clock(left) or "", tostring(k),
       icon = look and { kind = look.kind, id = look.id } or nil,
       colour = suggested and suggested(m) and SUGGESTED or (a and not actions.usable(a, game.player()) and DIM) or nil }
   end

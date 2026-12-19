@@ -522,6 +522,8 @@ pub struct Config {
     pub modern_scale: u32,
     /// How opaque the modern windows' backgrounds are (0.1 ..= 1).
     pub modern_opacity: f32,
+    /// The modern UI's theme by name (assets/modern/themes, or a folder in the themes folder on disk).
+    pub modern_theme: String,
     pub modern_places: std::collections::BTreeMap<String, ModernLayout>,
     pub modern_chat_font: f32,
     /// The modern edge windows folded to their tabs, by panel (the minimap, Wide Scan).
@@ -608,20 +610,55 @@ impl Default for ModernModes {
 
 /// A modern UI panel's place: its left and top (or, for the panels that grow upward, its bottom `b`) as fractions of the
 /// screen, so it keeps its place whatever the Interface Size or the resolution; for the chat window its room in points
-/// (0: the default); or docked on another panel.
+/// (0: the default); or held to another panel.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, from = "SavedPlace")]
 pub struct ModernPlace {
     pub x: f32,
     pub y: f32,
     pub w: f32,
     pub h: f32,
     pub b: f32,
-    pub dock: Option<ModernDock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<ModernAnchor>,
+    /// Merged into another panel's tabs (not retail): that panel's id. The group shows one at a time, at its place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
     /// An edge window let go away from the edges: it stands at x / y with its whole frame.
     pub float: bool,
     /// An edge window held by the top (1) or the bottom (2) edge, x its left; 0 the left or right edge by x's sign.
     pub edge: u8,
+}
+
+/// A place as saved, a save from before anchors with its `dock`: read as that anchor.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SavedPlace {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    b: f32,
+    dock: Option<ModernDock>,
+    anchor: Option<ModernAnchor>,
+    tab: Option<String>,
+    float: bool,
+    edge: u8,
+}
+
+/// The modern UI's theme when the config names none.
+pub const DEFAULT_THEME: &str = "Neon";
+
+/// The edge windows a dock once named: those docks were never drawn (the panel stood at its place), so they are dropped.
+const DOCK_REFUSED: [&str; 7] =
+    ["timers", "minimap", "widescan", "regime", "timers_recasts", "timers_buffs", "timers_debuffs"];
+
+impl From<SavedPlace> for ModernPlace {
+    fn from(s: SavedPlace) -> Self {
+        let dock = s.dock.filter(|d| !DOCK_REFUSED.contains(&d.to.as_str()));
+        let anchor = s.anchor.or_else(|| dock.map(|d| d.anchor()));
+        ModernPlace { x: s.x, y: s.y, w: s.w, h: s.h, b: s.b, anchor, tab: s.tab, float: s.float, edge: s.edge }
+    }
 }
 
 /// A panel sitting on another: `gap` points between its bottom and the other's top, `dx` from the other's left, or
@@ -633,6 +670,35 @@ pub struct ModernDock {
     pub dx: f32,
     #[serde(default)]
     pub right: bool,
+}
+
+impl ModernDock {
+    /// The same place as an anchor: its bottom left on the other's top left (top right for `right`).
+    pub fn anchor(&self) -> ModernAnchor {
+        ModernAnchor {
+            to: self.to.clone(),
+            from: [0.0, 1.0],
+            at: [if self.right { 1.0 } else { 0.0 }, 0.0],
+            off: [self.dx, -self.gap],
+        }
+    }
+}
+
+/// A panel held to another (not retail): its point `from` (fractions of its width and height) on the other's point
+/// `at`, `off` points apart. The group moves together; only the layout editor joins or parts them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModernAnchor {
+    pub to: String,
+    pub from: [f32; 2],
+    pub at: [f32; 2],
+    pub off: [f32; 2],
+}
+
+impl ModernAnchor {
+    /// Stacked on `to`: its bottom left `gap` points over the other's top left, `dx` to the right.
+    pub fn on(to: &str, gap: f32, dx: f32) -> Self {
+        ModernAnchor { to: to.into(), from: [0.0, 1.0], at: [0.0, 0.0], off: [dx, -gap] }
+    }
 }
 
 /// A character's panel places by panel id.
@@ -838,6 +904,7 @@ impl Default for Config {
             modern_ui: false,
             modern_scale: 60,
             modern_opacity: 0.85,
+            modern_theme: DEFAULT_THEME.into(),
             modern_places: Default::default(),
             modern_chat_font: 15.0,
             modern_folded: Default::default(),
@@ -1304,6 +1371,10 @@ mod tests {
     fn lost(a: &serde_json::Value, b: &serde_json::Value, at: &str) -> Option<String> {
         match (a, b) {
             (serde_json::Value::Object(a), serde_json::Value::Object(b)) => a.iter().find_map(|(k, v)| {
+                // A panel's old dock is saved as its anchor.
+                if k == "dock" && (v.is_null() || b.contains_key("anchor")) {
+                    return None;
+                }
                 b.get(k).map_or_else(|| Some(format!("{at}.{k} dropped")), |w| lost(v, w, &format!("{at}.{k}")))
             }),
             (serde_json::Value::Array(a), serde_json::Value::Array(b)) if a.len() == b.len() => {

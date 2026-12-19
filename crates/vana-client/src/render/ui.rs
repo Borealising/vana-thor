@@ -781,6 +781,18 @@ impl UiBatch {
         }
     }
 
+    /// A quad of texture `texture` in blend `blend`, one colour (1.0 full) at every corner.
+    pub fn push_textured(
+        &mut self,
+        texture: &str,
+        blend: Blend,
+        corners: [[f32; 2]; 4],
+        uvs: [[f32; 2]; 4],
+        rgba: [f32; 4],
+    ) {
+        self.push_quad(Some(texture), blend, corners, uvs, [rgba; 4]);
+    }
+
     pub fn push_corners(&mut self, corners: [[f32; 2]; 4], rgba: [[f32; 4]; 4]) {
         self.push_quad(None, Blend::Alpha, corners, [[0.0; 2]; 4], rgba);
     }
