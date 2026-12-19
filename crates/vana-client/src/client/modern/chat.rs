@@ -1,5 +1,5 @@
 //! The modern chat window: the log's lines in their colours (in-line codes applied as the font does), filter tabs,
-//! timestamps as the log has them, the chat line while typing, the Enter key cap while a message waits for a key, and
+//! timestamps as the log has them, the chat line while typing, the kaipage arrow while a message waits for a key, and
 //! its settings (the font size) behind the button at the tabs' right. It grows and shrinks by the retail log's rule
 //! (logwin::LogAnim) on its rows.
 
@@ -1145,10 +1145,26 @@ fn pin_frame(m: &Modern, r: Rect) -> Shape {
     ])
 }
 
+/// Retail's kaipage arrow (a notched copper arrowhead, 10 x 11 on a 16 px row, 6 shimmer frames) in the theme's gold,
+/// left at `at.x`, centred on `at.y`.
+fn prompt_arrow(painter: &egui::Painter, m: &Modern, at: egui::Pos2, row: f32, t: f32) {
+    let (w, h) = (row * 0.62, row * 0.68);
+    let (l, r, top) = (at.x, at.x + w, at.y - h / 2.0);
+    let (tl, tr, notch, tip) =
+        (pos2(l, top), pos2(r, top), pos2(l + w / 2.0, top + h * 0.34), pos2(l + w / 2.0, top + h));
+    let gold = m.theme.color("gold");
+    // The shimmer: the lit facet swaps sides on a 1.2 s cycle.
+    let lit = (t * std::f32::consts::TAU / 1.2).sin() * 0.5 + 0.5;
+    let facet = |k: f32| gold.lerp_to_gamma(Color32::WHITE, 0.15 + 0.35 * k);
+    painter.add(Shape::convex_polygon(vec![tl, notch, tip], facet(lit), Stroke::NONE));
+    painter.add(Shape::convex_polygon(vec![notch, tr, tip], facet(1.0 - lit), Stroke::NONE));
+    painter.add(Shape::closed_line(vec![tl, notch, tr, tip], Stroke::new(1.0, m.theme.color("bronze"))));
+}
+
 /// The chat window for the rule's frame `s`: the tabs, the rows from the displayed one up, the chat line in the bottom
 /// row with an empty row above it as retail leaves (`lift`; the channel tab's height where a row is less), the Enter
-/// key cap after the newest line while a message waits (retail's arrow). Once other lines come in under the waiting page it stays at the bottom in a raised frame
-/// with the key cap, and the newer lines run above it. The frame is the modern chat's own, not retail's rem4line:
+/// arrow after the newest line while a message waits (retail's kaipage). Once other lines come in under the waiting page it stays at the bottom in a raised frame
+/// with the arrow, and the newer lines run above it. The frame is the modern chat's own, not retail's rem4line:
 /// that shows the page (4 rows of it at most) only once a log at its max lines has drawn down to a row that is
 /// still the page's, at the log's top (MODLOG "rem4line / rem4li2 and spoolmsg / splmsg2"). Ours is at the bottom
 /// from the first newer line, and only while the page waits for a key.
@@ -1300,7 +1316,7 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
             if newest.is_none() && tab != 0 {
                 empty_tab(&painter, m, tab, pos2(area.min.x, base - row), size);
             }
-            // The key cap is drawn past the lines' clip when it is the frame's.
+            // The arrow is drawn past the lines' clip when it is the frame's.
             let mut painter = painter;
             if let Some(r) = callout {
                 let bottom = input_r.map_or((floor + 4.0).max(r.max.y + 2.0), |r| r.min.y);
@@ -1327,10 +1343,9 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
                 });
             }
             if v.waiting
-                && let (Some(at), Some(k)) = (newest, m.art.sprite("controls/key_enter"))
+                && let Some(at) = newest
             {
-                let kw = row * 1.6;
-                painter.add(paint::image(&k, pos2(at.x + 6.0, at.y - kw / 4.0), kw, Color32::WHITE));
+                prompt_arrow(&painter, m, pos2(at.x + 4.0, at.y), row, t);
             }
             if let (Some(i), Some(r)) = (&v.input, input_r) {
                 input(ui, m, i, t, size, r);

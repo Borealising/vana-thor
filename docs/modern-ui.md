@@ -194,7 +194,7 @@ Milestone 1:
 - Panels: Status, Party, Target, Location (zone, grid, time, day, weather, and the compass: retail's disk turned so
   the camera's heading is up and tilted by cos 1.0996, N E S W, the radar dots, the tracking / call-for-help arrow
   with its target's name beside the grid label),
-  the cast bar, Chat (tabs, the log, the chat line, the Enter key cap), the Command Menu (the main menu with
+  the cast bar, Chat (tabs, the log, the chat line, the kaipage arrow), the Command Menu (the main menu with
   submenus), the combat window (the action menu's rows).
 - Every panel moves by a drag on its background (contents keep their clicks); places are screen fractions per
   character in config `modern_places`, saved when the pointer is let go. Only the chat window resizes, by the glyph
