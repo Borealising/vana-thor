@@ -556,8 +556,12 @@ impl Mixer {
         // Commands are taken while the handle lists have room for what one more can add (a taken handle; a mod
         // voice told of for each voice in the table): the rest wait a mix, so a burst of plays (a mod asking for a
         // hundred sounds in one frame) neither grows a list here, in the audio callback, nor loses a sound's end.
+        // vana-thor: one command tells of at most every mod voice playing and its own (only mod voices are told of);
+        // with VOICES at 100 (more slots than retail) a whole table's worth would never fit the lists' room. An empty
+        // list always takes one, so the commands never stall.
         while self.taken_now.len() < self.taken_now.capacity()
-            && self.stolen_now.len() + VOICES < self.stolen_now.capacity()
+            && (self.stolen_now.is_empty()
+                || self.stolen_now.len() + self.mods().count() + 1 < self.stolen_now.capacity())
             && let Ok(cmd) = self.rx.try_recv()
         {
             self.command(cmd);
@@ -954,7 +958,8 @@ mod tests {
         // Every voice kept: no voice for a mod's sound.
         let (tx, rx) = std::sync::mpsc::channel();
         let mut m = Mixer::new(rx, 48000, Arc::new(Status::default()));
-        for h in 1..=VOICES as u32 {
+        // vana-thor: the table new sounds may take is the slots (retail's 20 by default), not every VOICES.
+        for h in 1..=RETAIL_VOICES as u32 {
             let mut dec = silence(480_000);
             dec.header.flags = 0x20;
             tx.send(Cmd::PlaySe { dec, level: 127, pan: 0x40, priority: 0, handle: h, limit: 0 }).unwrap();
@@ -962,7 +967,7 @@ mod tests {
         let (dec, priority) = (silence(480_000), crate::audio::MOD_PRIORITY);
         tx.send(Cmd::PlaySe { dec, level: 127, pan: 0x40, priority, handle: l(0), limit: 1 }).unwrap();
         m.render(&mut out);
-        assert_eq!(held(&m).len(), VOICES);
+        assert_eq!(held(&m).len(), RETAIL_VOICES);
         assert!(!held(&m).contains(&l(0)));
         assert_eq!(m.status.take_stolen(), vec![(l(0), true)]);
         assert!(m.status.taken.lock().unwrap().contains(&l(0)));
