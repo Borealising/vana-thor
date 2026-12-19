@@ -1351,3 +1351,15 @@ Checked in Steven's unpacked FFXiMain.dll (sha256 8097dbf8..., 2026-11-03).
 - Tests: items::order_tests::kept_order_survives_a_resend, changed_item_goes_last, view_change_sorts.
 - Seen live (Lnxcsfix, slots pearlsack / wind crystal / cotton cloth / cipher), before the 0x52 reset: sorted at
   login, still sorted after zoning to Northern San d'Oria and back.
+
+## s2c 0x01E carries LockFlg (2026-12-18)
+
+- LAB_100ec4f0 (30261006_0, registered for 0x1e in FUN_100eb2b0): the entry at container @8, index @9 takes
+  ItemNum (u32 @4) and LockFlg (u8 @0xa, entry +8); ItemNum 0 zeroes the whole 0x2c-byte entry. Then player flag
+  0x800 is cleared. LSB's GP_SERV_COMMAND_ITEM_NUM has the same field (always 0).
+- Ours read only the count, so a stack the server unlocked with 0x01E stayed locked: after a synthesis the crystal
+  stack (LSB's consumeCrystal takes one with a 0x01E and sends no 0x01F) kept LockFlg 0x0F, the next Synthesize was
+  refused (FUN_101e1f40) and History drew the crystal and materials as missing. Seen on retail and on LSB; fixed in
+  Inventory::count.
+- Live (LSB, Lnxcsfix, modern UI): Items, Fire Crystal, Use, 4 copper ore, OK, five times in a row from the same
+  stacks; before the fix the second was refused.

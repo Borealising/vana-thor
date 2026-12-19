@@ -663,11 +663,12 @@ pub enum NetEvent {
     PetSync(Option<PetSync>),
     /// 0x01C: container sizes (ItemNum, 1 + size).
     ItemMax([u8; 18], [u16; 18]),
-    /// 0x01E: count of a slot (0 = emptied).
+    /// 0x01E: count of a slot (0 = emptied) and its LockFlg (@0xa).
     ItemNum {
         container: u8,
         index: u8,
         count: u32,
+        lock: u8,
     },
     /// 0x01F / 0x020: item in a slot.
     /// 0x01F / 0x020; 0x020 carries the 24-byte extdata (Attr @0x11).
@@ -2790,7 +2791,12 @@ impl Session<'_> {
                 std::array::from_fn(|i| p.u8(4 + i)),
                 std::array::from_fn(|i| p.u16(0x24 + 2 * i)),
             ))?,
-            0x01E => self.tx.send(NetEvent::ItemNum { container: p.u8(8), index: p.u8(9), count: p.u32(4) })?,
+            0x01E => self.tx.send(NetEvent::ItemNum {
+                container: p.u8(8),
+                index: p.u8(9),
+                count: p.u32(4),
+                lock: p.u8(0xa),
+            })?,
             0x01F => self.tx.send(NetEvent::Item {
                 container: p.u8(0xa),
                 index: p.u8(0xb),

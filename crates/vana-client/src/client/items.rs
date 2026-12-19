@@ -156,12 +156,17 @@ impl Inventory {
             .collect()
     }
 
-    pub fn count(&mut self, container: u8, index: u8, count: u32) {
+    /// LAB_100ec4f0 (s2c 0x01E): the count and LockFlg; a count of 0 clears the whole entry.
+    pub fn count(&mut self, container: u8, index: u8, count: u32, lock: u8) {
         if count == 0 {
             self.slots.remove(&(container, index));
+            self.ext.remove(&(container, index));
+            self.locks.remove(&(container, index));
+            self.prices.remove(&(container, index));
             self.unlist(container, index);
         } else if let Some(s) = self.slots.get_mut(&(container, index)) {
             s.1 = count;
+            self.locks.insert((container, index), lock);
         }
     }
 
@@ -2418,10 +2423,23 @@ mod order_tests {
         assert_eq!(inv.view_changed, 1);
         inv.view_changed = 0;
         inv.set(0, 2, 20, 4);
-        inv.count(0, 3, 7);
+        inv.count(0, 3, 7, 0);
         assert_eq!(inv.view_changed, 0);
-        inv.count(0, 3, 0);
+        inv.count(0, 3, 0, 0);
         assert_eq!((inv.order[&0].clone(), inv.view_changed), (vec![2, 1], 1));
+    }
+
+    /// s2c 0x01E carries LockFlg: a synthesis claim (0x0F) is released by the count update alone.
+    #[test]
+    fn item_num_lock() {
+        let mut inv = Inventory::default();
+        inv.set(0, 4, 4096, 12);
+        inv.locks.insert((0, 4), 0x0f);
+        inv.count(0, 4, 11, 0);
+        assert_eq!((inv.slots[&(0, 4)], inv.locks[&(0, 4)]), ((4096, 11), 0));
+        inv.locks.insert((0, 4), 0x0f);
+        inv.count(0, 4, 0, 0);
+        assert!(!inv.slots.contains_key(&(0, 4)) && !inv.locks.contains_key(&(0, 4)));
     }
 
     /// FUN_1021c4c0 against the 0x52 reset: the login load, a drop and a changed item all sort; a stack's count alone

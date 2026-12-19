@@ -82,11 +82,9 @@ Part of the RE journal; [MODLOG.md](../../MODLOG.md) is the index of every area.
   change stop them. Sends actions by itself: the user asked for it as a standing feature (not an Extras toggle).
 - Live: History -> Synthesize -> 3 typed -> three in a row, about 5 s apart (two failures, one success).
 - LSB since its synthesis transactions (2026-10-19, items/transactions/synth.cpp): claimAndLock sends the crystal stack
-  with LockFlg 15, consumeCrystal takes one and releases the claim with no item packet, and unlockAll at the commit no
-  longer includes it, so the rest of the stack stays locked on the client until a zone change. Our find_units (as
-  retail's /lastsynth) skips locked stacks: a second synthesis from that stack is refused with group 9 0xe "Synthesis
-  canceled." Seen 2026-11-06 with the built-in repeats (master) and the mod's alike: one synthesis, then the refusal
-  2 s after its result. A server bug; the client keeps what the server sent.
+  with LockFlg 15, consumeCrystal takes one with a 0x01E (LockFlg 0) and no 0x01F. Ours ignored 0x01E's LockFlg until
+  2026-12-18, so the stack stayed locked and the next synthesis was refused (group 9 0xe). Not a server bug: MODLOG
+  "s2c 0x01E carries LockFlg".
 
 ## Fishing (2026-10-26)
 
