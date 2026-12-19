@@ -418,8 +418,8 @@ impl Audio {
     /// and not this one. The mods' sounds count against the effects limit
     /// (config 0029) and together hold half of it at most, at least one voice: past that the mixer gives the new
     /// one the oldest mod sound's voice, and takes back what a falling limit leaves them over it (`update`).
-    /// Its level follows the effects factor while it plays, as the game's voices do, and not the event channels.
-    /// False when the bytes could not be played.
+    /// Its level is the effects factor times our mixer's Interface share (`mix.ui`), followed while it plays as the
+    /// game's voices follow theirs, and not the event channels. False when the bytes could not be played.
     pub fn play_bytes(&mut self, handle: u32, bytes: Arc<[u8]>, level: i32) -> bool {
         let lv = self.voice_level_of(handle, level);
         self.raw_levels.insert(handle, level);
@@ -457,8 +457,9 @@ impl Audio {
         true
     }
 
-    /// A voice's level: world effects take the event's effect volume, the stream only mask 8. Ours: a Lua mod's
-    /// sound takes the effects factor alone (a line a mod speaks over a cutscene is not muted with the world).
+    /// A voice's level: world effects take the event's effect volume, the stream only mask 8, both under our mixer's
+    /// World share. Ours: a Lua mod's sound takes the effects factor times the Interface share (`mix.ui`), not the
+    /// event channels (a line a mod speaks over a cutscene is not muted with the world).
     fn voice_level_of(&self, handle: u32, level: i32) -> u8 {
         if MOD_HANDLES.contains(&handle) {
             ((level as f32 * self.effects * self.mix.ui) as i32).clamp(0, 127) as u8

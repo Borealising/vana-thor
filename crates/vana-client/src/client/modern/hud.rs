@@ -559,6 +559,8 @@ pub fn party_panel(
     let pets_h = pets.len() as f32 * (PET_ROW + 4.0);
     let height = cap + super::MARGIN.sum().y + 37.0 + strip + n * row_h + (n - 1.0) * 4.0 + pets_h;
     let mut clicked = None;
+    // Where each member's row is, for mods (ui.native.party_rows).
+    let mut drawn_rows = Vec::new();
     let show = super::Show {
         title: Some(Title { icon: None, text: title, note: note.as_deref(), name: false }),
         size: vec2(340.0, 0.0),
@@ -576,6 +578,7 @@ pub fn party_panel(
                 ui.add_space(4.0);
             }
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+            drawn_rows.push((id.to_string(), row.slot, row.name.clone(), r));
             let sprite = if row.marked {
                 "controls/list_row_selected"
             } else if resp.hovered() {
@@ -738,6 +741,12 @@ pub fn party_panel(
     });
     if let (Some(e), Some(r)) = (exp, shown) {
         exp_bar(p, id, r, e);
+    }
+    if shown.is_some() {
+        // A mod's scale (ui.native.place) is put on the panel's layer after its rows are laid out.
+        let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique(("modern panel", id)));
+        let zoom = p.ctx.layer_transform_to_global(layer).unwrap_or_default();
+        p.party_rows.extend(drawn_rows.into_iter().map(|(panel, slot, name, r)| (panel, slot, name, zoom.mul_rect(r))));
     }
     clicked
 }
@@ -1523,4 +1532,59 @@ fn target_view(w: &World, gu: Option<&super::super::game_ui::GameUi>) -> Option<
         cast: target_cast(w, id),
         distance: w.lua.slot_num("target_distance").map(|d| d as f32),
     })
+}
+
+#[cfg(test)]
+mod party_rows_tests {
+    use super::super::{Layout, PanelState};
+    use super::*;
+    use crate::client::egui_pass;
+
+    /// The modern party window lists where each member's row stands (ui.native.party_rows): one entry a row, by its
+    /// panel, slot and name, inside the window.
+    #[test]
+    fn party_panel_lists_its_rows() {
+        let ctx = egui::Context::default();
+        let side = Some(16384);
+        egui_pass(&ctx, egui::RawInput { max_texture_side: side, ..Default::default() }, |_| {});
+        let m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        let row = |slot: usize, name: &str| PartyRow {
+            slot,
+            name: name.into(),
+            icon: None,
+            sub_icon: None,
+            here: None,
+            zone: "Valkurm Dunes".into(),
+            marked: false,
+            hand: None,
+            marks: 0,
+            effects: Vec::new(),
+            jobs: String::new(),
+            level: 0,
+        };
+        let rows = [row(1, "Ddd"), row(2, "Kagkor")];
+        let mut got = Vec::new();
+        for f in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0))),
+                time: Some(f as f64 * 0.1),
+                max_texture_side: side,
+                ..Default::default()
+            };
+            egui_pass(&ctx, raw, |ui| {
+                let mut ps = PanelState { chat_font: 14.0, ..Default::default() };
+                let mut p = Panels::new(&m, ui.ctx(), None, &mut layout, &mut ps);
+                party_panel(&mut p, "party", "Party", &rows, &[], false, None, None);
+                got = std::mem::take(&mut p.party_rows);
+                *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+            });
+        }
+        let names: Vec<(String, usize, String)> = got.iter().map(|r| (r.0.clone(), r.1, r.2.clone())).collect();
+        assert_eq!(names, vec![("party".into(), 1, "Ddd".into()), ("party".into(), 2, "Kagkor".into())]);
+        let window = m.rects.borrow().get("party").copied().unwrap();
+        for r in &got {
+            assert!(r.3.width() > 0.0 && window.expand(0.5).contains_rect(r.3), "{r:?} in {window:?}");
+        }
+    }
 }

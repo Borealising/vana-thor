@@ -774,6 +774,8 @@ fn as_panel(
     let folded = folded && !tabbed;
     let sized = host.map_or(place.clone(), |h| p.place(&h));
     let width = if resize && sized.w > 0.0 { sized.w } else { width };
+    // vana-thor (akreao's e9401081, as the edge path does): no wider than the screen, whatever it was sized on.
+    let width = width.min(screen.width() * 0.95);
     let (resize, fixed) = (resize && !folded, resize && !folded && sized.h > 0.0);
     let mut toggle = false;
     let held = Held { side, panel: true, tab: tabbed };
@@ -1991,5 +1993,74 @@ mod tests {
         assert!(y(&both, "Nine").unwrap() > y(&both, "Buffs").unwrap() + 20.0, "{both:?}");
         // Alone it is no tab: its heading is back.
         assert!(y(&texts, "Buffs (14)").is_some(), "{texts:?}");
+    }
+}
+
+
+#[cfg(test)]
+mod edge_layout_tests {
+    use super::super::{Layout, Modern, PanelState, Panels, Place};
+    use super::*;
+    use crate::client::egui_pass;
+
+    /// An edge window placed and sized on a large screen (the minimap low on the right edge, as wide as a mod made it)
+    /// stays whole on a smaller screen or at a larger Interface Size, and its saved place is kept for the large screen.
+    #[test]
+    fn edge_window_stays_on_a_smaller_screen() {
+        let ctx = egui::Context::default();
+        let side = Some(16384);
+        egui_pass(&ctx, egui::RawInput { max_texture_side: side, ..Default::default() }, |_| {});
+        let m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        let saved = [
+            Place { x: -0.001, y: 0.8, ..Default::default() },
+            Place { x: 0.9, y: 0.9, float: true, ..Default::default() },
+            Place { x: 0.7, edge: 2, ..Default::default() },
+        ];
+        for (k, place) in saved.iter().enumerate() {
+            layout.insert(format!("edge{k}"), place.clone());
+        }
+        // The screen in points: the large screen, a small resolution, twice the Interface Size, back.
+        let screens = [vec2(1920.0, 1080.0), vec2(1024.0, 600.0), vec2(640.0, 360.0), vec2(1920.0, 1080.0)];
+        let mut f = 0;
+        for size in screens {
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(f as f64 * 0.1),
+                    max_texture_side: side,
+                    ..Default::default()
+                };
+                f += 1;
+                seen.clear();
+                egui_pass(&ctx, raw, |ui| {
+                    let ctx = ui.ctx();
+                    let mut ps = PanelState { chat_font: 14.0, ..Default::default() };
+                    let mut p = Panels::new(&m, ctx, None, &mut layout, &mut ps);
+                    for k in 0..saved.len() {
+                        let key = format!("edge{k}");
+                        // A map 900 points square, as a resize on the large screen leaves it.
+                        edge_window(&mut p, &key, 930.0, false, false, "Map", |ui, _, _, _| {
+                            let d = ui.available_width();
+                            ui.allocate_exact_size(
+                                vec2(d, d.min(ui.ctx().content_rect().height() * 0.7)),
+                                Sense::hover(),
+                            );
+                            false
+                        });
+                        seen.push(p.this[&key]);
+                    }
+                    *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+                });
+            }
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            for r in &seen {
+                assert!(screen.expand(0.5).contains_rect(*r), "{r:?} off {screen:?}");
+            }
+        }
+        for (k, place) in saved.iter().enumerate() {
+            assert_eq!(&layout[&format!("edge{k}")], place);
+        }
     }
 }
